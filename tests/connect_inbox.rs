@@ -197,7 +197,8 @@ async fn settings_are_applied_in_order_and_add_no_line() {
         !Paths::beside(&config).inbox.exists(),
         "settings add no line"
     );
-    // The settings outlive the process.
+    // The settings outlive the process: it ends (and lets go of its stores) and a new one opens them.
+    drop(inbox);
     let reopened = Inbox::open(&config, DateTime::UNIX_EPOCH).unwrap();
     assert_eq!(
         reopened.settings().handle.as_deref(),

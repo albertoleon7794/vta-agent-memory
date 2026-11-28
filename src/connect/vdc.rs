@@ -184,6 +184,11 @@ pub fn same_digest(a: &str, b: &str) -> bool {
 /// Check the owner's grant to this agent: its shape, that the owner's persona issued it to `agent_did`, that it lives
 /// at most 7 days, and that its proof verifies as its issuer. Expiry is not judged here: a lapsed grant still checks,
 /// and is re-issued by Keyring.
+///
+/// **The order is deliberate:** shape, issuer, subject, validity, then the proof, as keyring-wallet's `verifyVdcPair`
+/// does, so both sides give the same reason for the same credential (`vdc.json`'s two-defect case pins it). It is safe
+/// because every check before the proof only refuses: `Ok` is reached only after the proof verifies as the issuer. A
+/// change that returns `Ok` early, or keeps a value read before the proof, breaks that.
 pub async fn check_grant(
     grant: &Value,
     owner_persona_did: &str,

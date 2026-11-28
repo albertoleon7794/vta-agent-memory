@@ -75,7 +75,7 @@ async fn the_generators_acceptance_checks_against_the_grant() {
 async fn every_refusal_is_refused_for_vdc_ts_reason() {
     let v = v();
     let refuse = v["refuse"].as_array().unwrap();
-    assert_eq!(refuse.len(), 6);
+    assert_eq!(refuse.len(), 7);
     for case in refuse {
         let got = match s(case, "role") {
             "grant" => check_grant(

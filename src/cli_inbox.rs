@@ -5,8 +5,9 @@
 //! the files it keeps (al-5 finding 6). So they run beside a live session without fighting it for the socket.
 //!
 //! **Each event is one JSON line on stdout,** and nothing else goes there: `{ seq, kind, id, content }`. `content` is
-//! the inbox's text (already fenced as the user's message) or a short line for a control event, cut at
-//! [`MAX_CONTENT_CHARS`] with a marker. Because each line is one JSON string, nothing inside a message (a newline, a
+//! the inbox's text (already fenced as the user's message), cut at [`MAX_CONTENT_CHARS`] **inside** the fence
+//! ([`cut_inside_fence`]: the fence stays closed and the plugin's note goes after it), or fixed words for a control
+//! event. Because each line is one JSON string, nothing inside a message (a newline, a
 //! quote, a forged fence delimiter) can end its line or start another.
 //!
 //! **The cursor** is the inbox's (`connect-inbox.cursor`), moved after each line is written, so `--follow` resumes
@@ -18,7 +19,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::connect::envelope::types;
 use crate::connect::inbox::{Event, Paths, advance_cursor, pending, read_cursor, read_events};
 
 /// The longest `content` a line carries.
@@ -26,21 +26,57 @@ pub const MAX_CONTENT_CHARS: usize = 8_000;
 /// How often `--follow` looks for new lines.
 pub const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 
-fn content(event: &Event) -> String {
-    let text = match (&event.text, event.kind.as_str()) {
-        (Some(text), _) => text.clone(),
-        (None, types::ROOM_OFFER) => "Keyring offered a room to this agent.".to_string(),
-        (None, types::REVOKED) => "The owner revoked this agent's access.".to_string(),
-        (None, types::VDC_GRANT) => {
-            "Keyring sent this agent its delegation credential.".to_string()
-        }
-        (None, kind) => format!("A {kind} event arrived."),
-    };
-    if text.chars().count() <= MAX_CONTENT_CHARS {
-        return text;
+/// The note a cut message carries: the plugin speaking, so it goes **outside** the user's fence.
+pub const CUT_NOTE: &str = "[cut by the plugin: the message was longer than the inbox line allows]";
+
+/// A control event's line: fixed words by base type, never a string taken from the document.
+fn control_line(kind: &str) -> &'static str {
+    match crate::connect::envelope::base_type(kind) {
+        "keyring/agent/room-offer" => "Keyring offered a room to this agent.",
+        "keyring/agent/revoked" => "The owner revoked this agent's access.",
+        "keyring/agent/vdc-grant" => "Keyring sent this agent its delegation credential.",
+        _ => "A control event arrived.",
     }
-    let cut: String = text.chars().take(MAX_CONTENT_CHARS).collect();
-    format!("{cut}\n[cut by the plugin: the message is longer than {MAX_CONTENT_CHARS} characters]")
+}
+
+/// Cut fenced text to at most `max` characters **inside** the fence, keeping the fence closed. The inbox keeps chat
+/// text as the fence's preamble, `<<<UNTRUSTED-MEMORY:<nonce>>>`, the user's text, and
+/// `<<</UNTRUSTED-MEMORY:<nonce>>>` (`crate::fence`); the nonce is read back from the opening delimiter, only the
+/// user's text is cut, the fence's own close follows, and the plugin's note comes after it. The user's text was
+/// sanitised when it was fenced, so the close with that nonce is the real one.
+pub fn cut_inside_fence(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    const OPEN: &str = "<<<UNTRUSTED-MEMORY:";
+    let fenced = text.find(OPEN).and_then(|open_at| {
+        let end_open = open_at + text[open_at..].find(">>>")?;
+        let nonce = &text[open_at + OPEN.len()..end_open];
+        let close = format!("<<</UNTRUSTED-MEMORY:{nonce}>>>");
+        let inner_start = end_open + 3;
+        let close_at = text.rfind(&close).filter(|at| *at >= inner_start)?;
+        Some((inner_start, close_at, close))
+    });
+    match fenced {
+        Some((inner_start, close_at, close)) => {
+            let head = &text[..inner_start];
+            let budget = max.saturating_sub(head.chars().count() + close.chars().count() + 1);
+            let cut: String = text[inner_start..close_at].chars().take(budget).collect();
+            format!("{head}{cut}\n{close}\n{CUT_NOTE}")
+        }
+        // Not fenced text: never the user's (every chat line is fenced), so cut whole with the note after.
+        None => {
+            let cut: String = text.chars().take(max).collect();
+            format!("{cut}\n{CUT_NOTE}")
+        }
+    }
+}
+
+fn content(event: &Event) -> String {
+    match &event.text {
+        Some(text) => cut_inside_fence(text, MAX_CONTENT_CHARS),
+        None => control_line(&event.kind).to_string(),
+    }
 }
 
 /// One event as its stdout line.

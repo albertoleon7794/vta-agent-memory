@@ -12,6 +12,7 @@ pub mod envelope;
 pub mod host;
 pub mod inbox;
 pub mod keys;
+pub mod mediator;
 pub mod pair;
 pub mod pairing;
 pub mod seen;

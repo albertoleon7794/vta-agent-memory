@@ -428,17 +428,38 @@ async fn the_caps_and_the_types_not_taken_are_dropped_unread() {
             .unwrap(),
         Err(Dropped::NotJson)
     );
-    let mismatched =
-        json!({ "type": types::REVOKED, "body": serde_json::from_str::<Value>(&message(
-        &k, types::CHAT, 32, "2026-11-20T11:59:00Z", chat("hi")).await).unwrap()["body"] })
-        .to_string();
-    assert!(matches!(
-        inbox
-            .accept(&mismatched, AGENT, Some(&k.did), now())
+    let body32 = serde_json::from_str::<Value>(
+        &message(&k, types::CHAT, 32, "2026-11-20T11:59:00Z", chat("hi")).await,
+    )
+    .unwrap()["body"]
+        .clone();
+    // The DIDComm type, then the DIDComm id, each differing from the envelope's while the rest matches.
+    for (what, outer, words) in [
+        (
+            "another type",
+            json!({ "id": body32["id"], "type": types::REVOKED, "body": body32 }),
+            "type is not its envelope's",
+        ),
+        (
+            "another id",
+            json!({ "id": uuid(99), "type": types::CHAT, "body": body32 }),
+            "id is not its envelope's",
+        ),
+        (
+            "no id",
+            json!({ "type": types::CHAT, "body": body32 }),
+            "id is not its envelope's",
+        ),
+    ] {
+        match inbox
+            .accept(&outer.to_string(), AGENT, Some(&k.did), now())
             .await
-            .unwrap(),
-        Err(Dropped::NotAnEnvelope(_))
-    ));
+            .unwrap()
+        {
+            Err(Dropped::NotAnEnvelope(why)) => assert!(why.contains(words), "{what}: {why}"),
+            other => panic!("{what}: {other:?}"),
+        }
+    }
     assert!(!Paths::beside(&config).inbox.exists());
     // Control: a control message the inbox does take is kept with its payload.
     let revoked = message(

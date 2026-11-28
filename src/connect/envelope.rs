@@ -213,6 +213,36 @@ fn check_version(kind: &str, payload: &Map<String, Value>) -> Result<(), Refusal
     Ok(())
 }
 
+/// The rules the shared vectors' refusals each break alone. A test-only build can turn one off
+/// (`rule_controls` below), so each refusal is shown to be refused by its own rule and no other: with only its rule
+/// off it is accepted. In every other build each rule is always on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    Proof,
+    Recipient,
+    Freshness,
+    State,
+    Seen,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RULE_OFF: std::cell::Cell<Option<Rule>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn on(rule: Rule) -> bool {
+    #[cfg(test)]
+    {
+        RULE_OFF.with(|off| off.get() != Some(rule))
+    }
+    #[cfg(not(test))]
+    {
+        let _ = rule;
+        true
+    }
+}
+
 /// Check `doc` against every rule and, when it passes, record its id in `seen`: an `Ok` means the id is now seen.
 /// A refusal records nothing.
 pub async fn verify(
@@ -225,22 +255,24 @@ pub async fn verify(
     }
     // Proof first: until it verifies, nothing in the document is believed.
     let issuer = text(doc, "issuer").unwrap_or_default();
-    if issuer != expect.issuer {
-        return Ok(Err(Refusal::Proof(format!(
-            "issued by {issuer:?}, not {}",
-            expect.issuer
-        ))));
-    }
-    match verify_trust_task_proof_value(doc, &TrustTaskVmResolver::did_key_only()).await {
-        Ok(signer) if signer == expect.issuer => {}
-        Ok(signer) => {
+    if on(Rule::Proof) {
+        if issuer != expect.issuer {
             return Ok(Err(Refusal::Proof(format!(
-                "the proof verifies as {signer}, not {issuer}"
+                "issued by {issuer:?}, not {}",
+                expect.issuer
             ))));
         }
-        Err(e) => return Ok(Err(Refusal::Proof(e.to_string()))),
+        match verify_trust_task_proof_value(doc, &TrustTaskVmResolver::did_key_only()).await {
+            Ok(signer) if signer == expect.issuer => {}
+            Ok(signer) => {
+                return Ok(Err(Refusal::Proof(format!(
+                    "the proof verifies as {signer}, not {issuer}"
+                ))));
+            }
+            Err(e) => return Ok(Err(Refusal::Proof(e.to_string()))),
+        }
     }
-    if text(doc, "recipient") != Some(expect.receiver) {
+    if on(Rule::Recipient) && text(doc, "recipient") != Some(expect.receiver) {
         return Ok(Err(Refusal::Recipient));
     }
     let kind = text(doc, "type").unwrap_or_default();
@@ -250,14 +282,15 @@ pub async fn verify(
     }
     let issued_at = DateTime::parse_from_rfc3339(text(doc, "issuedAt").unwrap_or_default())?
         .with_timezone(&Utc);
-    if issued_at > expect.now + MAX_AHEAD {
+    if on(Rule::Freshness) && issued_at > expect.now + MAX_AHEAD {
         return Ok(Err(Refusal::Future));
     }
-    if issued_at < expect.now - MAX_AGE {
+    if on(Rule::Freshness) && issued_at < expect.now - MAX_AGE {
         return Ok(Err(Refusal::Stale));
     }
     let base = base_type(kind);
-    if STATE_TYPES.contains(&base)
+    if on(Rule::State)
+        && STATE_TYPES.contains(&base)
         && seen
             .last_applied(base)
             .is_some_and(|last| issued_at <= last)
@@ -265,8 +298,9 @@ pub async fn verify(
         return Ok(Err(Refusal::OlderState));
     }
     let id = text(doc, "id").unwrap_or_default();
-    if let Err(NotClaimed::Seen | NotClaimed::BeforeTheStore) =
-        seen.claim(id, issued_at, expect.now)?
+    if on(Rule::Seen)
+        && let Err(NotClaimed::Seen | NotClaimed::BeforeTheStore) =
+            seen.claim(id, issued_at, expect.now)?
     {
         return Ok(Err(Refusal::Repeated));
     }
@@ -348,4 +382,90 @@ pub async fn sign(
         .await
         .map_err(|e| anyhow::anyhow!("signing the envelope: {e}"))?;
     Ok(doc)
+}
+
+/// Backlog 2, §P1's controls: each refusal in the shared vectors is accepted when its one rule is off, and is still
+/// refused for its own reason when a different rule is off. So every case breaks its rule alone, and the switch is
+/// the only thing that lets it through.
+#[cfg(test)]
+mod rule_controls {
+    use super::*;
+
+    fn at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    async fn run(case: &Value, off: Option<Rule>) -> Result<(), String> {
+        RULE_OFF.with(|o| o.set(off));
+        let r = &case["receiver"];
+        let now = at(r["now"].as_str().unwrap());
+        let mut seen = SeenIds::in_memory(DateTime::UNIX_EPOCH);
+        for id in case["seenIds"].as_array().into_iter().flatten() {
+            seen.claim(
+                id.as_str().unwrap(),
+                now - chrono::Duration::minutes(1),
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        for (kind, issued) in case["lastApplied"].as_object().into_iter().flatten() {
+            seen.mark_applied(base_type(kind), at(issued.as_str().unwrap()))
+                .unwrap();
+        }
+        let expect = Expect {
+            receiver: r["did"].as_str().unwrap(),
+            issuer: r["expectedIssuer"].as_str().unwrap(),
+            now,
+        };
+        let verdict = verify(&case["document"], &expect, &mut seen).await.unwrap();
+        RULE_OFF.with(|o| o.set(None));
+        verdict.map(|_| ()).map_err(|r| r.code().to_string())
+    }
+
+    fn rule_of(reason: &str) -> Rule {
+        match reason {
+            "stale" | "future" => Rule::Freshness,
+            "repeated" => Rule::Seen,
+            "recipient" => Rule::Recipient,
+            "proof" => Rule::Proof,
+            "older-state" => Rule::State,
+            other => panic!("no rule for the reason {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn each_refusal_is_accepted_with_only_its_own_rule_off() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/agent-connect/control-messages.json");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let refuse = v["refuse"].as_array().unwrap();
+        assert_eq!(refuse.len(), 6);
+        let all = [
+            Rule::Proof,
+            Rule::Recipient,
+            Rule::Freshness,
+            Rule::State,
+            Rule::Seen,
+        ];
+        for case in refuse {
+            let reason = case["reason"].as_str().unwrap();
+            let own = rule_of(reason);
+            assert_eq!(
+                run(case, Some(own)).await,
+                Ok(()),
+                "{} with {own:?} off",
+                case["name"]
+            );
+            // Control: any other rule off, and it is still refused for its own reason.
+            for other in all.into_iter().filter(|r| *r != own) {
+                assert_eq!(
+                    run(case, Some(other)).await,
+                    Err(reason.to_string()),
+                    "{} with {other:?} off",
+                    case["name"]
+                );
+            }
+        }
+    }
 }

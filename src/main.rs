@@ -438,14 +438,26 @@ async fn serve(config_path: &std::path::Path) -> anyhow::Result<()> {
         "serving MCP over stdio; the VTA is contacted on the first memory call"
     );
 
-    let mcp = MemoryMcp::new(lazy.clone());
+    let paired = paired_session(config_path);
+    // One outbox for the owner and `reply`: a refusal the owner hears stops `reply` too.
+    let outbox = Arc::new(std::sync::Mutex::new(
+        vta_agent_memory::connect::mediator::Outbox::new(),
+    ));
+    let mut mcp = MemoryMcp::new(lazy.clone());
+    if paired.is_some() {
+        mcp = mcp.with_connect(Arc::new(vta_agent_memory::server::ConnectSide {
+            config_path: config_path.to_path_buf(),
+            outbox: outbox.clone(),
+        }));
+    }
 
     // A paired agent's one mediator session: owned here, in the background, so `serve` starts whatever the VTA does.
-    let owner = paired_session(config_path).map(|session_key| {
+    let owner = paired.map(|session_key| {
         let lazy = lazy.clone();
         let config_path = config_path.to_path_buf();
+        let outbox = outbox.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_connect_owner(&lazy, &config_path, &session_key).await {
+            if let Err(e) = run_connect_owner(&lazy, &config_path, &session_key, outbox).await {
                 tracing::warn!(error = %e, "the agent's mediator session stopped");
             }
         })
@@ -484,6 +496,7 @@ async fn run_connect_owner(
     lazy: &vta_agent_memory::lazy::LazyStore,
     config_path: &std::path::Path,
     session_key: &str,
+    outbox: Arc<std::sync::Mutex<vta_agent_memory::connect::mediator::Outbox>>,
 ) -> anyhow::Result<()> {
     use vta_agent_memory::connect::{mediator, owner};
     let cfg = lazy.config().await?;
@@ -499,18 +512,27 @@ async fn run_connect_owner(
         cfg.identity.vta_did.clone(),
         chrono::Utc::now(),
     )?;
-    let mut refusals = owner::Refusals(std::sync::Arc::new(std::sync::Mutex::new(
-        mediator::Outbox::new(),
-    )));
+    let mut refusals = owner::Refusals(outbox);
     // A dead session is rebuilt: the SDK reports one with an error (`didcomm_session.rs:905-922`), the client is
     // closed and forgotten, and the next use connects afresh, after a wait that grows while failures come quickly.
     let mut wait = mediator::RECONNECT_FIRST;
     loop {
         let started = std::time::Instant::now();
-        let why = match lazy.store().await {
-            Ok(store) => {
-                match mediator::run_owner(store.client(), &mut inbound, &mut refusals, || false)
-                    .await
+        let why = match connect_for_owner(lazy, &cfg.identity.vta_did).await {
+            Ok((store, mediator_did)) => {
+                // A new session makes the self-grant again (the SDK's `acl-setup`), so what the mediator said about
+                // the last one's sends no longer stands. The outbox is the one `reply` shares.
+                if let Ok(mut o) = refusals.0.lock() {
+                    o.clear();
+                }
+                match mediator::run_owner(
+                    store.client(),
+                    &mediator_did,
+                    &mut inbound,
+                    &mut refusals,
+                    || false,
+                )
+                .await
                 {
                     mediator::Stopped::Asked => return Ok(()),
                     mediator::Stopped::Session(e) => format!("the session ended: {e}"),
@@ -523,6 +545,18 @@ async fn run_connect_owner(
         tracing::warn!(%why, wait_secs = wait.as_secs(), "the agent's mediator session is down; reconnecting");
         tokio::time::sleep(wait).await;
     }
+}
+
+/// One connect of the owner's session: the store, and the mediator it signs in through, found as the SDK's connect
+/// finds it, from the pinned VTA's DID document. Only that mediator's problem reports are believed as refusals of this
+/// agent's sends.
+async fn connect_for_owner(
+    lazy: &vta_agent_memory::lazy::LazyStore,
+    vta_did: &str,
+) -> anyhow::Result<(std::sync::Arc<vta_agent_memory::store::Store>, String)> {
+    let (mediator_did, _) = setup::discover_didcomm_endpoint(vta_did, None, None).await?;
+    let store = lazy.store().await?;
+    Ok((store, mediator_did))
 }
 
 async fn recall(
@@ -1105,6 +1139,9 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         c.vta_did.as_deref(),
         confirmed.as_deref(),
     )?;
+    // Beside the VTA's checks, before anything is minted: a mistyped granter fails here, not after the pairing.
+    let granter_did =
+        vta_agent_memory::connect::owner::parse_granter_did(c.granter_did.as_deref())?;
     let requested =
         (!c.capabilities.is_empty() || !c.purposes.is_empty()).then_some(RequestedScope {
             capabilities: c.capabilities,
@@ -1211,7 +1248,7 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
     if let Some(granter) = vta_agent_memory::connect::owner::start_after_pairing(
         &c.config_path,
         shown,
-        c.granter_did.as_deref(),
+        granter_did.as_deref(),
     )? {
         println!("  granter     {} (declared by hand)", granter.did);
     }

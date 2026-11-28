@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use vta_agent_memory::connect::mediator::{
     CANNOT_SEND_LINE, InboundSink, MediatorPort, Outbox, PROBLEM_REPORT, QUEUE_FULL_WAIT,
-    QueueScope, RefusalSink, SendError, SendRefusal, Stopped, run_owner, send_refusal,
+    QueueScope, REFUSAL_RECHECK, RefusalSink, SendError, SendRefusal, Stopped, run_owner,
+    send_refusal,
 };
 use vta_sdk::error::VtaError;
 
@@ -87,9 +88,18 @@ impl RefusalSink for Refusals {
     }
 }
 
+/// The mediator this session signed in through.
+const MEDIATOR: &str = "did:web:mediator.example";
+
+/// A problem report from the mediator.
 fn problem(code: &str) -> String {
-    json!({ "id": "p1", "type": PROBLEM_REPORT, "pthid": "m1", "body": { "code": code, "comment": "refused" } })
-        .to_string()
+    problem_from(MEDIATOR, code)
+}
+
+fn problem_from(from: &str, code: &str) -> String {
+    json!({ "id": "p1", "type": PROBLEM_REPORT, "from": from, "pthid": "m1",
+            "body": { "code": code, "comment": "refused" } })
+    .to_string()
 }
 
 fn chat(text: &str) -> String {
@@ -128,18 +138,58 @@ fn a_problem_report_is_classified_by_its_code() {
             "e.p.limits.queue.recipient",
             Some(SendRefusal::QueueFull(QueueScope::Recipient)),
         ),
-        // Controls: a problem report about something else is not a refusal of a send.
-        ("e.p.authorization.authentication_required", None),
-        ("e.p.message.header.ephemeral.invalid", None),
+        // Any other code from the mediator is held, not ignored: whether it refused a send is not known.
+        (
+            "e.p.authorization.sender.mismatch",
+            Some(SendRefusal::Unclassified(
+                "e.p.authorization.sender.mismatch".into(),
+            )),
+        ),
+        (
+            "e.p.message.header.ephemeral.invalid",
+            Some(SendRefusal::Unclassified(
+                "e.p.message.header.ephemeral.invalid".into(),
+            )),
+        ),
     ];
     for (code, want) in cases {
         let m: Value = serde_json::from_str(&problem(code)).unwrap();
-        assert_eq!(send_refusal(&m), want, "{code}");
+        assert_eq!(send_refusal(&m, MEDIATOR), want, "{code}");
     }
+    // A report from the mediator with no code at all is held too.
+    let no_code = json!({ "type": PROBLEM_REPORT, "from": MEDIATOR, "body": {} });
+    assert_eq!(
+        send_refusal(&no_code, MEDIATOR),
+        Some(SendRefusal::Unclassified(String::new()))
+    );
     // Control: the same code in a message that is not a problem report is not a refusal.
-    let not_a_report =
-        json!({ "type": "keyring/chat/1.0", "body": { "code": "e.p.authorization.send" } });
-    assert_eq!(send_refusal(&not_a_report), None);
+    let not_a_report = json!({ "type": "keyring/chat/1.0", "from": MEDIATOR,
+                               "body": { "code": "e.p.authorization.send" } });
+    assert_eq!(send_refusal(&not_a_report, MEDIATOR), None);
+}
+
+#[test]
+fn a_problem_report_from_anyone_but_the_mediator_is_not_believed() {
+    for (what, raw) in [
+        (
+            "a stranger",
+            problem_from("did:key:zStranger", "e.p.authorization.send_forwarded"),
+        ),
+        (
+            "no from at all",
+            json!({ "type": PROBLEM_REPORT, "body": { "code": "e.p.authorization.send_forwarded" } })
+                .to_string(),
+        ),
+    ] {
+        let m: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(send_refusal(&m, MEDIATOR), None, "{what}");
+    }
+    // Control: the same report from the mediator is a refusal.
+    let m: Value = serde_json::from_str(&problem("e.p.authorization.send_forwarded")).unwrap();
+    assert_eq!(
+        send_refusal(&m, MEDIATOR),
+        Some(SendRefusal::ForwardNotAllowed)
+    );
 }
 
 #[test]
@@ -153,6 +203,10 @@ fn the_cannot_send_line_is_the_plans_and_a_full_queue_is_worded_as_a_wait() {
     let wait = SendRefusal::QueueFull(QueueScope::Peer).line();
     assert_ne!(wait, CANNOT_SEND_LINE);
     assert!(!wait.contains("administrator"), "{wait}");
+    let unknown = SendRefusal::Unclassified("e.p.x".into()).line();
+    assert_ne!(unknown, CANNOT_SEND_LINE);
+    assert!(!unknown.contains("administrator"), "{unknown}");
+    assert!(SendRefusal::Unclassified("e.p.x".into()).is_temporary());
 }
 
 // --- the owner's loop -----------------------------------------------------------------------------------------------
@@ -164,18 +218,34 @@ fn the_owner_hands_messages_to_the_inbox_in_order_and_refusals_to_their_sink() {
         Next::Nothing,
         Next::Message(problem("e.p.authorization.send_forwarded")),
         Next::Message("not json".into()),
+        Next::Message(problem_from(
+            "did:key:zStranger",
+            "e.p.authorization.send_forwarded",
+        )),
         Next::Message(chat("two")),
     ]);
     let (mut inbox, mut refusals) = (Inbox::default(), Refusals::default());
     let polls = RefCell::new(0);
-    let stopped = block_on(run_owner(&port, &mut inbox, &mut refusals, || {
-        *polls.borrow_mut() += 1;
-        *polls.borrow() > 5
-    }));
+    let stopped = block_on(run_owner(
+        &port,
+        MEDIATOR,
+        &mut inbox,
+        &mut refusals,
+        || {
+            *polls.borrow_mut() += 1;
+            *polls.borrow() > 6
+        },
+    ));
     assert!(matches!(stopped, Stopped::Asked));
+    // The stranger's report is not a refusal; it goes on to the inbox, which drops it as not an envelope.
     assert_eq!(
         inbox.0,
-        vec![chat("one"), "not json".to_string(), chat("two")]
+        vec![
+            chat("one"),
+            "not json".to_string(),
+            problem_from("did:key:zStranger", "e.p.authorization.send_forwarded"),
+            chat("two")
+        ]
     );
     assert_eq!(refusals.0, vec![SendRefusal::ForwardNotAllowed]);
 }
@@ -188,7 +258,13 @@ fn a_failed_session_ends_the_owner_so_its_caller_reconnects() {
         Next::Message(chat("never")),
     ]);
     let (mut inbox, mut refusals) = (Inbox::default(), Refusals::default());
-    let stopped = block_on(run_owner(&port, &mut inbox, &mut refusals, || false));
+    let stopped = block_on(run_owner(
+        &port,
+        MEDIATOR,
+        &mut inbox,
+        &mut refusals,
+        || false,
+    ));
     assert!(matches!(stopped, Stopped::Session(_)));
     assert_eq!(
         inbox.0,
@@ -198,6 +274,30 @@ fn a_failed_session_ends_the_owner_so_its_caller_reconnects() {
 }
 
 // --- the outbox -----------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_lasting_refusal_is_held_for_the_recheck_then_the_next_send_asks_again() {
+    let port = FakePort::default();
+    let mut outbox = Outbox::new();
+    let t0 = Instant::now();
+    outbox.note(SendRefusal::SendNotAllowed, t0);
+    assert_eq!(REFUSAL_RECHECK, Duration::from_secs(300));
+    let held = block_on(outbox.send(
+        &port,
+        "did:key:zChat",
+        "t",
+        json!({}),
+        t0 + REFUSAL_RECHECK - Duration::from_secs(1),
+    ));
+    assert!(matches!(
+        held,
+        Err(SendError::Refused(SendRefusal::SendNotAllowed))
+    ));
+    assert!(port.sent.borrow().is_empty());
+    // Control: once the hold has passed, the next send goes out, and so the mediator is asked again.
+    block_on(outbox.send(&port, "did:key:zChat", "t", json!({}), t0 + REFUSAL_RECHECK)).unwrap();
+    assert_eq!(port.sent.borrow().len(), 1);
+}
 
 #[test]
 fn after_a_lasting_refusal_no_send_is_made_until_cleared() {

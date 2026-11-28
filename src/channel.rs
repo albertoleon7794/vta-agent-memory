@@ -16,7 +16,6 @@ use rmcp::model::{CustomNotification, ProtocolVersion, ServerNotification};
 use rmcp::service::{Peer, RoleServer};
 use serde_json::{Value, json};
 
-use crate::connect::envelope::types;
 use crate::connect::inbox::{Event, Paths, advance_cursor, pending};
 
 /// The experimental capability a channel server declares.
@@ -60,14 +59,9 @@ pub fn experimental() -> std::collections::BTreeMap<String, serde_json::Map<Stri
 /// One inbox line as a channel notification: the fenced text for chat, a short line for a control event, and
 /// identifiers in `meta`.
 pub fn notification_for(event: &Event) -> CustomNotification {
-    let content = match (&event.text, event.kind.as_str()) {
-        (Some(text), _) => text.clone(),
-        (None, types::ROOM_OFFER) => "Keyring offered a room to this agent.".to_string(),
-        (None, types::REVOKED) => "The owner revoked this agent's access.".to_string(),
-        (None, types::VDC_GRANT) => {
-            "Keyring sent this agent its delegation credential.".to_string()
-        }
-        (None, kind) => format!("A {kind} event arrived."),
+    let content = match &event.text {
+        Some(text) => text.clone(),
+        None => control_line(&event.kind).to_string(),
     };
     CustomNotification::new(
         NOTIFICATION,
@@ -76,6 +70,17 @@ pub fn notification_for(event: &Event) -> CustomNotification {
             "meta": { "seq": event.seq, "id": event.id, "kind": event.kind },
         })),
     )
+}
+
+/// A control event's line: fixed words by base type, never a string taken from the document, since `content` is
+/// what the model reads and only the fenced chat text may carry what someone wrote.
+fn control_line(kind: &str) -> &'static str {
+    match crate::connect::envelope::base_type(kind) {
+        "keyring/agent/room-offer" => "Keyring offered a room to this agent.",
+        "keyring/agent/revoked" => "The owner revoked this agent's access.",
+        "keyring/agent/vdc-grant" => "Keyring sent this agent its delegation credential.",
+        _ => "A control event arrived.",
+    }
 }
 
 /// Send every line after the cursor, in order, moving the cursor after each one sent. Stops at the first that could

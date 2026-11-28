@@ -26,6 +26,15 @@ use vta_sdk::error::VtaError;
 use vta_sdk::trust_task_sign::HolderKey;
 
 const VTA: &str = "did:webvh:QmVta:vta.example.org";
+/// The mediator the agent's session signs in through: its own problem reports come `from` it.
+const MEDIATOR_DID: &str = "did:webvh:QmMediator:mailbox.example.org";
+
+/// The mailbox's refusal of the agent's last send, as `from` says.
+fn send_forwarded_refusal(from: &str) -> String {
+    json!({ "id": "p1", "type": PROBLEM_REPORT, "from": from, "pthid": "m1",
+            "body": { "code": "e.p.authorization.send_forwarded" } })
+    .to_string()
+}
 
 struct Party {
     did: String,
@@ -191,13 +200,13 @@ async fn a_paired_agent_takes_only_its_owner_through_the_introduction_and_its_re
     )
     .await);
     // The mailbox refuses the agent's last send: no self-grant.
-    q(json!({ "id": "p1", "type": PROBLEM_REPORT, "pthid": "m1", "body": { "code": "e.p.authorization.send_forwarded" } }).to_string());
+    q(send_forwarded_refusal(MEDIATOR_DID));
 
     // The agent's owner process runs until the queue is drained.
     let mut owner = Owner::open(&config, &agent.did, VTA, now).unwrap();
     let outbox = std::sync::Arc::new(std::sync::Mutex::new(Outbox::new()));
     let mut refusals = Refusals(outbox.clone());
-    run_owner(&mediator, &mut owner, &mut refusals, || {
+    run_owner(&mediator, MEDIATOR_DID, &mut owner, &mut refusals, || {
         mediator.to_agent.borrow().is_empty()
     })
     .await;
@@ -287,4 +296,65 @@ async fn a_paired_agent_takes_only_its_owner_through_the_introduction_and_its_re
     .await
     .unwrap();
     assert!(at_keyring.is_ok(), "{at_keyring:?}");
+}
+
+async fn try_send(outbox: &Outbox, mediator: &FakeMediator) -> Result<(), SendError> {
+    outbox
+        .send(
+            mediator,
+            "did:key:zChat",
+            types::CHAT,
+            json!({}),
+            std::time::Instant::now(),
+        )
+        .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_strangers_refusal_report_does_not_stop_the_agents_sends() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let (agent, granter, stranger) = (party(), party(), party());
+    let now = Utc::now();
+    start_after_pairing(&config, now - Duration::minutes(2), Some(&granter.did)).unwrap();
+    let mediator = FakeMediator::default();
+    let mut owner = Owner::open(&config, &agent.did, VTA, now).unwrap();
+    let outbox = std::sync::Arc::new(std::sync::Mutex::new(Outbox::new()));
+    let mut refusals = Refusals(outbox.clone());
+
+    // A report that names the stranger, and one that names no one: neither is believed.
+    for forged in [
+        send_forwarded_refusal(&stranger.did),
+        json!({ "id": "p2", "type": PROBLEM_REPORT, "body": { "code": "e.p.authorization.send_forwarded" } })
+            .to_string(),
+    ] {
+        mediator.to_agent.borrow_mut().push_back(forged);
+    }
+    run_owner(&mediator, MEDIATOR_DID, &mut owner, &mut refusals, || {
+        mediator.to_agent.borrow().is_empty()
+    })
+    .await;
+    let after_forged = std::mem::take(&mut *outbox.lock().unwrap());
+    try_send(&after_forged, &mediator).await.unwrap();
+    assert_eq!(mediator.from_agent.borrow().len(), 1, "the send went");
+
+    // Control: the same report from the mediator stops the next send.
+    mediator
+        .to_agent
+        .borrow_mut()
+        .push_back(send_forwarded_refusal(MEDIATOR_DID));
+    run_owner(&mediator, MEDIATOR_DID, &mut owner, &mut refusals, || {
+        mediator.to_agent.borrow().is_empty()
+    })
+    .await;
+    let after_real = std::mem::take(&mut *outbox.lock().unwrap());
+    assert!(matches!(
+        try_send(&after_real, &mediator).await,
+        Err(SendError::Refused(SendRefusal::ForwardNotAllowed))
+    ));
+    assert_eq!(
+        mediator.from_agent.borrow().len(),
+        1,
+        "no second send was made"
+    );
 }

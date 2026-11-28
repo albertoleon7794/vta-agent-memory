@@ -177,6 +177,13 @@ impl Inbox {
                 "the message's type is not its envelope's".into(),
             )));
         }
+        // P1's wire contract: the DIDComm `id` is the envelope's too, as Keyring's carrier sends it.
+        if message.get("id").and_then(Value::as_str).is_none() || message.get("id") != doc.get("id")
+        {
+            return Ok(Err(Dropped::NotAnEnvelope(
+                "the message's id is not its envelope's".into(),
+            )));
+        }
         let Some(chat_did) = chat_did else {
             return Ok(Err(Dropped::NotIntroduced));
         };

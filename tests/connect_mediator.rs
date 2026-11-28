@@ -73,8 +73,9 @@ impl MediatorPort for FakePort {
 #[derive(Default)]
 struct Inbox(Vec<String>);
 impl InboundSink for Inbox {
-    fn accept(&mut self, raw: &str) {
+    fn accept(&mut self, raw: &str) -> impl Future<Output = ()> {
         self.0.push(raw.into());
+        async {}
     }
 }
 

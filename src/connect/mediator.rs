@@ -127,8 +127,10 @@ pub fn send_refusal(message: &Value) -> Option<SendRefusal> {
 
 /// Where the owner hands every message that is not a refusal of its own sends: the inbox, which verifies each
 /// document before anything reaches the model.
+///
+/// Async, because the inbox verifies each document's proof before it keeps anything.
 pub trait InboundSink {
-    fn accept(&mut self, raw: &str);
+    fn accept(&mut self, raw: &str) -> impl Future<Output = ()>;
 }
 
 /// Where the owner reports a refusal of one of its sends.
@@ -164,7 +166,7 @@ pub async fn run_owner<P: MediatorPort>(
                 .and_then(send_refusal)
             {
                 Some(refusal) => refusals.refused(refusal),
-                None => inbox.accept(&raw),
+                None => inbox.accept(&raw).await,
             },
             Ok(None) => {}
             Err(e) => return Stopped::Session(e),

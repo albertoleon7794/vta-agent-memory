@@ -155,9 +155,15 @@ impl LazyStore {
         Ok(connected)
     }
 
-    /// Whether a connection has actually been established.
+    /// Whether a connection has actually been established and is held now. A connect under way holds the slot's write
+    /// lock, and has no store yet, so it answers no: this never says yes without a store.
     pub fn is_connected(&self) -> bool {
-        self.store.try_read().map(|s| s.is_some()).unwrap_or(true)
+        self.connected_store().is_some()
+    }
+
+    /// The store, only if one is connected right now: never waits for a connect under way and never starts one.
+    pub fn connected_store(&self) -> Option<std::sync::Arc<Store>> {
+        self.store.try_read().ok().and_then(|s| s.clone())
     }
 
     /// Close the current connection and forget it, so the next [`store`](Self::store) connects afresh: for a
@@ -210,6 +216,34 @@ mod tests {
         assert!(lazy.store().await.is_err());
         // A caller that held the old store still has it.
         assert_eq!(held.context_id(), "ctx");
+    }
+
+    #[tokio::test]
+    async fn a_connect_under_way_is_not_connected_and_is_never_waited_for() {
+        struct Nothing;
+        impl vta_sdk::client::loopback::LoopbackSink for Nothing {
+            fn dispatch(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<serde_json::Value, vta_sdk::error::VtaError> {
+                Err(vta_sdk::error::VtaError::Validation("nothing here".into()))
+            }
+        }
+        let client = vta_sdk::client::VtaClient::loopback(std::sync::Arc::new(Nothing));
+        let lazy = LazyStore::connected(Store::new(client, "ctx"));
+        // Control: a connected store reads as connected.
+        assert!(lazy.is_connected());
+        assert!(lazy.connected_store().is_some());
+        // A connect under way holds the write lock, as `store()` does for the whole connect.
+        let held = lazy.store.write().await;
+        assert!(
+            !lazy.is_connected(),
+            "no store is held while a connect is under way"
+        );
+        assert!(lazy.connected_store().is_none(), "and nothing waits for it");
+        drop(held);
+        assert!(lazy.is_connected());
     }
 
     fn missing() -> LazyStore {

@@ -767,19 +767,17 @@ impl MemoryMcp {
         // it is wanted. Transport is reported only if a connection already
         // happened to be open.
         let cfg = self.lazy.config().await.map_err(to_mcp)?;
-        let transport = if self.lazy.is_connected() {
-            match self.lazy.store().await {
-                Ok(s) => Some(format!("{:?}", s.client().trust_task_transport())),
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
+        // Only a store held right now: a connect under way (the owner's reconnect, say) is neither waited for nor
+        // joined, and reads as not connected.
+        let held = self.lazy.connected_store();
+        let transport = held
+            .as_ref()
+            .map(|s| format!("{:?}", s.client().trust_task_transport()));
         ok_json(serde_json::json!({
             "vtaDid": cfg.identity.vta_did(),
             "contextId": cfg.context_id,
             "identity": cfg.identity.label(),
-            "connected": self.lazy.is_connected(),
+            "connected": held.is_some(),
             "trustTaskTransport": transport,
             "note": "Memories are gated on access to this trust context: an agent scoped to \
                      another context cannot read, write, or delete them.",

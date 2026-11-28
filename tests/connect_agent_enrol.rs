@@ -161,7 +161,7 @@ fn the_grant_is_read_from_whoami_sorted_and_without_duplicates() {
 
 #[test]
 fn an_entry_that_is_not_an_application_or_reaches_no_memory_is_refused() {
-    let answer = |role: &str, scopes: Value| json!({ "session": { "subject": K_A }, "roles": [role], "scopes": scopes });
+    let answer = |role: &str, scopes: Value| json!({ "session": { "subject": K_A }, "roles": [role], "scopes": scopes, "capabilities": ["memory-read", "memory-write"] });
     for (what, a, words) in [
         (
             "admin",
@@ -175,12 +175,12 @@ fn an_entry_that_is_not_an_application_or_reaches_no_memory_is_refused() {
         ),
         (
             "two roles",
-            json!({ "session": { "subject": K_A }, "roles": ["application", "admin"], "scopes": ["ctx:a"] }),
+            json!({ "session": { "subject": K_A }, "roles": ["application", "admin"], "scopes": ["ctx:a"], "capabilities": [] }),
             "2 roles",
         ),
         (
             "no subject",
-            json!({ "roles": ["application"], "scopes": ["ctx:a"] }),
+            json!({ "roles": ["application"], "scopes": ["ctx:a"], "capabilities": [] }),
             "no session subject",
         ),
     ] {
@@ -189,6 +189,49 @@ fn an_entry_that_is_not_an_application_or_reaches_no_memory_is_refused() {
     }
     // Control: the same answer with the right role and a memory is taken.
     assert!(granted_from(&answer(AGENT_ROLE, json!(["ctx:notes"]))).is_ok());
+}
+
+#[test]
+fn an_entry_with_an_additive_grant_or_a_capability_beyond_the_role_is_refused() {
+    let with = |caps: Value| {
+        let mut a = json!({ "session": { "subject": K_A }, "roles": [AGENT_ROLE], "scopes": ["ctx:notes"] });
+        if !caps.is_null() {
+            a["capabilities"] = caps;
+        }
+        a
+    };
+    for (what, caps, words) in [
+        (
+            "context-create",
+            json!(["memory-read", "context-create"]),
+            "context-create",
+        ),
+        (
+            "persona-holder",
+            json!(["persona-holder", "memory-write"]),
+            "persona-holder",
+        ),
+        (
+            "an admin-only capability",
+            json!(["memory-read", "policy-admin"]),
+            "policy-admin",
+        ),
+        ("a name not a string", json!(["memory-read", 7]), "7"),
+        (
+            "no capabilities member",
+            Value::Null,
+            "does not say what this agent's entry may do",
+        ),
+    ] {
+        let err = granted_from(&with(caps)).unwrap_err().to_string();
+        assert!(err.contains(words), "{what}: {err}");
+        assert!(err.contains("nothing was written"), "{what}: {err}");
+    }
+    // Controls: the same answer without the extra grant is taken, both with a narrowing and with the role's whole
+    // ceiling, which is what whoami reports for an entry that narrows nothing.
+    assert!(granted_from(&with(json!(["memory-read", "memory-write"]))).is_ok());
+    let ceiling = vta_sdk::acl::role_capability_ceiling(AGENT_ROLE).unwrap();
+    assert!(granted_from(&with(json!(ceiling))).is_ok());
 }
 
 // --- the probe ------------------------------------------------------------------------------------------------------

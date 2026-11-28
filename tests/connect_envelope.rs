@@ -123,6 +123,68 @@ async fn a_document_accepted_once_is_refused_again_even_after_a_restart() {
 }
 
 #[tokio::test]
+async fn the_store_has_one_writer_and_a_second_open_is_refused_while_it_is_held() {
+    let v = vectors();
+    let (receiver, issuer, now, doc) = to_agent(&v);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connect-seen.json");
+    let expect = Expect {
+        receiver: &receiver,
+        issuer: &issuer,
+        now,
+    };
+    let mut first = SeenIds::open(&path, DateTime::UNIX_EPOCH).unwrap();
+    assert!(verify(&doc, &expect, &mut first).await.unwrap().is_ok());
+    let err = SeenIds::open(&path, now).unwrap_err().to_string();
+    assert!(
+        err.contains("already has this agent's seen-id store open"),
+        "{err}"
+    );
+    // `ensure` beside a holder leaves its store alone: the claim the holder wrote is still there.
+    SeenIds::ensure(&path, now).unwrap();
+    // Every write went through a temporary file renamed over the store, so none is left beside it.
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+    drop(first);
+    // Control: once the holder is gone the store opens, with the holder's claim in it.
+    let mut second = SeenIds::open(&path, now).unwrap();
+    assert_eq!(
+        verify(&doc, &expect, &mut second).await.unwrap(),
+        Err(Refusal::Repeated)
+    );
+}
+
+#[test]
+fn ensure_keeps_a_store_that_is_there_and_starts_one_that_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connect-seen.json");
+    let then = at("2026-11-20T11:00:00Z");
+    let now = at("2026-11-20T12:00:00Z");
+    // Missing: started at the time given.
+    SeenIds::ensure(&path, then).unwrap();
+    assert_eq!(SeenIds::open(&path, now).unwrap().created_at(), then);
+    // There: kept whole, its ids and its creation time, however late `ensure` is asked.
+    {
+        let mut seen = SeenIds::open(&path, now).unwrap();
+        seen.claim("urn:uuid:00000000-0000-4000-8000-000000000001", now, now)
+            .unwrap()
+            .unwrap();
+    }
+    SeenIds::ensure(&path, now).unwrap();
+    let kept = SeenIds::open(&path, now).unwrap();
+    assert_eq!(kept.created_at(), then);
+    assert!(kept.is_seen("urn:uuid:00000000-0000-4000-8000-000000000001", now));
+    // Control: an unreadable store is started afresh at the time given.
+    drop(kept);
+    std::fs::write(&path, "not json").unwrap();
+    SeenIds::ensure(&path, now).unwrap();
+    assert_eq!(SeenIds::open(&path, now).unwrap().created_at(), now);
+}
+
+#[tokio::test]
 async fn a_lost_store_refuses_what_was_issued_before_it_and_accepts_what_comes_after() {
     let v = vectors();
     let (receiver, issuer, now, doc) = to_agent(&v);

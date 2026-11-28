@@ -71,6 +71,7 @@ pub fn granted_from(answer: &Value) -> anyhow::Result<Granted> {
              administrator's reach, so nothing was written. Remove it on your phone and pair again."
         );
     }
+    check_capabilities(answer)?;
     let mut contexts: Vec<String> = answer
         .get("scopes")
         .and_then(Value::as_array)
@@ -95,6 +96,42 @@ pub fn granted_from(answer: &Value) -> anyhow::Result<Granted> {
         role,
         contexts,
     })
+}
+
+/// The entry's **effective** capabilities, as whoami reports them (vta-service `trust_tasks/auth.rs`, `capabilities`
+/// beside `roles` and `scopes`, present from 0.83.0 on), must sit inside [`AGENT_ROLE`]'s own ceiling. The role check
+/// alone cannot see an additive grant: `persona-holder` and `context-create` are derived by no role and are held
+/// only where granted by name (`vta_sdk::acl::ADDITIVE_CAPABILITIES`), so an `application` entry granted
+/// `context-create` can make contexts, which is reach beyond its memories. An answer with no `capabilities` member
+/// is refused too, since then the additive grants cannot be seen at all.
+fn check_capabilities(answer: &Value) -> anyhow::Result<()> {
+    let Some(listed) = answer.get("capabilities").and_then(Value::as_array) else {
+        bail!(
+            "the VTA's answer does not say what this agent's entry may do, so its reach cannot be checked and \
+             nothing was written. Remove it on your phone and pair again."
+        );
+    };
+    let ceiling = vta_sdk::acl::role_capability_ceiling(AGENT_ROLE).unwrap_or(&[]);
+    let mut beyond: Vec<String> = Vec::new();
+    for c in listed {
+        match c.as_str() {
+            Some(name)
+                if ceiling.contains(&name)
+                    && !vta_sdk::acl::ADDITIVE_CAPABILITIES.contains(&name) => {}
+            Some(name) => beyond.push(name.to_string()),
+            None => beyond.push(c.to_string()),
+        }
+    }
+    if !beyond.is_empty() {
+        beyond.sort();
+        beyond.dedup();
+        bail!(
+            "this agent's entry may also do {}, which is more than an AI agent is given, so nothing was written. \
+             Remove it on your phone and pair again.",
+            beyond.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Whether `device/register` made a new binding or found this agent already registered.

@@ -14,7 +14,9 @@
 //!    `{ vtaDid, aclEntry, swapClosesAt }`.
 //! 4. **The enrolment is checked:** `vtaDid` must be the pinned VTA ("The pairing named a different VTA. Nothing was
 //!    changed."), and the entry's subject `K_t`. Its granter is the entry's `delegatedBy` ("the grant's issuer", the
-//!    draft's redeem schema), which is the source of the granter the introduction is checked against.
+//!    draft's redeem schema), else its `createdBy`, which is the source of the granter the introduction is checked
+//!    against. Whether `createdBy` may ever name the VTA itself, and so make the VTA the granter, is an open question
+//!    for the plan owner; it does not arise on `deviceEnrol`, where both members are present.
 //! 5. **The swap** off `K_t` must happen before `swapClosesAt`; the SDK's session store swaps on the first
 //!    authentication, and [`swap_in_time`] says, in its own words, when it did not.
 

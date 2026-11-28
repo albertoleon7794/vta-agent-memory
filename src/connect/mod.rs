@@ -10,5 +10,6 @@
 
 pub mod host;
 pub mod keys;
+pub mod oob;
 pub mod pair;
 pub mod pairing;

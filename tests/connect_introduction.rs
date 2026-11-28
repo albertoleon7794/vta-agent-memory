@@ -60,7 +60,7 @@ async fn every_valid_introduction_is_accepted_and_names_what_it_introduces() {
 async fn every_refusal_is_refused_for_its_stated_reason() {
     let v = vectors();
     let refuse = v["refuse"].as_array().unwrap();
-    assert_eq!(refuse.len(), 9);
+    assert_eq!(refuse.len(), 10);
     for case in refuse {
         let want = case["reason"].as_str().unwrap();
         assert_eq!(

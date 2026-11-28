@@ -11,6 +11,12 @@
 //! one the introduction named (`ownerPersonaDid`); its DID is usually a `did:webvh`, so the caller passes a resolver
 //! that can resolve it. **How the grant reaches the agent** (plan §11 Q7(b)) is the chat's; this builds the handler,
 //! not the route.
+//!
+//! **Its caller, once the route exists:** `connect::owner::Owner::handle`, when the inbox takes a
+//! `keyring/agent/vdc-grant` from `chatDid`, calls [`accept_grant`] and sends the acceptance back to `chatDid`.
+//! Until then the inbox keeps `vdc-grant` lines and nothing checks them. Wiring it has one decision with it: the
+//! persona's `did:webvh` resolves from the persona's own host, a network call to something other than the pinned VTA
+//! and its mediator, so where that resolution happens (through the VTA, for example) is written down with the route.
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::{Value, json};

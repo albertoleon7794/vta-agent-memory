@@ -13,7 +13,8 @@ can ask for, measured by that repository's reference rung for a 56-byte `did:key
 runs this crate's own Trust Task proof verifier (`vta-sdk`'s) over it: the second party to the proof construction.
 
 `vdc.json` is copied unchanged from the same repository (`packages/core/src/modules/connected-agents/vectors/vdc.json`,
-wallet pull request #1148, commit `f366512ce`, into `feat/agent-connect`), generated there by
+wallet pull request #1148, squashed into `feat/agent-connect` as `904cb520d`; blob `c1c36e1ef0a8b5541350ee875f2a000261e2e625`,
+so `git hash-object` against it is the whole check), generated there by
 `scripts/agent-connect/control_message_vectors.py --vdc`: the owner's VDC grant to a paired agent, its digest, the
 agent's acceptance, and what a receiver refuses. `tests/connect_vdc.rs` holds this crate's grant check and acceptance
 to it.

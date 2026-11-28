@@ -239,6 +239,8 @@ pub enum SendError {
 pub struct Outbox {
     refused: Option<(SendRefusal, std::time::Instant)>,
     wait_until: Option<std::time::Instant>,
+    /// The last refusal noted and not yet told to the session (the channel takes it).
+    unreported: Option<SendRefusal>,
 }
 
 impl Outbox {
@@ -248,11 +250,17 @@ impl Outbox {
 
     /// The owner's report of a refusal.
     pub fn note(&mut self, refusal: SendRefusal, now: std::time::Instant) {
+        self.unreported = Some(refusal.clone());
         if refusal.is_temporary() {
             self.wait_until = Some(now + QUEUE_FULL_WAIT);
         } else {
             self.refused = Some((refusal, now + REFUSAL_RECHECK));
         }
+    }
+
+    /// The last refusal noted since this was last asked, for the session to be told of once.
+    pub fn take_unreported(&mut self) -> Option<SendRefusal> {
+        self.unreported.take()
     }
 
     /// The self-grant was made again (a new session, or the owner fixed the mediator): sends may go. `serve` calls it

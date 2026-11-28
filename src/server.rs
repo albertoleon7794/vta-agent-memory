@@ -356,7 +356,7 @@ impl MemoryMcp {
             "content".into(),
             serde_json::json!({ "format": "text/plain", "text": p.text }),
         );
-        let id = format!("urn:uuid:{}", new_uuid_v4());
+        let id = format!("urn:uuid:{}", new_uuid_v4().map_err(to_mcp)?);
         let doc = envelope::sign(
             &key,
             envelope::types::CHAT,
@@ -372,7 +372,11 @@ impl MemoryMcp {
             .send_message(&introduced.chat_did, envelope::types::CHAT, doc)
             .await
             .map_err(|e| McpError::internal_error(format!("the reply did not go: {e}"), None))?;
-        ok_json(serde_json::json!({ "sent": id }))
+        // Handed to the mediator, which can still refuse it: a refusal arrives as a `send-refused` channel event.
+        ok_json(serde_json::json!({
+            "sent": id,
+            "delivery": "handed to the mediator; if it refuses the reply, a send-refused event says so",
+        }))
     }
 
     #[tool(
@@ -393,7 +397,9 @@ impl MemoryMcp {
         if let Some(last) = events.last() {
             advance_cursor(&paths, last.seq).map_err(to_mcp)?;
         }
-        ok_json(events)
+        // What the channel shows, and nothing more: never a control event's payload.
+        let shown: Vec<serde_json::Value> = events.iter().map(crate::channel::event_view).collect();
+        ok_json(shown)
     }
 
     /// The connected store, or a tool error naming the fix.
@@ -824,7 +830,11 @@ impl ServerHandler for MemoryMcp {
     ) -> impl std::future::Future<Output = ()> + Send + '_ {
         if let Some(side) = &self.connect {
             let paths = crate::connect::inbox::Paths::beside(&side.config_path);
-            tokio::spawn(crate::channel::watch(paths, context.peer));
+            tokio::spawn(crate::channel::watch(
+                paths,
+                side.outbox.clone(),
+                context.peer,
+            ));
         }
         std::future::ready(())
     }
@@ -853,21 +863,23 @@ fn send_error_words(e: &crate::connect::mediator::SendError) -> String {
     }
 }
 
-/// A random v4 UUID, lower-case.
-fn new_uuid_v4() -> String {
+/// A random v4 UUID, lower-case. A failing OS random source fails the call: a reply id made of zeros would be refused
+/// as repeated from the second reply on.
+fn new_uuid_v4() -> anyhow::Result<String> {
     let mut b = [0u8; 16];
-    let _ = getrandom::fill(&mut b);
+    getrandom::fill(&mut b)
+        .map_err(|e| anyhow::anyhow!("the system's random source failed, so no reply id: {e}"))?;
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!(
+    Ok(format!(
         "{}-{}-{}-{}-{}",
         &h[0..8],
         &h[8..12],
         &h[12..16],
         &h[16..20],
         &h[20..32]
-    )
+    ))
 }
 
 #[cfg(test)]

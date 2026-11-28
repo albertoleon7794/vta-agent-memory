@@ -56,18 +56,43 @@ pub fn experimental() -> std::collections::BTreeMap<String, serde_json::Map<Stri
     caps
 }
 
-/// One inbox line as a channel notification: the fenced text for chat, a short line for a control event, and
-/// identifiers in `meta`.
-pub fn notification_for(event: &Event) -> CustomNotification {
+/// What the model is shown of one inbox line, by the channel and by the `inbox` tool alike: the fenced text for chat,
+/// fixed words for a control event, and identifiers. Never a control event's `payload`: its members are strings
+/// someone wrote (a room host's among them), and only the fenced chat text may carry those.
+pub fn event_view(event: &Event) -> Value {
     let content = match &event.text {
         Some(text) => text.clone(),
         None => control_line(&event.kind).to_string(),
     };
+    json!({ "seq": event.seq, "id": event.id, "kind": event.kind, "content": content })
+}
+
+/// One inbox line as a channel notification: [`event_view`]'s `content`, and its identifiers in `meta`.
+pub fn notification_for(event: &Event) -> CustomNotification {
+    let view = event_view(event);
     CustomNotification::new(
         NOTIFICATION,
         Some(json!({
-            "content": content,
-            "meta": { "seq": event.seq, "id": event.id, "kind": event.kind },
+            "content": view["content"],
+            "meta": { "seq": view["seq"], "id": view["id"], "kind": view["kind"] },
+        })),
+    )
+}
+
+/// The kind a refusal of one of this agent's sends is told to the session as.
+pub const SEND_REFUSED: &str = "send-refused";
+
+/// A refusal the mediator sent after a `reply` had already returned: told to the session as a channel event, so the
+/// reply it answered is not left standing as sent. Its content is the refusal's own fixed line.
+pub fn refusal_notification(refusal: &crate::connect::mediator::SendRefusal) -> CustomNotification {
+    CustomNotification::new(
+        NOTIFICATION,
+        Some(json!({
+            "content": format!(
+                "This agent's last reply to Keyring may not have arrived. {}",
+                refusal.line()
+            ),
+            "meta": { "kind": SEND_REFUSED },
         })),
     )
 }
@@ -99,9 +124,24 @@ where
     Ok(sent)
 }
 
-/// Watch the inbox and send each new line to the session, until the peer goes away.
-pub async fn watch(paths: Paths, peer: Peer<RoleServer>) {
+/// Watch the inbox and send each new line to the session, until the peer goes away; a refusal of a send the outbox
+/// has not reported yet goes too.
+pub async fn watch(
+    paths: Paths,
+    outbox: std::sync::Arc<std::sync::Mutex<crate::connect::mediator::Outbox>>,
+    peer: Peer<RoleServer>,
+) {
     loop {
+        let refused = outbox.lock().ok().and_then(|mut o| o.take_unreported());
+        if let Some(refusal) = refused
+            && let Err(e) = peer
+                .send_notification(ServerNotification::CustomNotification(
+                    refusal_notification(&refusal),
+                ))
+                .await
+        {
+            tracing::warn!(error = %e, "the channel could not report a refused send");
+        }
         let delivered = deliver_pending(&paths, |n| {
             let peer = peer.clone();
             async move {

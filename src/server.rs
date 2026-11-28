@@ -268,7 +268,7 @@ impl MemoryMcp {
     }
 
     /// The connected store, or a tool error naming the fix.
-    async fn store(&self) -> Result<&Store, McpError> {
+    async fn store(&self) -> Result<Arc<Store>, McpError> {
         self.lazy.store().await.map_err(to_mcp)
     }
 
@@ -286,7 +286,7 @@ impl MemoryMcp {
             .set_status(&key, status, &p.reason, p.expected_version)
             .await
             .map_err(to_mcp)?;
-        outcome_json(store, outcome)
+        outcome_json(&store, outcome)
     }
 
     /// Default `limit` for recall. Falls back rather than failing: a caller who
@@ -362,7 +362,7 @@ impl MemoryMcp {
             .save_versioned(&record, p.expected_version)
             .await
             .map_err(to_mcp)?;
-        outcome_json(store, outcome)
+        outcome_json(&store, outcome)
     }
 
     #[tool(
@@ -458,7 +458,7 @@ impl MemoryMcp {
             .map_err(|e| McpError::invalid_params(e, None))?;
         let store = self.store().await?;
         let resolver = room_resolver(&sources).await;
-        let recall = crate::rooms::recall(store, &sources, &query, kind, limit, &resolver)
+        let recall = crate::rooms::recall(&store, &sources, &query, kind, limit, &resolver)
             .await
             .map_err(to_mcp)?;
         let items: Vec<_> = recall

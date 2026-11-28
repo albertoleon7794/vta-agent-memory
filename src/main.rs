@@ -486,7 +486,6 @@ async fn run_connect_owner(
     session_key: &str,
 ) -> anyhow::Result<()> {
     use vta_agent_memory::connect::{mediator, owner};
-    let store = lazy.store().await?;
     let cfg = lazy.config().await?;
     let session = vta_sdk::session::SessionStore::new(
         &cfg.identity.service_name,
@@ -503,9 +502,26 @@ async fn run_connect_owner(
     let mut refusals = owner::Refusals(std::sync::Arc::new(std::sync::Mutex::new(
         mediator::Outbox::new(),
     )));
-    match mediator::run_owner(store.client(), &mut inbound, &mut refusals, || false).await {
-        mediator::Stopped::Asked => Ok(()),
-        mediator::Stopped::Session(e) => Err(anyhow::anyhow!("{e}")),
+    // A dead session is rebuilt: the SDK reports one with an error (`didcomm_session.rs:905-922`), the client is
+    // closed and forgotten, and the next use connects afresh, after a wait that grows while failures come quickly.
+    let mut wait = mediator::RECONNECT_FIRST;
+    loop {
+        let started = std::time::Instant::now();
+        let why = match lazy.store().await {
+            Ok(store) => {
+                match mediator::run_owner(store.client(), &mut inbound, &mut refusals, || false)
+                    .await
+                {
+                    mediator::Stopped::Asked => return Ok(()),
+                    mediator::Stopped::Session(e) => format!("the session ended: {e}"),
+                }
+            }
+            Err(e) => format!("could not connect: {e}"),
+        };
+        lazy.reset().await;
+        wait = mediator::next_backoff(wait, started.elapsed());
+        tracing::warn!(%why, wait_secs = wait.as_secs(), "the agent's mediator session is down; reconnecting");
+        tokio::time::sleep(wait).await;
     }
 }
 

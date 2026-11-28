@@ -13,7 +13,7 @@ can ask for, measured by that repository's reference rung for a 56-byte `did:key
 runs this crate's own Trust Task proof verifier (`vta-sdk`'s) over it: the second party to the proof construction.
 
 `introduction.json` is copied unchanged from the same repository
-(`packages/core/src/modules/connected-agents/vectors/introduction.json`, wallet pull request #1142, commit `a399ec1e9`,
+(`packages/core/src/modules/connected-agents/vectors/introduction.json`, wallet pull request #1142, commit `7ed10263a`,
 into `feat/agent-connect`). It is generated there by `scripts/agent-connect/control_message_vectors.py --introduction`:
 Keyring's introduction to a paired agent, signed by the agent's ACL entry's granter (plan §11 Q7, option 3).
 `tests/connect_introduction.rs` holds this crate's check to every case.

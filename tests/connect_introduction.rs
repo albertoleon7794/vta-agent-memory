@@ -50,7 +50,7 @@ async fn run(case: &Value, granter: Option<&str>) -> Result<(), String> {
 async fn every_valid_introduction_is_accepted_and_names_what_it_introduces() {
     let v = vectors();
     let valid = v["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 2);
+    assert_eq!(valid.len(), 4);
     for case in valid {
         assert_eq!(run(case, None).await, Ok(()), "{}", case["name"]);
     }
@@ -60,7 +60,7 @@ async fn every_valid_introduction_is_accepted_and_names_what_it_introduces() {
 async fn every_refusal_is_refused_for_its_stated_reason() {
     let v = vectors();
     let refuse = v["refuse"].as_array().unwrap();
-    assert_eq!(refuse.len(), 10);
+    assert_eq!(refuse.len(), 11);
     for case in refuse {
         let want = case["reason"].as_str().unwrap();
         assert_eq!(

@@ -277,8 +277,9 @@ of their text.
   ```
 
   Each line it prints is one event, as JSON (`seq`, `kind`, `id`, `content`). Monitors expire, so **re-arm it after
-  30 minutes**. It reads the inbox `serve` keeps and never opens a connection of its own; two readers share one
-  cursor, so an event is shown once.
+  30 minutes**. It reads the inbox `serve` keeps and never opens a connection of its own. It shares one cursor
+  with the channel, so an event read by one is not shown again by the other later; two reading at the same moment
+  can each show the same event once, so use one way of reading at a time.
 - **Control events** (`keyring/agent/room-offer`, `…/revoked`, `…/vdc-grant`) are for the plugin, not requests to act
   on. Mention them to the user only if they ask.
 - If `reply` says the mediator does not let this key send, tell the user that line as it is: it is for whoever runs

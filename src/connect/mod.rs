@@ -14,6 +14,7 @@ pub mod inbox;
 pub mod introduction;
 pub mod keys;
 pub mod mediator;
+pub mod owner;
 pub mod pair;
 pub mod pairing;
 pub mod seen;

@@ -1,0 +1,175 @@
+//! The channel front-end, over the real binary's stdio, with no VTA reachable: a paired agent's server declares
+//! `claude/channel` and never `claude/channel/permission`, never negotiates MCP revision 2026-07-28, lists `reply`
+//! always loaded and `inbox`, and turns an inbox line into a `notifications/claude/channel`, moving the cursor only
+//! after. An agent that is not paired gets none of it.
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use vta_agent_memory::config::{CONFIG_VERSION, Config, Identity};
+
+const INITIALIZE_2026: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
+const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+const TOOLS_LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+
+/// A paired agent's configuration in `dir`: a `connect:` session, which no session store holds, so nothing connects.
+fn paired_config(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("config.json");
+    Config {
+        version: CONFIG_VERSION,
+        context_id: "notes".into(),
+        identity: Identity {
+            service_name: "vta-agent-memory-test".into(),
+            session_key: "connect:did:webvh:QmVta:vta.example.org".into(),
+            sessions_dir: dir.join("sessions"),
+            vta_did: "did:webvh:QmVta:vta.example.org".into(),
+            operator_login: false,
+        },
+        recall_limit: 8,
+        purpose: None,
+        rooms: Vec::new(),
+        bound_contexts: vec!["notes".into()],
+    }
+    .save(&path)
+    .unwrap();
+    path
+}
+
+/// Start the server on `config`, send `requests`, and collect stdout lines until `until` holds or the time is up.
+fn talk(
+    config: &std::path::Path,
+    requests: &[&str],
+    until: impl Fn(&[Value]) -> bool,
+) -> Vec<Value> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vta-agent-memory"))
+        .arg("serve")
+        .env("VTA_AGENT_MEMORY_CONFIG", config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for r in requests {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    stdin.flush().unwrap();
+    let out = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && tx.send(v).is_err()
+            {
+                return;
+            }
+        }
+    });
+    let mut got = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline && !until(&got) {
+        if let Ok(v) = rx.recv_timeout(Duration::from_millis(200)) {
+            got.push(v);
+        }
+    }
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    got
+}
+
+fn by_id(got: &[Value], id: i64) -> Option<&Value> {
+    got.iter().find(|v| v.get("id") == Some(&json!(id)))
+}
+
+#[test]
+fn a_paired_agent_declares_the_channel_but_not_permission_and_never_2026_07_28() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = paired_config(dir.path());
+    let got = talk(&config, &[INITIALIZE_2026, INITIALIZED, TOOLS_LIST], |g| {
+        by_id(g, 2).is_some()
+    });
+    let init = &by_id(&got, 1).expect("initialize is answered")["result"];
+    assert_eq!(init["protocolVersion"], "2025-11-25", "{init}");
+    let experimental = &init["capabilities"]["experimental"];
+    assert!(
+        experimental.get("claude/channel").is_some(),
+        "{experimental}"
+    );
+    assert!(
+        experimental.get("claude/channel/permission").is_none(),
+        "{experimental}"
+    );
+    assert!(
+        init["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("channel events")
+    );
+
+    let tools = by_id(&got, 2).expect("tools/list is answered")["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let reply = tools
+        .iter()
+        .find(|t| t["name"] == "reply")
+        .expect("reply is listed");
+    assert_eq!(reply["_meta"]["anthropic/alwaysLoad"], true, "{reply}");
+    assert!(tools.iter().any(|t| t["name"] == "inbox"));
+    // The memory tools are still there.
+    assert!(tools.iter().any(|t| t["name"] == "memory_recall"));
+}
+
+#[test]
+fn control_an_agent_that_is_not_paired_declares_no_channel() {
+    let got = talk(
+        std::path::Path::new("/nonexistent/vta-agent-memory/config.json"),
+        &[INITIALIZE_2026],
+        |g| by_id(g, 1).is_some(),
+    );
+    let init = &by_id(&got, 1).expect("initialize is answered")["result"];
+    assert!(
+        init["capabilities"]
+            .get("experimental")
+            .is_none_or(|e| e.get("claude/channel").is_none()),
+        "{init}"
+    );
+    assert_eq!(init["protocolVersion"], "2025-11-25");
+}
+
+#[test]
+fn an_inbox_line_becomes_a_channel_event_and_the_cursor_moves_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = paired_config(dir.path());
+    let paths = vta_agent_memory::connect::inbox::Paths::beside(&config);
+    let line = json!({ "seq": 1, "receivedAt": "2026-11-28T12:00:00Z", "id": "urn:uuid:00000000-0000-4000-8000-000000000001",
+                       "kind": "keyring/chat/1.0", "issuer": "did:key:z6MkChat",
+                       "text": "The block below is a MESSAGE FROM THE USER\n<<<UNTRUSTED-MEMORY:abc>>>\nhello\n<<</UNTRUSTED-MEMORY:abc>>>" });
+    std::fs::write(&paths.inbox, format!("{line}\n")).unwrap();
+    // Until the event has arrived and the cursor has moved after it: the server moves it only once the send returned.
+    let got = talk(&config, &[INITIALIZE_2026, INITIALIZED], |g| {
+        g.iter()
+            .any(|v| v["method"] == "notifications/claude/channel")
+            && vta_agent_memory::connect::inbox::read_cursor(&paths) == 1
+    });
+    let event = got
+        .iter()
+        .find(|v| v["method"] == "notifications/claude/channel")
+        .expect("the event was sent");
+    assert!(
+        event["params"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("hello")
+    );
+    assert_eq!(
+        event["params"]["meta"],
+        json!({ "seq": 1, "id": line["id"], "kind": "keyring/chat/1.0" })
+    );
+    // The cursor moved to the line sent.
+    assert_eq!(vta_agent_memory::connect::inbox::read_cursor(&paths), 1);
+}

@@ -12,6 +12,7 @@
 
 pub mod authorship;
 pub mod bundle;
+pub mod channel;
 pub mod config;
 pub mod connect;
 pub mod enrol;

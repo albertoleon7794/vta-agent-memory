@@ -213,6 +213,18 @@ impl Outbox {
         self.wait_until = None;
     }
 
+    /// Whether a send may be made at `now`: not after a lasting refusal, and not inside a full queue's wait. For a
+    /// caller that keeps the outbox behind a lock and must not hold it across the send.
+    pub fn ready(&self, now: std::time::Instant) -> Result<(), SendError> {
+        if let Some(refusal) = &self.refused {
+            return Err(SendError::Refused(refusal.clone()));
+        }
+        if let Some(until) = self.wait_until.filter(|until| now < *until) {
+            return Err(SendError::WaitUntil(until));
+        }
+        Ok(())
+    }
+
     /// Send once, unless the mediator has already said no or asked to wait. Never retried here: the caller decides.
     pub async fn send<P: MediatorPort>(
         &self,
@@ -222,12 +234,7 @@ impl Outbox {
         body: Value,
         now: std::time::Instant,
     ) -> Result<(), SendError> {
-        if let Some(refusal) = &self.refused {
-            return Err(SendError::Refused(refusal.clone()));
-        }
-        if let Some(until) = self.wait_until.filter(|until| now < *until) {
-            return Err(SendError::WaitUntil(until));
-        }
+        self.ready(now)?;
         port.send(recipient, msg_type, body)
             .await
             .map_err(SendError::Transport)

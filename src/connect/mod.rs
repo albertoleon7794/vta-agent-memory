@@ -7,10 +7,10 @@
 //!
 //! What the core may not do is name a model vendor: it imports no Claude, Anthropic, OpenAI or other vendor
 //! library or crate, and `tests/connect_core_is_vendor_neutral.rs` fails on one.
-
 pub mod envelope;
 pub mod host;
 pub mod inbox;
+pub mod introduction;
 pub mod keys;
 pub mod mediator;
 pub mod pair;

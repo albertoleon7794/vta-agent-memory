@@ -10,6 +10,11 @@
 //! --granter-did`), which a lab run records as a fixture deviation. With no granter, every introduction is refused and
 //! said so in the log.
 //!
+//! **The envelope rules the introduction check does not apply** are applied here, before and after it, as for every
+//! other document ([`super::envelope`]): the DIDComm `type` and `id` must be the document's (P1's wire contract), the
+//! id a `urn:uuid` (both before the proof, since each only refuses), and, once the proof has verified, the type's and
+//! the payload's version major 1. `introduction::check` keeps its own rules and their order (proof first).
+//!
 //! **Files**, all owner-only and beside the configuration: `connect-granter.json`, `connect-introduction.json` (the
 //! introduction last accepted), and the inbox's own ([`super::inbox::Paths`]).
 
@@ -64,36 +69,95 @@ pub fn save_granter(config_path: &Path, granter: &Granter) -> anyhow::Result<()>
     save(&granter_path(config_path), granter)
 }
 
+/// `pair --granter-did`, checked before anything is minted: `None` when none was given, else a DID.
+pub fn parse_granter_did(given: Option<&str>) -> anyhow::Result<Option<String>> {
+    match given.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(did) => {
+            anyhow::ensure!(
+                did.starts_with("did:") && !did.chars().any(char::is_whitespace),
+                "`{did}` is not a DID, so nothing was started. Pass the granter's DID with --granter-did."
+            );
+            Ok(Some(did.to_string()))
+        }
+        None => Ok(None),
+    }
+}
+
 /// What a new pairing starts the agent's connect state with, the link having been shown at `link_shown_at`:
-/// - a seen-id store dated before the link was shown, less the skew a phone's clock may have
-///   ([`super::seen::MAX_AHEAD`]), so Keyring's first documents, all sent after the scan, are not older than it;
+/// - no granter but the one declared now: the last pairing's is removed **first**, so nothing below can leave it in
+///   place, and a value that is not a DID is refused before anything is written;
 /// - no introduction yet;
-/// - the granter only if one is declared now.
+/// - the seen-id store **kept** ([`super::seen::SeenIds::ensure`]): a re-pair keeps every seen id and every applied
+///   state, so it resets neither replay defence, and a `serve` still running holds its store untouched. Only a store
+///   that is missing is started, dated before the link was shown less the skew a phone's clock may have
+///   ([`super::seen::MAX_AHEAD`]), so Keyring's first documents, all sent after the scan, are not older than it.
 ///
-/// What a previous pairing left is cleared: it was for another key. Returns the granter recorded, if any.
+/// Returns the granter recorded, if any. `pair` checks `--granter-did` with [`parse_granter_did`] before it mints
+/// anything; the check here is the same, for any other caller.
 pub fn start_after_pairing(
     config_path: &Path,
     link_shown_at: DateTime<Utc>,
     granter_did: Option<&str>,
 ) -> anyhow::Result<Option<Granter>> {
-    let seen_path = super::seen::path_beside(config_path);
-    std::fs::remove_file(&seen_path).ok();
-    super::seen::SeenIds::open(&seen_path, link_shown_at - super::seen::MAX_AHEAD)?;
+    std::fs::remove_file(granter_path(config_path)).ok();
+    let declared = parse_granter_did(granter_did)?;
     std::fs::remove_file(introduction_path(config_path)).ok();
-    match granter_did.map(str::trim).filter(|g| !g.is_empty()) {
+    super::seen::SeenIds::ensure(
+        &super::seen::path_beside(config_path),
+        link_shown_at - super::seen::MAX_AHEAD,
+    )?;
+    match declared {
         Some(did) => {
-            anyhow::ensure!(did.starts_with("did:"), "`{did}` is not a DID");
             let granter = Granter {
-                did: did.to_string(),
+                did,
                 source: GranterSource::DeclaredByHand,
             };
             save_granter(config_path, &granter)?;
             Ok(Some(granter))
         }
-        None => {
-            std::fs::remove_file(granter_path(config_path)).ok();
-            Ok(None)
-        }
+        None => Ok(None),
+    }
+}
+
+/// The envelope rules an introduction must meet beside `introduction::check`'s own, before its proof: the DIDComm
+/// `type` and `id` are the document's, and the id is a `urn:uuid`. `None` when it meets them.
+fn introduction_wire_problem(message: &Value) -> Option<&'static str> {
+    let doc = &message["body"];
+    if message.get("type").and_then(Value::as_str).is_none()
+        || message.get("type") != doc.get("type")
+    {
+        return Some("the message's type is not its introduction's");
+    }
+    if message.get("id").and_then(Value::as_str).is_none() || message.get("id") != doc.get("id") {
+        return Some("the message's id is not its introduction's");
+    }
+    if !doc
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(super::envelope::is_urn_uuid)
+    {
+        return Some("the introduction's id is not a urn:uuid");
+    }
+    None
+}
+
+/// Once the proof has verified: the type's version and the payload's are both of major 1.
+fn introduction_version_problem(doc: &Value) -> Option<String> {
+    let major = |v: Option<&str>| {
+        v.and_then(|v| v.split_once('.'))
+            .and_then(|(major, minor)| {
+                Some((major.parse::<u64>().ok()?, minor.parse::<u64>().ok()?))
+            })
+            .map(|(major, _)| major)
+    };
+    let kind = doc.get("type").and_then(Value::as_str).unwrap_or_default();
+    let type_major = major(kind.rsplit_once('/').map(|(_, v)| v));
+    let payload_major = major(doc.pointer("/payload/version").and_then(Value::as_str));
+    match (type_major, payload_major) {
+        (Some(1), Some(1)) => None,
+        (t, p) => Some(format!(
+            "{kind} at payload version major {p:?} (type major {t:?}); this plugin reads major 1"
+        )),
     }
 }
 
@@ -145,12 +209,20 @@ impl Owner {
     /// Handle one message at `now`.
     pub async fn handle(&mut self, raw: &str, now: DateTime<Utc>) -> anyhow::Result<Handled> {
         let message: Option<Value> = serde_json::from_str(raw).ok();
+        // By the type without its version, so an introduction of another major is refused here in its own words
+        // rather than passed to the inbox.
         let is_introduction = message
             .as_ref()
             .and_then(|m| m.pointer("/body/type"))
             .and_then(Value::as_str)
-            == Some(INTRODUCTION);
+            .map(super::envelope::base_type)
+            == Some(super::envelope::base_type(INTRODUCTION));
         if let (true, Some(message)) = (is_introduction, message) {
+            if let Some(problem) = introduction_wire_problem(&message) {
+                return Ok(Handled::IntroductionRefused(format!(
+                    "malformed: {problem}"
+                )));
+            }
             return self.introduce(&message["body"], now).await;
         }
         let chat_did = self.introduced.as_ref().map(|i| i.chat_did.clone());
@@ -191,6 +263,11 @@ impl Owner {
             Ok(i) => i,
             Err(refusal) => return Ok(Handled::IntroductionRefused(refusal.code().into())),
         };
+        if let Some(problem) = introduction_version_problem(doc) {
+            return Ok(Handled::IntroductionRefused(format!(
+                "version-mismatch: {problem}"
+            )));
+        }
         if self
             .inbox
             .seen_mut()

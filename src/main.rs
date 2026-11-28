@@ -507,6 +507,10 @@ async fn run_connect_owner(
     )
     .loaded_session(session_key)
     .ok_or_else(|| anyhow::anyhow!("no session `{session_key}` in the session store"))?;
+    // The mediator the session signs in through, found as the SDK's connect finds it: from the pinned VTA's DID
+    // document. Only its problem reports are believed as refusals of this agent's sends.
+    let (mediator_did, _) =
+        setup::discover_didcomm_endpoint(&cfg.identity.vta_did, None, None).await?;
     let mut inbound = owner::Owner::open(
         config_path,
         session.client_did,
@@ -514,7 +518,15 @@ async fn run_connect_owner(
         chrono::Utc::now(),
     )?;
     let mut refusals = owner::Refusals(outbox);
-    match mediator::run_owner(store.client(), &mut inbound, &mut refusals, || false).await {
+    match mediator::run_owner(
+        store.client(),
+        &mediator_did,
+        &mut inbound,
+        &mut refusals,
+        || false,
+    )
+    .await
+    {
         mediator::Stopped::Asked => Ok(()),
         mediator::Stopped::Session(e) => Err(anyhow::anyhow!("{e}")),
     }
@@ -1100,6 +1112,9 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         c.vta_did.as_deref(),
         confirmed.as_deref(),
     )?;
+    // Beside the VTA's checks, before anything is minted: a mistyped granter fails here, not after the pairing.
+    let granter_did =
+        vta_agent_memory::connect::owner::parse_granter_did(c.granter_did.as_deref())?;
     let requested =
         (!c.capabilities.is_empty() || !c.purposes.is_empty()).then_some(RequestedScope {
             capabilities: c.capabilities,
@@ -1206,7 +1221,7 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
     if let Some(granter) = vta_agent_memory::connect::owner::start_after_pairing(
         &c.config_path,
         shown,
-        c.granter_did.as_deref(),
+        granter_did.as_deref(),
     )? {
         println!("  granter     {} (declared by hand)", granter.did);
     }

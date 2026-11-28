@@ -2,6 +2,8 @@
 //! across a restart and refused twice, chat from the introduced `chatDid` is kept, the mediator's refusals stop sends,
 //! and a new pairing starts a seen-id store dated before its link was shown.
 
+mod common;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -12,7 +14,7 @@ use vta_agent_memory::connect::inbox::{Dropped, Taken};
 use vta_agent_memory::connect::mediator::{Outbox, RefusalSink, SendError, SendRefusal};
 use vta_agent_memory::connect::owner::{
     Granter, GranterSource, Handled, Owner, Refusals, granter_path, introduction_path,
-    save_granter, start_after_pairing,
+    parse_granter_did, save_granter, start_after_pairing,
 };
 use vta_agent_memory::connect::seen::SeenIds;
 use vta_sdk::trust_task_sign::HolderKey;
@@ -147,7 +149,8 @@ async fn the_granters_introduction_is_kept_across_a_restart_and_chat_from_chat_d
     };
     assert_eq!(i.chat_did, f.v["dids"]["chatDid"].as_str().unwrap());
     assert!(introduction_path(&f.config).exists());
-    // A restart keeps it, and the same introduction again is refused.
+    // A restart keeps it, and the same introduction again is refused. The first process ends before the next opens.
+    drop(o);
     let mut reopened = owner(&f);
     assert_eq!(
         reopened.introduced().map(|i| i.id.clone()),
@@ -235,9 +238,29 @@ async fn a_refusal_of_a_send_reaches_the_outbox_and_stops_the_next_send() {
 }
 
 #[test]
-fn a_new_pairing_dates_its_seen_store_before_the_link_and_clears_what_the_last_one_left() {
+fn a_new_pairing_keeps_the_seen_store_and_clears_the_last_introduction_and_granter() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
+    let seen_path = vta_agent_memory::connect::seen::path_beside(&config);
+    let shown = at("2026-11-28T10:00:00Z");
+    // No store yet: one is started 5 minutes before the link was shown.
+    assert_eq!(start_after_pairing(&config, shown, None).unwrap(), None);
+    assert_eq!(
+        SeenIds::open(&seen_path, Utc::now()).unwrap().created_at(),
+        shown - Duration::seconds(300),
+        "5 minutes before the link was shown"
+    );
+    // A store with ids in it, and a last pairing's introduction and granter.
+    {
+        let mut seen = SeenIds::open(&seen_path, Utc::now()).unwrap();
+        seen.claim(
+            "urn:uuid:00000000-0000-4000-8000-000000000001",
+            shown,
+            shown,
+        )
+        .unwrap()
+        .unwrap();
+    }
     std::fs::write(introduction_path(&config), "{}").unwrap();
     save_granter(
         &config,
@@ -247,8 +270,8 @@ fn a_new_pairing_dates_its_seen_store_before_the_link_and_clears_what_the_last_o
         },
     )
     .unwrap();
-    let shown = at("2026-11-28T10:00:00Z");
-    assert_eq!(start_after_pairing(&config, shown, None).unwrap(), None);
+    let later = shown + Duration::hours(1);
+    assert_eq!(start_after_pairing(&config, later, None).unwrap(), None);
     assert!(
         !introduction_path(&config).exists(),
         "the last pairing's introduction is gone"
@@ -257,20 +280,135 @@ fn a_new_pairing_dates_its_seen_store_before_the_link_and_clears_what_the_last_o
         !granter_path(&config).exists(),
         "and its granter, none being declared now"
     );
-    let seen = SeenIds::open(
-        vta_agent_memory::connect::seen::path_beside(&config),
-        Utc::now(),
-    )
-    .unwrap();
-    assert_eq!(
-        seen.created_at(),
-        shown - Duration::seconds(300),
-        "5 minutes before the link was shown"
-    );
-    // Declared by hand, it is recorded as such; a non-DID is refused.
-    let g = start_after_pairing(&config, shown, Some("did:key:zGranter"))
+    // A re-pair resets neither replay defence: the ids and the store's date are kept.
+    let kept = SeenIds::open(&seen_path, Utc::now()).unwrap();
+    assert_eq!(kept.created_at(), shown - Duration::seconds(300));
+    assert!(kept.is_seen("urn:uuid:00000000-0000-4000-8000-000000000001", later));
+    drop(kept);
+    // Declared by hand, it is recorded as such.
+    let g = start_after_pairing(&config, later, Some("did:key:zGranter"))
         .unwrap()
         .unwrap();
     assert_eq!(g.source, GranterSource::DeclaredByHand);
-    assert!(start_after_pairing(&config, shown, Some("granter")).is_err());
+}
+
+#[test]
+fn a_mistyped_granter_is_refused_and_leaves_no_earlier_granter_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let shown = at("2026-11-28T10:00:00Z");
+    for bad in ["granter", "did key:z", " did:key:zA zB "] {
+        assert!(parse_granter_did(Some(bad)).is_err(), "{bad:?}");
+        save_granter(
+            &config,
+            &Granter {
+                did: "did:key:zOld".into(),
+                source: GranterSource::DeclaredByHand,
+            },
+        )
+        .unwrap();
+        assert!(
+            start_after_pairing(&config, shown, Some(bad)).is_err(),
+            "{bad:?}"
+        );
+        assert!(
+            !granter_path(&config).exists(),
+            "{bad:?}: the last pairing's granter is not left in place"
+        );
+    }
+    // Controls: nothing given is no granter, and a DID is taken as given.
+    assert_eq!(parse_granter_did(None).unwrap(), None);
+    assert_eq!(parse_granter_did(Some("  ")).unwrap(), None);
+    assert_eq!(
+        parse_granter_did(Some(" did:key:zGranter "))
+            .unwrap()
+            .as_deref(),
+        Some("did:key:zGranter")
+    );
+    assert!(start_after_pairing(&config, shown, Some("did:key:zGranter")).is_ok());
+    assert!(granter_path(&config).exists());
+}
+
+#[tokio::test]
+async fn an_introduction_must_meet_the_envelope_rules_the_check_does_not_apply() {
+    let f = paired(Some(f_granter()));
+    let mut o = owner(&f);
+    let doc = f.v["valid"][0]["document"].clone();
+    let mut other_id = json!({ "id": "urn:uuid:00000000-0000-4000-8000-000000009999", "type": doc["type"], "body": doc });
+    for (what, raw, words) in [
+        (
+            "another DIDComm type",
+            json!({ "id": doc["id"], "type": "keyring/agent/settings/1.0", "body": doc }),
+            "malformed: the message's type",
+        ),
+        (
+            "another DIDComm id",
+            other_id.take(),
+            "malformed: the message's id",
+        ),
+        (
+            "no DIDComm id",
+            json!({ "type": doc["type"], "body": doc }),
+            "malformed: the message's id",
+        ),
+    ] {
+        match o.handle(&raw.to_string(), f.now).await.unwrap() {
+            Handled::IntroductionRefused(why) => assert!(why.starts_with(words), "{what}: {why}"),
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+    // An id that is not a urn:uuid, carried the same on both.
+    let mut not_uuid = doc.clone();
+    not_uuid["id"] = json!("intro-1");
+    match o.handle(&wrap(&not_uuid), f.now).await.unwrap() {
+        Handled::IntroductionRefused(why) => assert!(why.contains("urn:uuid"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(o.introduced().is_none());
+    // Control: the same document, wrapped as Keyring's carrier sends it, introduces.
+    assert!(matches!(
+        o.handle(&wrap(&doc), f.now).await.unwrap(),
+        Handled::Introduced(_)
+    ));
+}
+
+#[tokio::test]
+async fn an_introduction_of_another_payload_major_is_refused_after_its_proof() {
+    // Signed afresh by a key the test holds, declared as the granter, so only the version differs.
+    let (did, private) = common::did_key();
+    let key = HolderKey::from_did_key(&did, &private).unwrap();
+    let f = paired(Some(&did));
+    let mut o = owner(&f);
+    let base = f.v["valid"][0]["document"].clone();
+    let doc_at = |version: &str, n: u32| {
+        let mut d = base.clone();
+        d.as_object_mut().unwrap().remove("proof");
+        d["issuer"] = json!(did);
+        d["id"] = json!(format!("urn:uuid:00000000-0000-4000-8000-{n:012}"));
+        d["payload"]["version"] = json!(version);
+        d
+    };
+    let signed = |mut d: Value| {
+        let key = &key;
+        async move {
+            vta_sdk::trust_task_sign::sign_object_for_assertion(&mut d, key)
+                .await
+                .unwrap();
+            d
+        }
+    };
+    let v2 = signed(doc_at("2.0", 801)).await;
+    match o.handle(&wrap(&v2), f.now).await.unwrap() {
+        Handled::IntroductionRefused(why) => {
+            assert!(why.starts_with("version-mismatch"), "{why}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(o.introduced().is_none());
+    // Control: the same document at 1.1, a higher minor, introduces.
+    let v11 = signed(doc_at("1.1", 802)).await;
+    assert!(matches!(
+        o.handle(&wrap(&v11), f.now).await.unwrap(),
+        Handled::Introduced(_)
+    ));
 }

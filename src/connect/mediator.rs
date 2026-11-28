@@ -17,6 +17,31 @@
 //! `authorization.send_forwarded` (no self-grant), `authorization.send` (a deny default), and `limits.queue.*` (the
 //! recipient's queue is full; the starter mediator refuses the 51st undelivered message, and over a socket there is
 //! no `Retry-After`, so [`QUEUE_FULL_WAIT`] is the plan's measured 30 s).
+//!
+//! **Only the mediator's own reports count.** The mediator writes its problem reports `from` its own DID and packs
+//! them authcrypt as that DID (`affinidi-messaging-mediator` at the pin `f6ed815`, `messages/error_response.rs` and
+//! `handlers/websocket/reports.rs`), so [`send_refusal`] believes a report only when its `from` is the mediator the
+//! session signed in through. That stops a stranger's report written plainly. It does not authenticate the report:
+//! the SDK hands on the plaintext `from` without saying it bound it to the sender's key, so a report that lies in
+//! `from` could still pass. That is why **no refusal latches for good**: a lasting one holds sends for
+//! [`REFUSAL_RECHECK`] and the next send after it goes out, so the mediator is asked again; a forger can at most hold
+//! sends while it keeps forging, and a real refusal is back on the next send. [`Outbox::clear`] ends a hold at once,
+//! and `serve`'s reconnect calls it after a new session, since the SDK's `acl-setup` makes the self-grant again on
+//! every connect.
+//!
+//! **A code this module does not know is held, not ignored.** The same mediator files emit codes beyond these five
+//! (at `f6ed815`: `authorization.sender.mismatch` in `routing.rs`, `authorization.relay.untrusted_peer` in `tsp.rs`,
+//! `authorization.access_list.denied` in `mux/connection.rs`, `authorization.did.session_mismatch` in
+//! `delivery_gate.rs`, `authorization.blocked` in `v1_mediation.rs`), and which of them reach a send of ours is not
+//! settled here. So any other problem report from the mediator is [`SendRefusal::Unclassified`]: sends are held for
+//! [`QUEUE_FULL_WAIT`], as for a full queue, and nothing claims a delivery the mediator may have refused. A hold is
+//! recoverable; a refusal let through is not.
+//!
+//! **A frame that is not a DIDComm message ends the session.** `vta-sdk` 0.94.0's `receive_next` returns `Err` when
+//! one inbound frame's plaintext does not parse as a DIDComm `Message` (`didcomm_session.rs:896-897`), and
+//! [`run_owner`] then stops with [`Stopped::Session`], which `serve` rebuilds. The SDK has unpacked the frame before
+//! that parse, so reaching it takes a mediator or SDK fault rather than a stranger's message; this module does not
+//! settle whether it can happen.
 
 use std::future::Future;
 use std::time::Duration;
@@ -27,6 +52,9 @@ use vta_sdk::error::VtaError;
 
 /// How long the owner waits for something to arrive before looking at its stop signal again.
 pub const POLL_SECS: u64 = 20;
+
+/// How long sends are held after a lasting refusal before the next one goes out and asks the mediator again.
+pub const REFUSAL_RECHECK: Duration = Duration::from_secs(300);
 
 /// How long a send waits after the mediator says the recipient's queue is full, when it gives no `Retry-After` (it
 /// never does over a socket). The plan's measurement of the starter mediator: `Retry-After: 30` (§2.4).
@@ -87,6 +115,9 @@ pub enum SendRefusal {
     SendNotAllowed,
     /// `limits.queue.*`: wait and try again; the send was not taken.
     QueueFull(QueueScope),
+    /// Any other problem report from the mediator, with its code (empty when it had none): held like a full queue,
+    /// because whether it refused a send of ours is not known.
+    Unclassified(String),
 }
 
 impl SendRefusal {
@@ -97,32 +128,45 @@ impl SendRefusal {
             Self::QueueFull(_) => {
                 "Your phone has too many of this agent's messages waiting. The next one goes when it has caught up."
             }
+            Self::Unclassified(_) => {
+                "Your mediator turned down something this agent sent, for a reason this plugin doesn't know. The next \
+                 message waits a moment before it goes."
+            }
         }
     }
 
-    /// Whether sending again later can work without anyone changing anything.
+    /// Whether sending again later can work without anyone changing anything: a full queue drains as the phone
+    /// collects, so it counts as "not taken yet" rather than as a refusal, and the crate's rule of no retry after a
+    /// refusal is kept. An unclassified report is held the same way, because a hold is the side that can be undone.
     pub fn is_temporary(&self) -> bool {
-        matches!(self, Self::QueueFull(_))
+        matches!(self, Self::QueueFull(_) | Self::Unclassified(_))
     }
 }
 
-/// A problem report's refusal of a send, by its code, or `None` for anything else (including a problem report about
-/// something other than a send, which is the inbox's to log).
-pub fn send_refusal(message: &Value) -> Option<SendRefusal> {
+/// A problem report from `mediator_did` (the mediator this session signed in through), as a refusal of a send, or
+/// `None` for anything else. A problem report from anyone else is not believed and goes to the inbox, which drops it
+/// as not an envelope; a report from the mediator with a code not named here is [`SendRefusal::Unclassified`].
+pub fn send_refusal(message: &Value, mediator_did: &str) -> Option<SendRefusal> {
     if message.get("type").and_then(Value::as_str) != Some(PROBLEM_REPORT) {
         return None;
     }
-    let code = message.pointer("/body/code").and_then(Value::as_str)?;
-    // `e.p.<code>`, sometimes with a scope letter other than `p`; the code proper is what follows the second dot.
-    let code = code.splitn(3, '.').nth(2).unwrap_or(code);
-    match code {
-        "authorization.send_forwarded" => Some(SendRefusal::ForwardNotAllowed),
-        "authorization.send" => Some(SendRefusal::SendNotAllowed),
-        "limits.queue.peer" => Some(SendRefusal::QueueFull(QueueScope::Peer)),
-        "limits.queue.sender" => Some(SendRefusal::QueueFull(QueueScope::Sender)),
-        "limits.queue.recipient" => Some(SendRefusal::QueueFull(QueueScope::Recipient)),
-        _ => None,
+    if message.get("from").and_then(Value::as_str) != Some(mediator_did) {
+        return None;
     }
+    let raw = message
+        .pointer("/body/code")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    // `e.p.<code>`, sometimes with a scope letter other than `p`; the code proper is what follows the second dot.
+    let code = raw.splitn(3, '.').nth(2).unwrap_or(raw);
+    Some(match code {
+        "authorization.send_forwarded" => SendRefusal::ForwardNotAllowed,
+        "authorization.send" => SendRefusal::SendNotAllowed,
+        "limits.queue.peer" => SendRefusal::QueueFull(QueueScope::Peer),
+        "limits.queue.sender" => SendRefusal::QueueFull(QueueScope::Sender),
+        "limits.queue.recipient" => SendRefusal::QueueFull(QueueScope::Recipient),
+        _ => SendRefusal::Unclassified(raw.to_string()),
+    })
 }
 
 /// Where the owner hands every message that is not a refusal of its own sends: the inbox, which verifies each
@@ -147,10 +191,12 @@ pub enum Stopped {
     Session(VtaError),
 }
 
-/// The owner's loop: receive until `stop` says so, sorting refusals of this agent's sends from everything else.
-/// Message by message, in order; a message that is not JSON is still handed on (the inbox refuses it and says so).
+/// The owner's loop: receive until `stop` says so, sorting the mediator's refusals of this agent's sends (from
+/// `mediator_did` only) from everything else. Message by message, in order; a message that is not JSON is still
+/// handed on (the inbox refuses it and says so).
 pub async fn run_owner<P: MediatorPort>(
     port: &P,
+    mediator_did: &str,
     inbox: &mut impl InboundSink,
     refusals: &mut impl RefusalSink,
     mut stop: impl FnMut() -> bool,
@@ -163,7 +209,7 @@ pub async fn run_owner<P: MediatorPort>(
             Ok(Some(raw)) => match serde_json::from_str::<Value>(&raw)
                 .ok()
                 .as_ref()
-                .and_then(send_refusal)
+                .and_then(|m| send_refusal(m, mediator_did))
             {
                 Some(refusal) => refusals.refused(refusal),
                 None => inbox.accept(&raw).await,
@@ -177,7 +223,8 @@ pub async fn run_owner<P: MediatorPort>(
 /// Why a send did not go.
 #[derive(Debug)]
 pub enum SendError {
-    /// The mediator has refused this agent's sends, and nothing here changes that: [`CANNOT_SEND_LINE`].
+    /// The mediator refused this agent's sends: held until [`REFUSAL_RECHECK`] has passed or [`Outbox::clear`] runs,
+    /// then the next send asks again. Its line is [`CANNOT_SEND_LINE`].
     Refused(SendRefusal),
     /// The recipient's queue was full: wait until then.
     WaitUntil(std::time::Instant),
@@ -186,10 +233,11 @@ pub enum SendError {
 }
 
 /// The send side. It remembers the mediator's last word about this agent's sends, as the owner reports it, so a
-/// send after a lasting refusal is not made at all, and one inside a full queue's wait is held, not retried at once.
+/// send inside a lasting refusal's [`REFUSAL_RECHECK`] is not made at all, and one inside a full queue's wait is held,
+/// not retried at once. Neither is for good: the first send after the hold goes out and asks the mediator again.
 #[derive(Debug, Default)]
 pub struct Outbox {
-    refused: Option<SendRefusal>,
+    refused: Option<(SendRefusal, std::time::Instant)>,
     wait_until: Option<std::time::Instant>,
 }
 
@@ -203,20 +251,23 @@ impl Outbox {
         if refusal.is_temporary() {
             self.wait_until = Some(now + QUEUE_FULL_WAIT);
         } else {
-            self.refused = Some(refusal);
+            self.refused = Some((refusal, now + REFUSAL_RECHECK));
         }
     }
 
-    /// The self-grant was made again (a new session, or the owner fixed the mediator): sends may go.
+    /// The self-grant was made again (a new session, or the owner fixed the mediator): sends may go. `serve` calls it
+    /// after each reconnect.
     pub fn clear(&mut self) {
         self.refused = None;
         self.wait_until = None;
     }
 
-    /// Whether a send may be made at `now`: not after a lasting refusal, and not inside a full queue's wait. For a
-    /// caller that keeps the outbox behind a lock and must not hold it across the send.
+    /// Whether a send may be made at `now`: not inside a lasting refusal's [`REFUSAL_RECHECK`], and not inside a full
+    /// queue's wait. For a caller that keeps the outbox behind a lock and must not hold it across the send.
     pub fn ready(&self, now: std::time::Instant) -> Result<(), SendError> {
-        if let Some(refusal) = &self.refused {
+        if let Some((refusal, until)) = &self.refused
+            && now < *until
+        {
             return Err(SendError::Refused(refusal.clone()));
         }
         if let Some(until) = self.wait_until.filter(|until| now < *until) {

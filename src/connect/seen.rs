@@ -11,8 +11,18 @@
 //! refused as stale on its own, so it is dropped. **A store that is missing or unreadable fails closed on old
 //! documents:** a new one is started, and anything issued before its creation time is refused, because the ids that
 //! would have refused a replay of it are gone.
+//!
+//! **One writer.** The store is read once, at [`SeenIds::open`], and every change writes the whole of it back, so two
+//! holders of one file would each write their own copy over the other's: an old copy written back undoes the newer
+//! ids and applied state, which fails open. So `open` takes an exclusive lock on a sidecar file
+//! (`connect-seen.json.lock`) and holds it for the store's life; a second `open` while it is held is refused, in its
+//! own words. The lock is advisory (`File::try_lock`, an `flock` on Unix): it binds this crate's own processes, which
+//! are the only writers. A `pair` run beside a running `serve` uses [`SeenIds::ensure`], which never writes a file
+//! someone holds. Each write goes to a temporary file beside the store and is renamed over it, so a crash mid-write
+//! leaves the old store or the new one, never a cut one.
 
 use std::collections::BTreeMap;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
@@ -56,26 +66,75 @@ pub enum NotClaimed {
 pub struct SeenIds {
     path: Option<PathBuf>,
     stored: Stored,
+    /// The exclusive lock on the sidecar file, held for the store's life and released when it is dropped.
+    _lock: Option<File>,
+}
+
+/// The sidecar file whose lock makes one process the store's only writer.
+fn lock_path(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".lock");
+    PathBuf::from(p)
+}
+
+/// Take the store's lock, or say who cannot: `Ok(None)` when another holder has it.
+fn try_lock(path: &Path) -> anyhow::Result<Option<File>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path(path))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn read_stored(path: &Path) -> Option<Stored> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Stored>(&raw).ok())
+        .filter(|s| s.version == STORE_VERSION)
+}
+
+/// Write the whole store through a temporary file beside it, renamed over it.
+fn write_whole(path: &Path, stored: &Stored) -> anyhow::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    crate::config::write_owner_only(&tmp, &serde_json::to_string_pretty(stored)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 impl SeenIds {
-    /// Open the store at `path`. A missing or unreadable file starts a new store created at `now`, written at once,
-    /// so its creation time survives a restart and the fail-closed rule holds from this moment.
+    /// Open the store at `path`, as its only writer for as long as the returned store lives. A missing or unreadable
+    /// file starts a new store created at `now`, written at once, so its creation time survives a restart and the
+    /// fail-closed rule holds from this moment. Refused while another holder has the store open.
     pub fn open(path: impl Into<PathBuf>, now: DateTime<Utc>) -> anyhow::Result<Self> {
         let path = path.into();
-        let read = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Stored>(&raw).ok())
-            .filter(|s| s.version == STORE_VERSION);
-        let opened = match read {
+        let Some(lock) = try_lock(&path)? else {
+            anyhow::bail!(
+                "another process already has this agent's seen-id store open ({}), most likely a running `serve`. \
+                 Only one may write it, so this one does not start; stop the other first.",
+                path.display()
+            );
+        };
+        let opened = match read_stored(&path) {
             Some(stored) => Self {
                 path: Some(path),
                 stored,
+                _lock: Some(lock),
             },
             None => {
                 let store = Self {
                     path: Some(path),
                     stored: Stored::new(now),
+                    _lock: Some(lock),
                 };
                 store.save()?;
                 store
@@ -84,11 +143,25 @@ impl SeenIds {
         Ok(opened)
     }
 
+    /// Make sure a store exists at `path`, keeping the one there: a store missing or unreadable is started at
+    /// `created_at`. A store another holder has open is left alone, since that holder is writing it and has it whole
+    /// in memory. Never drops a seen id or an applied state, so a re-pair keeps both replay defences.
+    pub fn ensure(path: &Path, created_at: DateTime<Utc>) -> anyhow::Result<()> {
+        let Some(_lock) = try_lock(path)? else {
+            return Ok(());
+        };
+        if read_stored(path).is_none() {
+            write_whole(path, &Stored::new(created_at))?;
+        }
+        Ok(())
+    }
+
     /// A store held only in memory, created at `now`: for tests and for a receiver with nowhere to write.
     pub fn in_memory(now: DateTime<Utc>) -> Self {
         Self {
             path: None,
             stored: Stored::new(now),
+            _lock: None,
         }
     }
 
@@ -156,9 +229,7 @@ impl SeenIds {
 
     fn save(&self) -> anyhow::Result<()> {
         match &self.path {
-            Some(path) => {
-                crate::config::write_owner_only(path, &serde_json::to_string_pretty(&self.stored)?)
-            }
+            Some(path) => write_whole(path, &self.stored),
             None => Ok(()),
         }
     }

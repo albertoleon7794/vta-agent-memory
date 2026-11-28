@@ -12,3 +12,4 @@ pub mod host;
 pub mod keys;
 pub mod pair;
 pub mod pairing;
+pub mod vdc;

@@ -292,8 +292,13 @@ impl Owner {
             .and_then(|p| p.get("vdc"))
             .cloned()
             .unwrap_or(Value::Null);
-        // The grant's signer must be the persona before anything is resolved: a resolver is built only for a grant
-        // whose proof names the persona's own DID.
+        // The persona's own rule first, with no network; then the grant's signer must be the persona before anything
+        // is resolved, so a resolver is built only for a grant whose proof names the persona's own DID.
+        if let super::persona::PersonaResolution::Refused(words) =
+            super::persona::persona_resolution(&introduced.owner_persona_did, &self.vta_did)
+        {
+            return Ok(VdcOutcome::PersonaNotResolved(words));
+        }
         if !super::vdc::signed_by(&grant, &introduced.owner_persona_did) {
             return Ok(VdcOutcome::Refused(
                 super::vdc::VdcProblem::GrantProof.code().into(),

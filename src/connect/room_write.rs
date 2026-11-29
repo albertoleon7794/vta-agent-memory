@@ -18,6 +18,10 @@
 //!    and pass the SDK's public-only guard ([`endpoint_allowed`]); the POST goes through the SDK's hardened
 //!    foreign-fetch client, whose resolver refuses a name that answers with a private address.
 //!
+//! **The host lookup is held to D52's bounds by its own checks**, not by anything the environment sets: the real
+//! port ([`NetworkHost`]) takes only a `did:webvh` on a public host name ([`host_did_allowed`]) before anything
+//! resolves it, and will not start in a process that allows private DID hosts.
+//!
 //! Before the send, the writer records its intent in `connect-room-writes.jsonl` (owner-only, one JSON line per
 //! write), so a restart can tell a write never sent from one sent whose answer was lost, by reading the room for the
 //! record's `key`.
@@ -85,7 +89,13 @@ pub struct NetworkHost {
 }
 
 impl NetworkHost {
+    /// The real port. Refused in a process that allows private DID hosts (`VTA_ALLOW_PRIVATE_ENDPOINTS`, or the
+    /// SDK's process-wide opt-in): the host lookup's bounds are D52's and do not widen with the environment.
     pub async fn new() -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !vta_sdk::resolver::allow_private_did_hosts(),
+            "this process allows private DID hosts, so the agent does not write to room hosts from it"
+        );
         let did = vta_sdk::resolver::shared_did_resolver(None)
             .await
             .map_err(|e| anyhow::anyhow!("the DID resolver did not start: {e}"))?;
@@ -97,6 +107,8 @@ impl NetworkHost {
 
 impl HostPort for NetworkHost {
     async fn host_document(&self, host_did: &str) -> Result<Value, String> {
+        host_did_allowed(host_did)?;
+        // The shared resolver is one client per runtime and host policy, the one `resolver` verifies with.
         let did = vta_sdk::resolver::shared_did_resolver(None)
             .await
             .map_err(|e| format!("the DID resolver did not start: {e}"))?;
@@ -142,6 +154,8 @@ pub enum WriteRefusal {
     RoomNotOffered(String),
     /// The VTA gave no `write` leaf: without one the agent does not write (plan §3.13).
     NoWriteLeaf(String),
+    /// The room profile's rule for the body's members could not be read, so nothing was sent.
+    ProfileUnreadable(String),
     /// The host's DID document names no `TrustTaskHTTPS` endpoint, or one this writer may not reach.
     NoReachableEndpoint(String),
     /// The host could not be reached, or its answer read.
@@ -157,6 +171,7 @@ impl WriteRefusal {
         match self {
             Self::RoomNotOffered(_) => "room-not-offered",
             Self::NoWriteLeaf(_) => "no-write-leaf",
+            Self::ProfileUnreadable(_) => "profile-unreadable",
             Self::NoReachableEndpoint(_) => "no-reachable-endpoint",
             Self::HostUnreachable(_) => "host-unreachable",
             Self::AnswerNotFromHost(_) => "answer-not-from-host",
@@ -187,6 +202,17 @@ pub fn trust_task_endpoint(document: &Value) -> Option<String> {
         [one] => Some(one.clone()),
         _ => None,
     }
+}
+
+/// The room host DIDs the real lookup takes: a `did:webvh` whose host is a public host name, by the same rule as an
+/// endpoint ([`endpoint_allowed`]). Any other method is refused before anything resolves it: a `did:scid` may name
+/// another host to fetch from, and a `did:web` or `did:webs` may sit on an IP literal.
+pub fn host_did_allowed(did: &str) -> Result<(), String> {
+    let Some(host) = super::persona::webvh_host(did) else {
+        return Err(format!("{did} is not a did:webvh, so it is not looked up"));
+    };
+    endpoint_allowed(&format!("https://{host}/"))
+        .map_err(|why| format!("{did} is not on a public host name: {why}"))
 }
 
 /// D52's sixth bound: `https`, a host that is a domain name (never an IP literal), and the SDK's public-only guard.
@@ -323,14 +349,18 @@ pub async fn write(
     // The room profile's members: one it does not list is dropped from the body, never sent.
     let mut body = body;
     let mut dropped_members = Vec::new();
-    if let Err(VtaError::RecordMembersNotPermitted { refused, .. }) = vta
+    match vta
         .check_members(room_id, &room.host_did, &Value::Object(body.clone()))
         .await
     {
-        for member in &refused {
-            body.remove(member);
+        Ok(()) => {}
+        Err(VtaError::RecordMembersNotPermitted { refused, .. }) => {
+            for member in &refused {
+                body.remove(member);
+            }
+            dropped_members = refused;
         }
-        dropped_members = refused;
+        Err(e) => return Ok(Err(WriteRefusal::ProfileUnreadable(e.to_string()))),
     }
     let presentation = match vta.present_write(room_id).await {
         Ok(reply) => reply.get("presentation").cloned().unwrap_or(reply),

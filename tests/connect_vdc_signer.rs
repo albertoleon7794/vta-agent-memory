@@ -43,7 +43,8 @@ fn grant_from(persona: &str, verification_method: &str) -> Value {
 
 #[tokio::test]
 async fn a_grant_whose_proof_names_another_host_is_refused_without_contacting_it() {
-    // Local hosts may be resolved in this test process only, so both listeners are reachable.
+    // Local hosts may be resolved in this test process only, so both listeners are reachable. (An IP literal is
+    // refused before any fetch, so they are named by `localhost`.)
     vta_sdk::http::set_allow_private_endpoints(true);
     let resolver =
         TrustTaskVmResolver::new(vta_sdk::resolver::shared_did_resolver(None).await.unwrap());
@@ -51,8 +52,8 @@ async fn a_grant_whose_proof_names_another_host_is_refused_without_contacting_it
     let agent = vectors()["agentDid"].as_str().unwrap().to_string();
     let (persona_port, persona_hits) = counting_listener();
     let (other_port, other_hits) = counting_listener();
-    let persona = format!("did:webvh:QmPersona:127.0.0.1%3A{persona_port}");
-    let other = format!("did:webvh:QmOther:127.0.0.1%3A{other_port}#key-0");
+    let persona = format!("did:webvh:QmPersona:localhost%3A{persona_port}");
+    let other = format!("did:webvh:QmOther:localhost%3A{other_port}#key-0");
 
     let foreign = grant_from(&persona, &other);
     assert!(!signed_by(&foreign, &persona));

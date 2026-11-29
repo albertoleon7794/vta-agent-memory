@@ -4,15 +4,16 @@
 //!
 //! - **The owner** is the current introduction's `ownerPersonaDid`; **the handle** is the one Keyring last sent in its
 //!   `settings` ([`super::settings::Settings::handle`]). Before an introduction nothing is read.
-//! - **An owner mention** becomes an inbox line ([`super::inbox::keep_room_mention`]), fenced as a room message. A line
-//!   already kept for the same record and version is not kept again, so reading a record twice delivers it once.
+//! - **An owner mention** becomes a line of the **room inbox** ([`super::inbox::keep_room_mention`],
+//!   `connect-room-inbox.jsonl`), fenced as a room message, and never a line of the chat's. A line already kept for the
+//!   same record and version is not kept again, so reading a record twice delivers it once.
 //! - **Another member's mention** is returned, and never reaches the inbox, so it never reaches the model.
 //! - **Everything else** (not for this agent, or dropped before matching) is logged by its reason and goes nowhere.
 //! - **A room's watermark moves** ([`super::room_read::commit`]) only once every owner mention it read is kept. A room
 //!   whose mention could not be kept is read again on the next pass.
 //!
-//! One room's refusal (no leaf, an unreachable host, an answer not the host's) is logged and the pass goes on to the
-//! next room.
+//! One room's refusal (no leaf, an unreachable host, an answer not the host's), or a failure of this machine's in
+//! reading it or writing its watermark, is logged and the pass goes on to the next room.
 
 use std::path::Path;
 
@@ -42,8 +43,11 @@ pub struct Pass {
     pub others: Vec<OtherMention>,
     /// Rooms not read, with the refusal's code.
     pub refused: Vec<(String, &'static str)>,
-    /// Rooms whose watermark did not move, because a mention in it could not be kept.
+    /// Rooms whose watermark did not move, because a mention in it could not be kept or the watermark not written.
     pub held: Vec<String>,
+    /// Rooms whose read failed for a reason of this machine's (a request that could not be signed, a file that could
+    /// not be read), with the error's words. The pass goes on to the next room.
+    pub failed: Vec<(String, String)>,
 }
 
 /// Read every room the current pairing offered, once.
@@ -71,11 +75,17 @@ pub async fn poll_rooms_once(
         handle: settings.handle.as_deref(),
     };
     for room in super::room_offer::current(config_path) {
-        let polled = match poll(config_path, vta, host, key_a, agent_did, &room.room_id).await? {
-            Ok(p) => p,
-            Err(refusal) => {
+        // Each room on its own: neither a refusal nor a failure in one stops the pass.
+        let polled = match poll(config_path, vta, host, key_a, agent_did, &room.room_id).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(refusal)) => {
                 log_refusal(&room.room_id, &refusal);
                 pass.refused.push((room.room_id.clone(), refusal.code()));
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(room = %room.room_id, error = %e, "a room could not be read; the pass goes on");
+                pass.failed.push((room.room_id.clone(), e.to_string()));
                 continue;
             }
         };
@@ -86,7 +96,7 @@ pub async fn poll_rooms_once(
                     key, version, text, ..
                 } => {
                     match keep_room_mention(
-                        &paths,
+                        config_path,
                         &room.room_id,
                         &key,
                         version,
@@ -121,9 +131,10 @@ pub async fn poll_rooms_once(
                 }
             }
         }
-        if all_kept {
-            commit(config_path, &polled)?;
-        } else {
+        if !all_kept {
+            pass.held.push(room.room_id.clone());
+        } else if let Err(e) = commit(config_path, &polled) {
+            tracing::warn!(room = %room.room_id, error = %e, "a room's watermark could not be written; it is read again next time");
             pass.held.push(room.room_id.clone());
         }
     }

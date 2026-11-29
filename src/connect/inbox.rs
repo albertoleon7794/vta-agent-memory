@@ -14,8 +14,12 @@
 //! id is released and the next copy is taken. `connect-inbox.cursor` (`{ seq }`) is the last line handed to a session;
 //! the inbox never moves it, its readers do ([`advance_cursor`]), so a line is never lost between them.
 //!
-//! **Two writers.** The mediator session and the room reader both keep lines ([`keep_room_mention`]). Each append
-//! holds the file's exclusive lock from reading the last `seq` to its write, so no two lines share a `seq`.
+//! **The room inbox is a file of its own** (`connect-room-inbox.jsonl`, with `connect-room-inbox.cursor`;
+//! [`Paths::room_beside`]). The room reader keeps the owner's room mentions there ([`keep_room_mention`]), never in
+//! `connect-inbox.jsonl`, so the chat's readers (the channel, the `inbox` tool and `inbox` on the command line) never
+//! open it, and the room-only session (plan D56) reads it alone, with its own cursor. Each append holds the file's
+//! exclusive lock from reading the last `seq` to its write, and the file is created owner-only without truncating,
+//! so two writers never give two lines one `seq` and never lose a line.
 //!
 //! **What is applied, not kept.** `settings` sets the plugin's own settings file ([`super::settings`]) and adds no line.
 //!
@@ -64,6 +68,17 @@ impl Paths {
         Self {
             inbox: config_path.with_file_name("connect-inbox.jsonl"),
             cursor: config_path.with_file_name("connect-inbox.cursor"),
+            seen: super::seen::path_beside(config_path),
+            settings: settings::path_beside(config_path),
+        }
+    }
+
+    /// The room inbox's files: the room-only session's lines and its own cursor, apart from the chat's. Its `seen` and
+    /// `settings` are the chat's, which nothing here writes through these paths.
+    pub fn room_beside(config_path: &Path) -> Self {
+        Self {
+            inbox: config_path.with_file_name("connect-room-inbox.jsonl"),
+            cursor: config_path.with_file_name("connect-room-inbox.cursor"),
             seen: super::seen::path_beside(config_path),
             settings: settings::path_beside(config_path),
         }
@@ -282,13 +297,19 @@ fn append_next_seeing(
     build: impl FnOnce(u64, &[Event]) -> Option<Event>,
 ) -> anyhow::Result<Option<Event>> {
     use std::io::{Read, Seek};
-    if !path.exists() {
-        crate::config::write_owner_only(path, "")?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
     }
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .open(path)?;
+    // Created owner-only if missing, never truncated: a second writer that finds no file must not empty one the
+    // first has just written.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
     file.lock()?;
     let mut raw = String::new();
     file.seek(std::io::SeekFrom::Start(0))?;
@@ -309,16 +330,28 @@ fn append_next_seeing(
     Ok(Some(event))
 }
 
+/// A room line's id: `room:<len>:<roomId>:<len>:<key>:<version>`, each part's length (in bytes) before it, so no two
+/// records share one: a room `did:x:a` with key `b` is not a room `did:x` with key `a:b`.
+pub fn room_line_id(room_id: &str, key: &str, version: u64) -> String {
+    format!(
+        "room:{}:{room_id}:{}:{key}:{version}",
+        room_id.len(),
+        key.len()
+    )
+}
+
 /// The kind of a line the room reader keeps: the owner mentioned this agent in a room (plan §3.6). Not an envelope
 /// type: it is the plugin's own, and nothing arrives under it from Keyring.
 pub const ROOM_MENTION: &str = "room-mention";
 
 /// Keep the owner's mention of this agent in a room as the next line, its text fenced as a room message
 /// ([`Provenance::Room`]): `issuer` the record's author as the host recorded it, `payload` the room and record, as
-/// identifiers. The line's id is `room:<roomId>:<key>:<version>`, and a line already kept under it is not kept twice,
-/// since the reader reads a record at least once. Answers the line kept, or `None` for one already there.
+/// identifiers. It goes to the room inbox beside `config_path` ([`Paths::room_beside`]), never to the chat's.
+///
+/// The line's id is [`room_line_id`], and a line already kept under it is not kept twice, since the reader reads a
+/// record at least once. Answers the line kept, or `None` for one already there.
 pub fn keep_room_mention(
-    paths: &Paths,
+    config_path: &Path,
     room_id: &str,
     key: &str,
     version: u64,
@@ -326,7 +359,8 @@ pub fn keep_room_mention(
     text: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<Event>> {
-    let id = format!("room:{room_id}:{key}:{version}");
+    let id = room_line_id(room_id, key, version);
+    let paths = Paths::room_beside(config_path);
     append_next_seeing(&paths.inbox, |seq, kept| {
         if kept.iter().any(|e| e.id == id) {
             return None;

@@ -87,13 +87,15 @@ fn offered_room(host_did: &str) -> (tempfile::TempDir, PathBuf) {
 #[derive(Default)]
 struct FakeVta {
     no_leaf: bool,
+    /// No leaf for this one room.
+    no_leaf_for: Option<String>,
     calls: RefCell<usize>,
 }
 
 impl ReadVta for FakeVta {
     async fn present_read(&self, room_id: &str) -> Result<Value, VtaError> {
         *self.calls.borrow_mut() += 1;
-        if self.no_leaf {
+        if self.no_leaf || self.no_leaf_for.as_deref() == Some(room_id) {
             return Err(VtaError::Validation(
                 "no room-present grant for this room".into(),
             ));
@@ -843,7 +845,7 @@ async fn an_unreadable_places_file_is_moved_aside_and_the_room_starts_a_new_base
 // --- one pass over every offered room (RM3c) ------------------------------------------------------------------------
 
 use vta_agent_memory::connect::inbox::{
-    Paths, ROOM_MENTION, keep_room_mention, pending, read_events,
+    Paths, ROOM_MENTION, keep_room_mention, pending, read_events, room_line_id,
 };
 use vta_agent_memory::connect::room_poll::{OtherMention, poll_rooms_once};
 use vta_agent_memory::connect::settings::Settings;
@@ -907,13 +909,13 @@ async fn an_owner_mention_becomes_one_fenced_inbox_line_and_anyone_elses_never_d
             version: 3
         }]
     );
-    let paths = Paths::beside(&config);
+    let paths = Paths::room_beside(&config);
     let lines = pending(&paths).unwrap();
     assert_eq!(lines.len(), 1, "only the owner's mention reaches the inbox");
     let line = &lines[0];
     assert_eq!(line.kind, ROOM_MENTION);
     assert_eq!(line.issuer, OWNER);
-    assert_eq!(line.id, format!("room:{ROOM}:m1:2"));
+    assert_eq!(line.id, room_line_id(ROOM, "m1", 2));
     assert_eq!(
         line.payload,
         Some(json!({ "roomId": ROOM, "key": "m1", "version": 2 }))
@@ -946,18 +948,33 @@ async fn an_owner_mention_becomes_one_fenced_inbox_line_and_anyone_elses_never_d
 async fn a_mention_read_twice_is_kept_once() {
     let (agent, host) = (party(), party());
     let (_dir, config) = offered_room(&host.did);
-    let paths = Paths::beside(&config);
-    let first =
-        keep_room_mention(&paths, ROOM, "m1", 2, OWNER, "@notes-helper-7f3k hi", now()).unwrap();
+    let first = keep_room_mention(
+        &config,
+        ROOM,
+        "m1",
+        2,
+        OWNER,
+        "@notes-helper-7f3k hi",
+        now(),
+    )
+    .unwrap();
     assert!(first.is_some());
     assert!(
-        keep_room_mention(&paths, ROOM, "m1", 2, OWNER, "@notes-helper-7f3k hi", now())
-            .unwrap()
-            .is_none()
+        keep_room_mention(
+            &config,
+            ROOM,
+            "m1",
+            2,
+            OWNER,
+            "@notes-helper-7f3k hi",
+            now()
+        )
+        .unwrap()
+        .is_none()
     );
     // Control: a later version of the record is another line.
     let edited = keep_room_mention(
-        &paths,
+        &config,
         ROOM,
         "m1",
         3,
@@ -1000,7 +1017,7 @@ async fn a_mention_that_cannot_be_kept_holds_the_rooms_watermark_until_it_is() {
         .borrow_mut()
         .push(held("m1", 2, OWNER, "@notes-helper-7f3k please"));
     // The inbox cannot be written: a folder where its file goes.
-    let inbox = Paths::beside(&config).inbox;
+    let inbox = Paths::room_beside(&config).inbox;
     let _ = std::fs::remove_file(&inbox);
     std::fs::create_dir(&inbox).unwrap();
     let held_pass = poll_rooms_once(
@@ -1059,13 +1076,12 @@ async fn a_room_that_cannot_be_read_does_not_stop_the_pass() {
 fn two_writers_never_give_two_lines_one_seq() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
-    let paths = Paths::beside(&config);
     let threads: Vec<_> = (0..8)
         .map(|t| {
-            let paths = paths.clone();
+            let config = config.clone();
             std::thread::spawn(move || {
                 for i in 0..25 {
-                    keep_room_mention(&paths, ROOM, &format!("k{t}-{i}"), 1, OWNER, "x", now())
+                    keep_room_mention(&config, ROOM, &format!("k{t}-{i}"), 1, OWNER, "x", now())
                         .unwrap();
                 }
             })
@@ -1074,10 +1090,205 @@ fn two_writers_never_give_two_lines_one_seq() {
     for t in threads {
         t.join().unwrap();
     }
-    let seqs: Vec<u64> = read_events(&paths.inbox)
+    let seqs: Vec<u64> = read_events(&Paths::room_beside(&config).inbox)
         .unwrap()
         .iter()
         .map(|e| e.seq)
         .collect();
     assert_eq!(seqs, (1..=200).collect::<Vec<u64>>());
+}
+
+// --- the room inbox is apart from the chat's (D56) -------------------------------------------------------------------
+
+/// A chat line in the chat's inbox, as the mediator session keeps one.
+fn chat_line(config: &Path, seq: u64, text: &str) {
+    use std::io::Write;
+    let event = vta_agent_memory::connect::inbox::Event {
+        seq,
+        received_at: "2026-11-29T12:00:00Z".into(),
+        id: format!("urn:uuid:00000000-0000-4000-8000-{seq:012}"),
+        kind: "keyring/agent/chat/1.0".into(),
+        issuer: CHAT.into(),
+        issued_at: None,
+        text: Some(text.into()),
+        payload: None,
+    };
+    let path = Paths::beside(config).inbox;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(f, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_kept_room_mention_never_reaches_the_chats_readers_and_the_room_reader_never_sees_chat() {
+    use vta_agent_memory::channel::{deliver_pending, take_pending_views};
+    use vta_agent_memory::cli_inbox::print_pending;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    keep_room_mention(
+        &config,
+        ROOM,
+        "m1",
+        2,
+        OWNER,
+        "@notes-helper-7f3k the room's words",
+        now(),
+    )
+    .unwrap();
+    // Control: a chat line is there for every chat reader.
+    chat_line(&config, 1, "the owner's private words");
+    let chat = Paths::beside(&config);
+    // `inbox` on the command line.
+    let mut out = Vec::new();
+    assert_eq!(print_pending(&chat, &mut out).unwrap(), 1);
+    let printed = String::from_utf8(out).unwrap();
+    assert!(printed.contains("private words") && !printed.contains("room's words"));
+    // The `inbox` tool.
+    std::fs::remove_file(&chat.cursor).ok();
+    let views = take_pending_views(&chat).unwrap();
+    assert_eq!(views.len(), 1);
+    assert!(views.iter().all(|v| v["kind"] != ROOM_MENTION));
+    // The channel.
+    std::fs::remove_file(&chat.cursor).ok();
+    let sent = std::cell::RefCell::new(Vec::new());
+    let n = deliver_pending(&chat, |note| {
+        sent.borrow_mut().push(format!("{note:?}"));
+        async { Ok::<(), anyhow::Error>(()) }
+    })
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+    assert!(
+        sent.borrow()
+            .iter()
+            .all(|s| !s.contains("room's words") && !s.contains(ROOM_MENTION))
+    );
+    // The room inbox holds the room line, and never the chat's.
+    let room = pending(&Paths::room_beside(&config)).unwrap();
+    assert_eq!(room.len(), 1);
+    assert_eq!(room[0].kind, ROOM_MENTION);
+    assert!(room.iter().all(|e| {
+        e.text
+            .as_deref()
+            .is_none_or(|t| !t.contains("private words"))
+    }));
+    // And the two cursors are apart: the chat's readers moved only theirs.
+    assert!(!Paths::room_beside(&config).cursor.exists());
+}
+
+#[tokio::test]
+async fn one_rooms_refusal_does_not_stop_the_pass() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    // A second room, sorting before ROOM, so a pass that stopped at the first refusal would never reach ROOM.
+    const FIRST: &str = "did:webvh:QmAaa:rooms.example";
+    assert!(FIRST < ROOM);
+    with_handle(&config);
+    let h = FakeHost::new(host, &agent.did);
+    let offer =
+        json!({ "version": "1.0", "roomId": FIRST, "hostDid": h.document["id"], "tier": "open" });
+    vta_agent_memory::connect::room_offer::apply(
+        &config,
+        offer.as_object().unwrap(),
+        CHAT,
+        now(),
+        "urn:uuid:00000000-0000-4000-8000-000000000002",
+        Some(&[] as &[String]),
+    )
+    .unwrap()
+    .unwrap();
+    let vta = FakeVta {
+        no_leaf_for: Some(FIRST.into()),
+        ..Default::default()
+    };
+    let pass = poll_rooms_once(&config, &vta, &h, &agent.key, &agent.did, now())
+        .await
+        .unwrap();
+    assert_eq!(pass.refused, vec![(FIRST.to_string(), "no-read-leaf")]);
+    assert!(
+        place(&config, ROOM).is_some(),
+        "the next room was still read"
+    );
+    assert!(place(&config, FIRST).is_none());
+}
+
+#[test]
+fn a_room_line_id_names_each_record_once() {
+    assert_ne!(
+        room_line_id("did:x:a", "b", 1),
+        room_line_id("did:x", "a:b", 1)
+    );
+    assert_ne!(room_line_id("r", "k", 1), room_line_id("r", "k", 2));
+    // Control: the same record and version give the same id.
+    assert_eq!(
+        room_line_id("did:x:a", "b", 1),
+        room_line_id("did:x:a", "b", 1)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    assert!(
+        keep_room_mention(&config, "did:x:a", "b", 1, OWNER, "x", now())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        keep_room_mention(&config, "did:x", "a:b", 1, OWNER, "x", now())
+            .unwrap()
+            .is_some(),
+        "not taken for the other"
+    );
+}
+
+#[test]
+fn the_room_inbox_is_created_owner_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    keep_room_mention(&config, ROOM, "m1", 1, OWNER, "x", now()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(Paths::room_beside(&config).inbox)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+    }
+}
+
+#[tokio::test]
+async fn a_watermark_that_cannot_be_written_holds_the_room_and_the_pass_goes_on() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    with_handle(&config);
+    let h = FakeHost::new(host, &agent.did);
+    // The places file cannot be written: a folder where it goes.
+    std::fs::create_dir(state_path(&config)).unwrap();
+    let pass = poll_rooms_once(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        &agent.did,
+        now(),
+    )
+    .await
+    .expect("the pass itself goes on");
+    assert_eq!(pass.held, vec![ROOM.to_string()]);
+    // Control: once it can be written, the room's place is taken.
+    std::fs::remove_dir(state_path(&config)).unwrap();
+    let pass = poll_rooms_once(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        &agent.did,
+        now(),
+    )
+    .await
+    .unwrap();
+    assert!(pass.held.is_empty());
+    assert!(place(&config, ROOM).is_some());
 }

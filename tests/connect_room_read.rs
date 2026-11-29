@@ -1264,8 +1264,14 @@ async fn a_watermark_that_cannot_be_written_holds_the_room_and_the_pass_goes_on(
     let (_dir, config) = offered_room(&host.did);
     with_handle(&config);
     let h = FakeHost::new(host, &agent.did);
-    // The places file cannot be written: a folder where it goes.
-    std::fs::create_dir(state_path(&config)).unwrap();
+    // The places file cannot be written: a folder where its temporary file goes. (A folder at the file itself is
+    // read as an unreadable places file and moved aside, which is that test's, not this one's.)
+    let tmp = {
+        let mut t = state_path(&config).into_os_string();
+        t.push(".tmp");
+        std::path::PathBuf::from(t)
+    };
+    std::fs::create_dir(&tmp).unwrap();
     let pass = poll_rooms_once(
         &config,
         &FakeVta::default(),
@@ -1278,7 +1284,7 @@ async fn a_watermark_that_cannot_be_written_holds_the_room_and_the_pass_goes_on(
     .expect("the pass itself goes on");
     assert_eq!(pass.held, vec![ROOM.to_string()]);
     // Control: once it can be written, the room's place is taken.
-    std::fs::remove_dir(state_path(&config)).unwrap();
+    std::fs::remove_dir(&tmp).unwrap();
     let pass = poll_rooms_once(
         &config,
         &FakeVta::default(),

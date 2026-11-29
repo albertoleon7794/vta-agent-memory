@@ -15,6 +15,8 @@
 //! - **The registry belongs to the current pairing.** Each room records the `chatDid` that offered it, and only
 //!   rooms offered by the current introduction's `chatDid` are read ([`current`]); a re-pair also removes the file.
 //!   So a room offered under an earlier pairing is neither read by recall nor written to.
+//!   A re-pair to the **same** `chatDid` is the same connection, so its rooms come back: the inbox's offers from that
+//!   `chatDid` are applied again at the next open.
 //! - **`contexts`:** informational. The agent's memories are its ACL entry's; an offer naming others grants nothing,
 //!   and the difference is recorded on the room (`contextsDiffer`) and logged.
 

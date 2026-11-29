@@ -662,3 +662,56 @@ async fn a_profile_that_cannot_be_read_refuses_the_write_and_nothing_is_sent() {
         "not even the host's document was asked for"
     );
 }
+
+#[tokio::test]
+async fn a_room_recorded_by_another_pairing_is_not_written_and_nothing_is_asked() {
+    let (agent, host) = (party(), party());
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    introduce(&config, CHAT);
+    // The room, recorded as offered by another chat identity than the current pairing's.
+    let offer = json!({ "version": "1.0", "roomId": ROOM, "hostDid": host.did, "tier": "open" });
+    vta_agent_memory::connect::room_offer::apply(
+        &config,
+        offer.as_object().unwrap(),
+        "did:key:z6MkiCYBdNEg4Mi2tLFFt2RXjDZbechGkR4UbYu1ZL7JqFYh",
+        now(),
+        "urn:uuid:00000000-0000-4000-8000-000000000001",
+        Some(&[] as &[String]),
+    )
+    .unwrap()
+    .unwrap();
+    let vta = FakeVta::default();
+    let h = FakeHost::new(host, &agent.did, &config);
+    assert_eq!(
+        write(&config, &vta, &h, &agent.key, ROOM, "k1", body("hi"), now())
+            .await
+            .unwrap(),
+        Err(WriteRefusal::RoomNotOffered(ROOM.into()))
+    );
+    assert_eq!(*vta.calls.borrow(), 0, "the VTA was not asked");
+    assert!(
+        h.asked.borrow().is_empty(),
+        "no host document was asked for"
+    );
+    assert!(h.posts.borrow().is_empty(), "nothing was sent");
+    // Control: the same room recorded by the current pairing's chat identity is written.
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did, &config);
+    assert!(
+        write(
+            &config,
+            &FakeVta::default(),
+            &h,
+            &agent.key,
+            ROOM,
+            "k1",
+            body("hi"),
+            now()
+        )
+        .await
+        .unwrap()
+        .is_ok()
+    );
+}

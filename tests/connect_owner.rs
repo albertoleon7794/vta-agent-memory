@@ -782,6 +782,28 @@ async fn the_room_registry_belongs_to_the_current_pairing() {
     drop(owner);
     // Re-pair, then pairing B is introduced.
     start_after_pairing(&config, f.now, Some("did:key:zGranterB")).unwrap();
+    // Between the re-pair and the next introduction there is no current pairing, so no offered room is read, even
+    // one the registry holds.
+    let between = json!({ "roomId": "did:webvh:QmRoom:between.example", "hostDid": "did:webvh:QmHost:community.example", "tier": "open" });
+    apply(
+        &config,
+        between.as_object().unwrap(),
+        f.chat.holder_did(),
+        f.now,
+        "urn:uuid:00000000-0000-4000-8000-000000000934",
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(offered(&config).len(), 1);
+    assert!(
+        with_offered(Vec::new(), &config).is_empty(),
+        "no introduction, no offered room"
+    );
+    std::fs::remove_file(vta_agent_memory::connect::room_offer::registry_path(
+        &config,
+    ))
+    .unwrap();
     let (chat_b, _) = common::did_key();
     let b = Introduction {
         id: "urn:uuid:00000000-0000-4000-8000-000000000931".into(),
@@ -900,4 +922,64 @@ async fn an_owner_whose_configuration_cannot_be_read_marks_no_offer_as_differing
         .find(|r| r.room_id == "did:webvh:QmRoom:b.example")
         .unwrap();
     assert!(b.contexts_differ);
+}
+
+#[tokio::test]
+async fn a_re_pair_to_the_same_chat_did_brings_its_rooms_back() {
+    use vta_agent_memory::connect::introduction::Introduction;
+    use vta_agent_memory::connect::room_offer::{offered, with_offered};
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let config = f._dir.path().join("config.json");
+    let agent_did = f.agent_did.clone();
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let room_x = "did:webvh:QmRoom:x.example";
+    let mut owner = f.owner;
+    let msg = room_offer_message(
+        &f.chat,
+        &agent_did,
+        room_x,
+        950,
+        f.now - Duration::seconds(10),
+        json!([]),
+    )
+    .await;
+    assert!(matches!(
+        owner.handle(&msg, f.now).await.unwrap(),
+        Handled::RoomOffer(_, Ok(_))
+    ));
+    drop(owner);
+    start_after_pairing(&config, f.now, Some("did:key:zGranterA")).unwrap();
+    assert!(
+        offered(&config).is_empty(),
+        "the re-pair removed the registry"
+    );
+    // The same chat identity is introduced again: one chatDid is one connection.
+    let again = Introduction {
+        id: "urn:uuid:00000000-0000-4000-8000-000000000951".into(),
+        issued_at: f.now,
+        chat_did: f.chat.holder_did().into(),
+        owner_persona_did: v["ownerPersonaDid"].as_str().unwrap().into(),
+        mediator_did: "did:webvh:QmMediator:mailbox.example.org".into(),
+        vta_did: vta.clone(),
+    };
+    std::fs::write(
+        introduction_path(&config),
+        serde_json::to_string(&again).unwrap(),
+    )
+    .unwrap();
+    Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH).unwrap();
+    assert_eq!(
+        offered(&config).len(),
+        1,
+        "its kept offer is applied again at open"
+    );
+    assert!(
+        with_offered(Vec::new(), &config)
+            .iter()
+            .any(|r| r.room_id == room_x)
+    );
 }

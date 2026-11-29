@@ -66,8 +66,8 @@ impl MediatorPort for FakePort {
             }
         }
     }
-    fn send(&self, _: &str, _: &str, _: Value) -> impl Future<Output = Result<(), VtaError>> {
-        async { Ok(()) }
+    async fn send(&self, _: &str, _: &str, _: Value) -> Result<(), VtaError> {
+        Ok(())
     }
 }
 
@@ -128,9 +128,7 @@ impl SessionSource for FakeSource {
 #[derive(Default)]
 struct Nowhere;
 impl InboundSink for Nowhere {
-    fn accept(&mut self, _: &str) -> impl Future<Output = ()> {
-        async {}
-    }
+    async fn accept(&mut self, _: &str) {}
 }
 
 fn refusal() -> String {

@@ -377,7 +377,7 @@ async fn links_in_a_record_are_sent_as_text_and_never_followed() {
     .await
     .unwrap()
     .unwrap();
-    let posts = h.posts.borrow();
+    let posts = h.posts.borrow().clone();
     assert_eq!(posts.len(), 1, "one request, and only to the host");
     assert_eq!(posts[0].0, ENDPOINT);
     let sent: Value = serde_json::from_str(&posts[0].1).unwrap();

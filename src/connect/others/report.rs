@@ -3,14 +3,14 @@
 //! Keyring draws it in the owner's language with a plural count, so the agent sends structure, never text.
 //!
 //! The rules and their order are keyring-wallet's, held by the shared `mention-report.json` vectors (merged into
-//! `feat/agent-connect` by #1176, `5dd2c9f04`): `missing`, `extraMember`, `member`, `room`, `count`, `replied`, so a
+//! `feat/agent-connect` by #1176, `5dd2c9f04`, its name rule revised by #1200): `missing`, `extraMember`, `member`, `room`, `count`, `replied`, so a
 //! payload with two defects is refused for the first. The agent builds every report through [`build`], which applies
 //! the same checks, so it never sends a report Keyring would refuse.
 //!
-//! **White space is JavaScript's.** Keyring's parser trims and tests names with `String.prototype.trim()`, whose
-//! white space is ECMAScript's WhiteSpace and LineTerminator. That differs from Rust's `char::is_whitespace` in two
-//! places: it includes U+FEFF (a byte order mark), which Rust's does not, and it excludes U+0085, which Rust's
-//! includes. [`js_trim`] follows ECMAScript exactly, so a name the agent accepts is one Keyring accepts.
+//! **White space is Unicode's White_Space property**, exactly the set Rust's `char::is_whitespace` and `str::trim`
+//! use, as the vectors' `whiteSpace` rule states (keyring-wallet #1200). JavaScript's `String.prototype.trim()` is a
+//! different set and is not used. The two characters where they differ are refused anywhere in a name: U+0085 as a
+//! C1 control, and U+FEFF by name, so the two sides cannot disagree on them.
 
 use serde_json::{Map, Value, json};
 
@@ -60,33 +60,14 @@ impl ReportProblem {
     }
 }
 
-/// ECMAScript white space: WhiteSpace (TAB, VT, FF, ZWNBSP U+FEFF, SPACE, and the Zs category) and LineTerminator
-/// (LF, CR, LS, PS), the set `String.prototype.trim()` removes.
-pub fn is_js_white_space(c: char) -> bool {
-    matches!(
-        c,
-        '\u{0009}'
-            | '\u{000B}'
-            | '\u{000C}'
-            | '\u{0020}'
-            | '\u{00A0}'
-            | '\u{FEFF}'
-            | '\u{1680}'
-            | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{000A}'
-                | '\u{000D}'
-                | '\u{2028}'
-                | '\u{2029}'
-    )
+/// White space as the vectors' `whiteSpace` rule has it: Unicode's White_Space property, which is Rust's own.
+pub fn is_name_white_space(c: char) -> bool {
+    c.is_whitespace()
 }
 
-/// `s.trim()` as JavaScript computes it.
-pub fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_white_space)
+/// A name with its White_Space trimmed from both ends.
+pub fn trim_name(s: &str) -> &str {
+    s.trim_matches(is_name_white_space)
 }
 
 /// A character no name may hold anywhere: one that starts a second line or reorders the line it is drawn in.
@@ -95,6 +76,7 @@ fn is_forbidden_in_name(c: char) -> bool {
         c,
         '\u{0000}'..='\u{001F}' | '\u{007F}'..='\u{009F}' | '\u{061C}' | '\u{200E}' | '\u{200F}'
             | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -105,7 +87,9 @@ pub fn name_ok(value: &Value) -> bool {
         return false;
     };
     let chars = s.chars().count();
-    (1..=MAX_NAME_CHARS).contains(&chars) && js_trim(s) == s && !s.chars().any(is_forbidden_in_name)
+    (1..=MAX_NAME_CHARS).contains(&chars)
+        && trim_name(s) == s
+        && !s.chars().any(is_forbidden_in_name)
 }
 
 /// A count as the vectors' rule has it: a whole number from 1 to 2^53 - 1, not a boolean or a string. A JSON number
@@ -157,9 +141,9 @@ pub fn check_payload(payload: &Map<String, Value>) -> Result<Report, ReportProbl
     })
 }
 
-/// The payload the agent sends for `count` mentions by `member` in `room`: the names trimmed as JavaScript trims
-/// them, then held to [`check_payload`], so what goes out is what Keyring takes. A name that is still not a name once
-/// trimmed (empty, too long, or holding a forbidden character) is refused here, not sent.
+/// The payload the agent sends for `count` mentions by `member` in `room`: the names with their White_Space trimmed,
+/// then held to [`check_payload`], so what goes out is what Keyring takes. A name that is still not a name once
+/// trimmed (empty, too long, or holding a forbidden character such as U+FEFF) is refused here, not sent.
 pub fn build(
     member: &str,
     room: &str,
@@ -168,8 +152,8 @@ pub fn build(
 ) -> Result<Map<String, Value>, ReportProblem> {
     let payload = json!({
         "version": REPORT_VERSION,
-        "member": js_trim(member),
-        "room": js_trim(room),
+        "member": trim_name(member),
+        "room": trim_name(room),
         "count": count,
         "replied": replied,
     });

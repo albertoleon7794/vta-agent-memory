@@ -1,13 +1,13 @@
 //! The agent's report to its owner about other people's mentions, held to keyring-wallet's shared
 //! `mention-report.json` (merged into `feat/agent-connect` by #1176): every valid payload reads as its stated report
-//! and is what `build` sends for it, every refusal is refused for its stated reason in the stated order, and names are
-//! trimmed as JavaScript trims them.
+//! and is what `build` sends for it, every refusal is refused for its stated reason in the stated order, and names'
+//! white space is Unicode's White_Space, with U+FEFF refused anywhere.
 
 use std::path::Path;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use vta_agent_memory::connect::others::report::{
-    MENTION_REPORT, Report, ReportProblem, build, check_payload, is_js_white_space, js_trim,
+    MENTION_REPORT, Report, ReportProblem, build, check_payload, is_name_white_space, trim_name,
 };
 
 fn vectors() -> Value {
@@ -43,7 +43,7 @@ fn the_vectors_type_is_the_one_the_agent_sends() {
 fn every_valid_payload_reads_as_its_report_and_is_what_build_sends() {
     let v = vectors();
     let valid = v["valid"].as_array().unwrap();
-    assert!(!valid.is_empty());
+    assert_eq!(valid.len(), 9);
     for case in valid {
         let r = &case["report"];
         let want = Report {
@@ -69,7 +69,7 @@ fn every_valid_payload_reads_as_its_report_and_is_what_build_sends() {
 fn every_refusal_is_refused_for_its_stated_reason() {
     let v = vectors();
     let refuse = v["refuse"].as_array().unwrap();
-    assert!(!refuse.is_empty());
+    assert_eq!(refuse.len(), 37);
     for case in refuse {
         assert_eq!(
             check_payload(&obj(&case["payload"])),
@@ -81,41 +81,51 @@ fn every_refusal_is_refused_for_its_stated_reason() {
 }
 
 #[test]
-fn names_are_trimmed_as_javascript_trims_them() {
-    // U+FEFF is JavaScript white space and not Rust's: build trims it, as Keyring's parser would.
-    assert!(is_js_white_space('\u{FEFF}'));
-    assert!(!'\u{FEFF}'.is_whitespace());
-    let sent = build("\u{FEFF}Dana Reyes\u{FEFF}", "Book club", 1, true).unwrap();
-    assert_eq!(sent["member"], "Dana Reyes");
-    // Control: Rust's trim leaves U+FEFF, which Keyring refuses as white space at an end.
-    let rust_trimmed = json!({ "version": "1.0", "member": "\u{FEFF}Dana Reyes".trim(), "room": "Book club",
-                               "count": 1, "replied": true });
-    assert_eq!(
-        check_payload(&obj(&rust_trimmed)),
-        Err(ReportProblem::Member)
-    );
-    // U+0085 is Rust white space and not JavaScript's, and a name may not hold it anywhere: never trimmed away.
-    assert!('\u{0085}'.is_whitespace());
-    assert!(!is_js_white_space('\u{0085}'));
-    assert_eq!(js_trim("\u{0085}Dana"), "\u{0085}Dana");
-    assert_eq!(
-        build("\u{0085}Dana", "Book club", 1, true),
-        Err(ReportProblem::Member)
-    );
-    // The rest of ECMAScript's set: a no-break space, the Zs spaces, the line terminators.
+fn white_space_is_unicodes_white_space_and_u_feff_is_refused_anywhere() {
+    // The White_Space set is Rust's own, so the vectors' rule and `trim_name` agree on every member of it.
     for ws in [
-        '\u{00A0}', '\u{1680}', '\u{2000}', '\u{200A}', '\u{202F}', '\u{205F}', '\u{3000}', '\n',
-        '\r',
+        '\u{0009}', '\u{000A}', '\u{000B}', '\u{000C}', '\u{000D}', '\u{0020}', '\u{0085}',
+        '\u{00A0}', '\u{1680}', '\u{2000}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
+        '\u{205F}', '\u{3000}',
     ] {
+        assert!(is_name_white_space(ws), "U+{:04X}", ws as u32);
         assert_eq!(
-            js_trim(&format!("{ws}Dana{ws}")),
+            trim_name(&format!("{ws}Dana{ws}")),
             "Dana",
             "U+{:04X}",
             ws as u32
         );
     }
-    // A zero-width space is not white space in either language, and stays.
-    assert_eq!(js_trim("\u{200B}Dana"), "\u{200B}Dana");
+    // U+FEFF is not White_Space, so it is not trimmed, and a name may not hold it anywhere.
+    assert!(!is_name_white_space('\u{FEFF}'));
+    assert_eq!(
+        build("\u{FEFF}Dana Reyes", "Book club", 1, true),
+        Err(ReportProblem::Member)
+    );
+    assert_eq!(
+        build("Dana\u{FEFF}Reyes", "Book club", 1, true),
+        Err(ReportProblem::Member)
+    );
+    assert_eq!(
+        build("Dana Reyes", "Book\u{FEFF}club", 1, true),
+        Err(ReportProblem::Room)
+    );
+    // U+0085 is White_Space: trimmed at an end, and refused inside a name as a C1 control.
+    assert_eq!(
+        build("\u{0085}Dana Reyes\u{0085}", "Book club", 1, true).unwrap()["member"],
+        "Dana Reyes"
+    );
+    assert_eq!(
+        build("Dana\u{0085}Reyes", "Book club", 1, true),
+        Err(ReportProblem::Member)
+    );
+    // A zero-width space is neither, and stays as written.
+    assert_eq!(trim_name("\u{200B}Dana"), "\u{200B}Dana");
+    // Control: a plain name with ordinary spaces around it goes, trimmed.
+    assert_eq!(
+        build("  Dana Reyes ", " Book club", 1, true).unwrap()["member"],
+        "Dana Reyes"
+    );
 }
 
 #[test]

@@ -109,6 +109,20 @@ impl NetworkHost {
     }
 }
 
+impl NetworkHost {
+    /// The lookup itself: the allowlist, then the document from the client kept from start-up. [`HostPort::host_document`]
+    /// checks the setting first; this does not, so a test can show the kept client holds on its own.
+    async fn lookup(&self, host_did: &str) -> Result<Value, String> {
+        host_did_allowed(host_did)?;
+        let resolved = self
+            .did
+            .resolve(host_did)
+            .await
+            .map_err(|e| format!("the room host's DID did not resolve: {e}"))?;
+        serde_json::to_value(&resolved.doc).map_err(|e| e.to_string())
+    }
+}
+
 impl HostPort for NetworkHost {
     async fn host_document(&self, host_did: &str) -> Result<Value, String> {
         // Each lookup checks the setting again, and resolves with the client kept from start-up: a setting changed
@@ -119,13 +133,7 @@ impl HostPort for NetworkHost {
                     .into(),
             );
         }
-        host_did_allowed(host_did)?;
-        let resolved = self
-            .did
-            .resolve(host_did)
-            .await
-            .map_err(|e| format!("the room host's DID did not resolve: {e}"))?;
-        serde_json::to_value(&resolved.doc).map_err(|e| e.to_string())
+        self.lookup(host_did).await
     }
     async fn post(&self, url: &str, body: String) -> Result<String, String> {
         let answer = vta_sdk::http::foreign_fetch_client()
@@ -422,4 +430,71 @@ pub async fn write(
             Err(refusal) => Err(refusal),
         },
     )
+}
+
+/// The kept client on its own, with the setting's re-check bypassed: a private-hosts setting turned on after start-up
+/// does not widen it. A unit test, because [`NetworkHost::lookup`] is not public; the SDK's opt-in is process-wide, and
+/// no other unit test here builds a network resolver.
+#[cfg(test)]
+mod kept_client {
+    use std::net::{TcpListener, ToSocketAddrs};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::NetworkHost;
+
+    fn counting_listener() -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (port, count)
+    }
+
+    #[tokio::test]
+    async fn the_kept_client_refuses_a_private_answer_after_the_setting_is_turned_on() {
+        let loopback = ("localtest.me", 80)
+            .to_socket_addrs()
+            .map(|mut a| a.any(|a| a.ip().is_loopback()))
+            .unwrap_or(false);
+        assert!(
+            loopback,
+            "this test needs DNS for localtest.me (which answers 127.0.0.1)"
+        );
+        vta_sdk::http::set_allow_private_endpoints(false);
+        let port = NetworkHost::new()
+            .await
+            .expect("starts in a public-only process");
+        let (listen, hits) = counting_listener();
+        let did = format!("did:webvh:QmHost:localtest.me%3A{listen}");
+        vta_sdk::http::set_allow_private_endpoints(true);
+        // Control: a resolver built now does reach the local host.
+        let widened = vta_sdk::resolver::shared_did_resolver(None).await.unwrap();
+        let _ = widened.resolve(&did).await;
+        for _ in 0..50 {
+            if hits.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let before = hits.load(Ordering::SeqCst);
+        // The kept client, asked directly, does not.
+        let kept = port.lookup(&did).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = hits.load(Ordering::SeqCst);
+        vta_sdk::http::set_allow_private_endpoints(false);
+        assert!(before > 0, "the widened resolver reached the local host");
+        assert!(
+            kept.is_err(),
+            "the kept client looked up a private answer: {kept:?}"
+        );
+        assert_eq!(after, before, "no connection from the kept client");
+    }
 }

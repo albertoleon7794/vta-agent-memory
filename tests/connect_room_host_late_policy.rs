@@ -3,7 +3,7 @@
 //! resolves to 127.0.0.1, so the lookup is held by the DNS answer's policy, which is the one that could widen; the
 //! name must resolve, so this test needs DNS.
 
-use std::net::TcpListener;
+use std::net::{TcpListener, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -26,6 +26,14 @@ fn counting_listener() -> (u16, Arc<AtomicUsize>) {
 
 #[tokio::test]
 async fn a_private_hosts_setting_turned_on_after_start_does_not_widen_the_lookup() {
+    let loopback = ("localtest.me", 80)
+        .to_socket_addrs()
+        .map(|mut a| a.any(|a| a.ip().is_loopback()))
+        .unwrap_or(false);
+    assert!(
+        loopback,
+        "this test needs DNS for localtest.me (which answers 127.0.0.1)"
+    );
     vta_sdk::http::set_allow_private_endpoints(false);
     let port = NetworkHost::new()
         .await

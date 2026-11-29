@@ -5599,6 +5599,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
  "vta-sdk",
  "vti-secrets",
 ]

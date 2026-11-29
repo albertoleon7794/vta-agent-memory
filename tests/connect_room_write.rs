@@ -84,6 +84,8 @@ impl RoomVta for FakeVta {
             Err(VtaError::RecordMembersNotPermitted {
                 room_id: room_id.into(),
                 refused: self.refused_members.clone(),
+                listed: Vec::new(),
+                unresolved: None,
             })
         }
     }

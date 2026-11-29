@@ -72,17 +72,17 @@ fn a_did_key_persona_resolves_offline_and_other_methods_are_refused() {
 
 #[tokio::test]
 async fn resolver_for_builds_no_network_resolver_for_a_refused_or_did_key_persona() {
-    let err = resolver_for("did:webvh:QmPersona:persona.example.org", VTA)
-        .await
-        .err()
-        .expect("refused");
-    assert!(err.contains("persona.example.org"), "{err}");
-    let offline = resolver_for(
+    match resolver_for("did:webvh:QmPersona:persona.example.org", VTA).await {
+        Err(words) => assert!(words.contains("persona.example.org"), "{words}"),
+        Ok(_) => panic!("a persona off the VTA's host was given a resolver"),
+    }
+    match resolver_for(
         "did:key:z6MkmPWFdqsD1P8hwxfqenM967xtrcCvBh59yAybUV4qJqHC",
         VTA,
     )
     .await
-    .ok()
-    .expect("a did:key resolves");
-    assert!(!offline.resolves_over_the_network());
+    {
+        Ok(offline) => assert!(!offline.resolves_over_the_network()),
+        Err(words) => panic!("a did:key persona was refused: {words}"),
+    }
 }

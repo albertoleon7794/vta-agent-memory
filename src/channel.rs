@@ -79,6 +79,16 @@ pub fn notification_for(event: &Event) -> CustomNotification {
     )
 }
 
+/// What the `inbox` tool answers: every line after the cursor as [`event_view`] shows it, the cursor moved past them.
+/// The same view the channel sends, so the tool can never hand the model more than a notification would.
+pub fn take_pending_views(paths: &Paths) -> anyhow::Result<Vec<Value>> {
+    let events = pending(paths)?;
+    if let Some(last) = events.last() {
+        advance_cursor(paths, last.seq)?;
+    }
+    Ok(events.iter().map(event_view).collect())
+}
+
 /// The kind a refusal of one of this agent's sends is told to the session as.
 pub const SEND_REFUSED: &str = "send-refused";
 

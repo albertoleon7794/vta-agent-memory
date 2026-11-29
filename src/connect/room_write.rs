@@ -86,6 +86,9 @@ pub trait HostPort {
 /// environment), and its hardened foreign-fetch client.
 pub struct NetworkHost {
     resolver: TrustTaskVmResolver,
+    /// The DID client built when the port started, under the host policy of that moment, and the only one its
+    /// document lookups use.
+    did: affinidi_did_resolver_cache_sdk::DIDCacheClient,
 }
 
 impl NetworkHost {
@@ -100,19 +103,25 @@ impl NetworkHost {
             .await
             .map_err(|e| anyhow::anyhow!("the DID resolver did not start: {e}"))?;
         Ok(Self {
-            resolver: TrustTaskVmResolver::new(did),
+            resolver: TrustTaskVmResolver::new(did.clone()),
+            did,
         })
     }
 }
 
 impl HostPort for NetworkHost {
     async fn host_document(&self, host_did: &str) -> Result<Value, String> {
+        // Each lookup checks the setting again, and resolves with the client kept from start-up: a setting changed
+        // since then does not widen it.
+        if vta_sdk::resolver::allow_private_did_hosts() {
+            return Err(
+                "this process now allows private DID hosts, so the room host is not looked up"
+                    .into(),
+            );
+        }
         host_did_allowed(host_did)?;
-        // The shared resolver is one client per runtime and host policy, the one `resolver` verifies with.
-        let did = vta_sdk::resolver::shared_did_resolver(None)
-            .await
-            .map_err(|e| format!("the DID resolver did not start: {e}"))?;
-        let resolved = did
+        let resolved = self
+            .did
             .resolve(host_did)
             .await
             .map_err(|e| format!("the room host's DID did not resolve: {e}"))?;

@@ -390,16 +390,11 @@ impl MemoryMcp {
         )
     )]
     async fn inbox(&self) -> Result<CallToolResult, McpError> {
-        use crate::connect::inbox::{Paths, advance_cursor, pending};
+        use crate::connect::inbox::Paths;
         let side = self.connect_side()?;
         let paths = Paths::beside(&side.config_path);
-        let events = pending(&paths).map_err(to_mcp)?;
-        if let Some(last) = events.last() {
-            advance_cursor(&paths, last.seq).map_err(to_mcp)?;
-        }
         // What the channel shows, and nothing more: never a control event's payload.
-        let shown: Vec<serde_json::Value> = events.iter().map(crate::channel::event_view).collect();
-        ok_json(shown)
+        ok_json(crate::channel::take_pending_views(&paths).map_err(to_mcp)?)
     }
 
     /// The connected store, or a tool error naming the fix.

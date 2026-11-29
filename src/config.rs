@@ -105,6 +105,30 @@ fn is_opt_in(value: Option<&str>) -> bool {
 /// is world-readable, and that window is exactly when the file is most
 /// interesting. Shared with the pending-enrolment file, which holds the same
 /// key before the config does.
+pub fn write_owner_only(path: &Path, contents: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, contents.as_bytes())?;
+    }
+    Ok(())
+}
+
 /// Sync the folder that holds `path`, so a rename into it is durable. A bare file name's folder is the current one.
 /// Unix only: on Windows a folder cannot be opened to sync, and the rename is left to the file system.
 pub fn sync_folder_of(path: &Path) -> anyhow::Result<()> {
@@ -138,30 +162,6 @@ pub fn aside_path(path: &Path, now: chrono::DateTime<chrono::Utc>) -> std::path:
         })
         .find(|p| !p.exists())
         .expect("some suffix is free")
-}
-
-pub fn write_owner_only(path: &Path, contents: &str) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, contents.as_bytes())?;
-    }
-    Ok(())
 }
 
 /// The whole config file.

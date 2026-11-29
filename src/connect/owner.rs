@@ -292,6 +292,13 @@ impl Owner {
             .and_then(|p| p.get("vdc"))
             .cloned()
             .unwrap_or(Value::Null);
+        // The grant's signer must be the persona before anything is resolved: a resolver is built only for a grant
+        // whose proof names the persona's own DID.
+        if !super::vdc::signed_by(&grant, &introduced.owner_persona_did) {
+            return Ok(VdcOutcome::Refused(
+                super::vdc::VdcProblem::GrantProof.code().into(),
+            ));
+        }
         let resolver = match super::persona::resolver_for(
             &introduced.owner_persona_did,
             &self.vta_did,

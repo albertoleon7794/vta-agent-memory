@@ -606,3 +606,19 @@ async fn a_grant_that_breaks_a_vdc_rule_is_refused_by_its_name_and_nothing_is_se
     ));
     assert!(f.owner.take_outgoing().is_empty());
 }
+
+#[tokio::test]
+async fn a_grant_whose_proof_names_another_did_is_refused_before_anything_is_resolved() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::owner::VdcOutcome;
+    let v = vdc_vectors();
+    let mut f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let mut grant = v["grant"].clone();
+    grant["proof"]["verificationMethod"] = json!("did:webvh:QmOther:other.example#key-0");
+    let msg = grant_message(&f, &grant, 905).await;
+    assert!(matches!(
+        f.owner.handle(&msg, f.now).await.unwrap(),
+        Handled::Vdc(_, VdcOutcome::Refused(code)) if code == "grant-proof"
+    ));
+    assert!(f.owner.take_outgoing().is_empty());
+}

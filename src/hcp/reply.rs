@@ -156,6 +156,11 @@ impl ReplyChecker {
         &self.provider
     }
 
+    /// The resolver the provider's proofs are verified through.
+    pub(crate) fn resolver(&self) -> &TrustTaskVmResolver {
+        &self.resolver
+    }
+
     /// Checks `reply` to a request on `thread` issued at `request_issued_at`, at `now`. On success the reply's id
     /// is remembered, so the same reply is refused if it comes again.
     pub async fn check(

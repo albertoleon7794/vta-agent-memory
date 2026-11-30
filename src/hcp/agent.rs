@@ -4,10 +4,10 @@
 //! [`Correlator`] over it, the clock, and the [`ReplyChecker`] — and the state the protocol keeps between exchanges:
 //! each grant request's payload by thread (a resubmission must carry the same payload), and the grants a revocation
 //! notice has named, and the [`Wallet`] of grants and tokens. The operations live beside it: [`super::grant`],
-//! [`super::query`]; the notices come next.
+//! [`super::query`], [`super::notice`].
 //!
-//! Something must run [`Agent::pump`] while the agent exchanges documents: it reads the transport and hands each
-//! reply to the request waiting for it.
+//! Something must run [`Agent::serve`] (or [`Agent::pump`]) while the agent exchanges documents: it reads the
+//! transport, hands each reply to the request waiting for it, and (`serve`) handles each notice.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -21,6 +21,7 @@ use vta_sdk::trust_task_sign::HolderKey;
 use super::clock::Clock;
 use super::correlate::{self, Correlator, ExchangeError, Received};
 use super::document::{self, DocumentError};
+use super::notice::{MemNoticeLog, NoticeLog, OnConsentGranted, OnRevoked, SeenConsents};
 use super::reply::{DEFAULT_CLOCK_SKEW, ReplyChecker, ReplyError};
 use super::transport::{HcpTransport, TransportError};
 use super::wallet::{GrantView, Wallet};
@@ -115,6 +116,11 @@ pub struct Agent<T> {
     pub(crate) revoked_grants: Mutex<HashSet<String>>,
     /// The grants held, their tokens and the copies disclosed under them. In memory only.
     pub(crate) wallet: Mutex<Wallet>,
+    /// The revocation notices processed (in memory unless [`Agent::with_notice_log`] gave another).
+    pub(crate) notice_log: Arc<dyn NoticeLog>,
+    pub(crate) on_revoked: Option<OnRevoked>,
+    pub(crate) on_consent_granted: Option<OnConsentGranted>,
+    pub(crate) seen_consents: Mutex<SeenConsents>,
 }
 
 impl<T> fmt::Debug for Agent<T> {
@@ -148,7 +154,59 @@ impl<T: HcpTransport> Agent<T> {
             grant_threads: Mutex::default(),
             revoked_grants: Mutex::default(),
             wallet: Mutex::default(),
+            notice_log: Arc::new(MemNoticeLog::default()),
+            on_revoked: None,
+            on_consent_granted: None,
+            seen_consents: Mutex::default(),
         }
+    }
+
+    /// Remembers processed revocation notices in `log`, so a notice seen again after a restart is acknowledged
+    /// and not handled again.
+    pub fn with_notice_log(mut self, log: Arc<dyn NoticeLog>) -> Self {
+        self.notice_log = log;
+        self
+    }
+
+    /// Calls `f` once for each revocation notice, after its grant was forgotten.
+    pub fn on_revoked(
+        mut self,
+        f: impl Fn(&super::notice::ProcessedNotice) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_revoked = Some(Box::new(f));
+        self
+    }
+
+    /// Calls `f` once for each consent notice's digest. Advisory: nothing waits on it.
+    pub fn on_consent_granted(
+        mut self,
+        f: impl Fn(&super::notice::ConsentGrantedNotice) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_consent_granted = Some(Box::new(f));
+        self
+    }
+
+    /// Reads the transport until it is gone, as [`Agent::pump`], and handles each push with [`Agent::on_push`].
+    ///
+    /// The pump's push handler cannot await, so pushes go through a channel to a loop beside it that handles them
+    /// in order of arrival. The pump keeps routing replies meanwhile, so a request in flight is answered while a
+    /// notice is handled. Once the transport is gone, the pushes already read are still handled before this
+    /// returns.
+    pub async fn serve(&self, idle: Duration) -> TransportError {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Received>();
+        let pumping = self.pump(idle, move |push| {
+            let _ = tx.send(push);
+        });
+        let handling = async {
+            while let Some(push) = rx.recv().await {
+                let type_uri = push.doc.type_uri.clone();
+                if let Err(e) = self.on_push(push).await {
+                    tracing::warn!(error = %e, type_uri, "HCP: a push was dropped");
+                }
+            }
+        };
+        let (gone, ()) = tokio::join!(pumping, handling);
+        gone
     }
 
     /// Reads the transport until it is gone, handing replies to their requests and pushes to `on_push`. See

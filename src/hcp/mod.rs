@@ -24,6 +24,8 @@
 //! - [`match_number`]: the four digits the person compares on the phone.
 //! - [`wallet`]: the grants and tokens held, in memory only; views without tokens.
 //! - [`query`]: querying the person's context under a grant, each copy's `useUntil` capped.
+//! - [`notice`]: the revocation notice (checked, handled once, acknowledged every time; [`notice::NoticeLog`]) and
+//!   the advisory consent notice.
 //! - [`results`]: what a model sees of a query (directives applied in code, a last guard against any token), and
 //!   token digests for logs.
 
@@ -33,6 +35,7 @@ pub mod correlate;
 pub mod document;
 pub mod grant;
 pub mod match_number;
+pub mod notice;
 pub mod query;
 pub mod reply;
 pub mod results;

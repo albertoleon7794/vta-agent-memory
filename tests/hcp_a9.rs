@@ -1,7 +1,8 @@
 //! The agent against a fake VTA built from VTI's own demo transcript (A9, `tests/support/vta_a9.rs`): the V0
 //! contract's agent side. Ports the TS client's `test/vta-a9.test.ts`, by name, as each part lands: here the grant
 //! flow (its tests 1, 2, 3, 5, 9 and 10), the query (4, 6, 7, 8 and 12), the transcript's §5 and §18, what a model
-//! sees (no token, ever), the match-number vectors, and D42.
+//! sees (no token, ever), the match-number vectors, and D42; and the notices (13, and 11 re-worded: the agent has
+//! no REST path), with a duplicate, a restart, forged and unsigned notices, a query in flight, and consent.
 //! Hermetic: in memory, on a manual clock, so a hold is waited out without real time passing.
 
 #![cfg(feature = "hcp")]
@@ -21,11 +22,12 @@ use vta_agent_memory::hcp::correlate::exchange;
 use vta_agent_memory::hcp::document::{self, sign};
 use vta_agent_memory::hcp::grant::{GRANT_REVOKED, GrantOutcome, Granted, Held};
 use vta_agent_memory::hcp::match_number::match_number;
+use vta_agent_memory::hcp::notice::{MemNoticeLog, NoticeLog};
 use vta_agent_memory::hcp::query::{DisclosedEntry, QueryEntries, QueryInput, QueryOutcome};
 use vta_agent_memory::hcp::results::{NO_ACCESS, WITHHELD};
 use vta_agent_memory::hcp::transport::MemTransport;
 use vta_agent_memory::hcp::uris;
-use vta_agent_memory::hcp::wire::{GrantRequest, GrantType};
+use vta_agent_memory::hcp::wire::{GrantRequest, GrantType, TrustTaskDoc};
 use vta_sdk::did_key::generate_did_key;
 use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 use vta_sdk::trust_task_sign::HolderKey;
@@ -39,6 +41,52 @@ struct Setup {
     agent: Arc<Agent<MemTransport>>,
     key: HolderKey,
     clock: ManualClock,
+    revoked: Arc<Mutex<Vec<String>>>,
+    consents: Arc<Mutex<Vec<String>>>,
+    log: Arc<MemNoticeLog>,
+}
+
+/// What an agent reports into, and where it remembers notices.
+#[derive(Clone, Default)]
+struct Hooks {
+    /// The notice ids `on_revoked` reported, in order.
+    revoked: Arc<Mutex<Vec<String>>>,
+    /// The consent digests `on_consent_granted` reported, in order.
+    consents: Arc<Mutex<Vec<String>>>,
+    log: Arc<MemNoticeLog>,
+}
+
+/// An agent with `key` over `end`, reporting into `hooks`, served
+/// (replies routed, notices handled) in a spawned task.
+fn serve_agent(
+    key: &HolderKey,
+    vta: &FakeVta,
+    end: MemTransport,
+    clock: &ManualClock,
+    config: AgentConfig,
+    hooks: Hooks,
+) -> Arc<Agent<MemTransport>> {
+    let Hooks {
+        revoked,
+        consents,
+        log,
+    } = hooks;
+    let agent = Arc::new(
+        Agent::new(
+            key.clone(),
+            vta.vid.clone(),
+            Arc::new(end),
+            TrustTaskVmResolver::did_key_only(),
+            Arc::new(clock.clone()),
+            config,
+        )
+        .with_notice_log(log as Arc<dyn NoticeLog>)
+        .on_revoked(move |n| revoked.lock().unwrap().push(n.notice_id.clone()))
+        .on_consent_granted(move |n| consents.lock().unwrap().push(n.payload_digest.clone())),
+    );
+    let serving = agent.clone();
+    tokio::spawn(async move { serving.serve(Duration::from_millis(20)).await });
+    agent
 }
 
 fn start() -> DateTime<Utc> {
@@ -52,21 +100,21 @@ fn setup_with(config: AgentConfig) -> Setup {
     let (vta, end) = FakeVta::start(clock.clone());
     let (did, private_key, _) = generate_did_key().unwrap();
     let key = HolderKey::from_did_key(&did, private_key).unwrap();
-    let agent = Arc::new(Agent::new(
-        key.clone(),
-        vta.vid.clone(),
-        Arc::new(end),
-        TrustTaskVmResolver::did_key_only(),
-        Arc::new(clock.clone()),
-        config,
-    ));
-    let pumping = agent.clone();
-    tokio::spawn(async move { pumping.pump(Duration::from_millis(20), |_| {}).await });
+    let hooks = Hooks::default();
+    let agent = serve_agent(&key, &vta, end, &clock, config, hooks.clone());
+    let Hooks {
+        revoked,
+        consents,
+        log,
+    } = hooks;
     Setup {
         vta,
         agent,
         key,
         clock,
+        revoked,
+        consents,
+        log,
     }
 }
 
@@ -852,4 +900,363 @@ async fn no_model_result_contains_a_held_or_recently_forgotten_token() {
         });
         assert_eq!(check("forgotten", &leaked, &s.agent).text, WITHHELD);
     }
+}
+
+// ---- Notices (P5) --------------------------------------------------------------------------------------------------
+
+fn proof_purpose(doc: &TrustTaskDoc) -> Option<&str> {
+    doc.proof.as_ref()?.get("proofPurpose")?.as_str()
+}
+
+#[tokio::test]
+async fn the_notice_acknowledged_on_thread_id_notice_id_from_the_vid_it_was_sent_to_re_sent_as_a_fresh_document_acknowledged_again_handled_once()
+ {
+    let s = setup();
+    let (g, _) = granted(&s).await;
+    let entries = entries_of(s.agent.query(&g.grant_id, &input()).await.unwrap());
+    let use_until = entries.entries[0].use_until.clone();
+    s.vta.revoke(&g.grant_id);
+    // The first attempt's acknowledgement is lost on the way: not delivered, so the push engine sends again.
+    let first = s.vta.send_notice(&g.grant_id, true).await;
+    assert!(first.answer.is_some(), "the agent did acknowledge");
+    assert!(first.ack.is_none());
+    assert!(
+        !s.vta.notice(&g.grant_id).unwrap().delivered,
+        "only an acknowledgement counts"
+    );
+    let second = s.vta.send_notice(&g.grant_id, false).await;
+    let notice_id = s.vta.notice(&g.grant_id).unwrap().notice_id;
+    for a in [&first, &second] {
+        assert_eq!(a.notice.type_uri, REVOKED, "the VTA's bare type");
+        assert_eq!(a.notice.thread_id.as_deref(), Some(notice_id.as_str()));
+        assert_ne!(a.notice.id, notice_id);
+    }
+    assert_ne!(
+        first.notice.id, second.notice.id,
+        "a fresh document per attempt"
+    );
+    let ack = second.ack.clone().expect("acknowledged");
+    assert_eq!(ack.type_uri, uris::GRANTS_REVOKED_RESPONSE);
+    assert_eq!(ack.thread_id.as_deref(), Some(notice_id.as_str()));
+    assert_eq!(ack.issuer, second.notice.recipient);
+    assert_eq!(ack.issuer.as_deref(), Some(s.agent.vid()));
+    assert_eq!(ack.recipient.as_deref(), Some(s.vta.vid.as_str()));
+    assert_eq!(ack.payload, json!({}));
+    assert_eq!(proof_purpose(&ack), Some("authentication"));
+    assert!(s.vta.notice(&g.grant_id).unwrap().delivered);
+    assert_eq!(
+        *s.revoked.lock().unwrap(),
+        vec![notice_id.clone()],
+        "handled once"
+    );
+    assert_eq!(s.agent.processed_notices().len(), 1);
+    assert!(s.agent.grant(&g.grant_id).is_none());
+    assert!(s.agent.grants().is_empty());
+    // A third attempt (the ack raced the retry) is acknowledged too, and still not handled again.
+    let third = s.vta.send_notice(&g.grant_id, false).await;
+    assert_eq!(
+        third.ack.map(|a| a.type_uri).as_deref(),
+        Some(uris::GRANTS_REVOKED_RESPONSE)
+    );
+    assert_eq!(s.revoked.lock().unwrap().len(), 1);
+    assert_eq!(s.agent.processed_notices().len(), 1);
+    // §17: the VTA's audit records the delivery once, with the attempts it took and the last useUntil disclosed.
+    let audit = s.vta.audit();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["eventType"], "revocation.notified");
+    assert_eq!(
+        audit[0]["data"],
+        json!({ "attempts": 2, "lastUseUntil": use_until, "noticeId": notice_id, "outcome": "delivered" })
+    );
+}
+
+#[test]
+fn refused_over_rest_not_the_agents_path_it_speaks_its_transport_only_a9_8_holds_the_vtas_refusal()
+{
+    // §8: hcp/* over REST is refused by the VTA, whoever sends it.
+    let rest: Vec<_> = read_a9()
+        .into_iter()
+        .filter(|d| d.carrier == "REST")
+        .collect();
+    assert!(!rest.is_empty());
+    assert!(
+        rest.iter()
+            .all(|d| d.from == "VTA" && d.doc["payload"]["code"] == "permissionDenied")
+    );
+    // The agent has no REST path: the core sends only through `HcpTransport`, and names no HTTP client.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hcp");
+    for entry in std::fs::read_dir(&root).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for forbidden in [
+            "reqwest",
+            "hyper",
+            "ureq",
+            "isahc",
+            "surf::",
+            "VtaClient",
+            "/api/",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{} names {forbidden}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_same_notice_document_delivered_twice_is_acknowledged_twice_and_handled_once() {
+    let s = setup();
+    let (g, _) = granted(&s).await;
+    let first = s.vta.send_notice(&g.grant_id, false).await;
+    assert!(first.ack.is_some());
+    // The mediator delivers the very same document again.
+    let again = s
+        .vta
+        .push_raw(s.agent.vid(), &first.text)
+        .await
+        .expect("an answer");
+    assert_eq!(again.type_uri, uris::GRANTS_REVOKED_RESPONSE);
+    assert_eq!(again.thread_id, first.notice.thread_id);
+    assert_ne!(
+        again.id,
+        first.ack.unwrap().id,
+        "each acknowledgement is a document of its own"
+    );
+    assert_eq!(s.revoked.lock().unwrap().len(), 1);
+    assert_eq!(s.agent.processed_notices().len(), 1);
+}
+
+#[tokio::test]
+async fn a_notice_seen_again_after_a_restart_is_acknowledged_and_not_handled_again() {
+    let s = setup();
+    let (g, _) = granted(&s).await;
+    let first = s.vta.send_notice(&g.grant_id, false).await;
+    assert!(first.ack.is_some());
+    // The agent restarts: a new `Agent`, the same key and the same notice log, on a new connection.
+    s.agent.transport().close();
+    let revoked_after: Arc<Mutex<Vec<String>>> = Arc::default();
+    let restarted = serve_agent(
+        &s.key,
+        &s.vta,
+        s.vta.connect_for(s.agent.vid()),
+        &s.clock,
+        AgentConfig::default(),
+        Hooks {
+            revoked: Arc::clone(&revoked_after),
+            consents: Arc::default(),
+            log: Arc::clone(&s.log),
+        },
+    );
+    s.clock.advance(Duration::from_secs(3600));
+    let again = s
+        .vta
+        .push_raw(restarted.vid(), &first.text)
+        .await
+        .expect("an answer");
+    assert_eq!(again.type_uri, uris::GRANTS_REVOKED_RESPONSE);
+    assert_eq!(again.thread_id, first.notice.thread_id);
+    assert!(
+        revoked_after.lock().unwrap().is_empty(),
+        "not handled again"
+    );
+    assert_eq!(restarted.processed_notices().len(), 1);
+    // Past the 25 h retention the record is pruned, and a notice is handled as new.
+    s.clock.advance(Duration::from_secs(25 * 3600));
+    let late = s.vta.send_notice(&g.grant_id, false).await;
+    assert!(late.ack.is_some());
+    assert_eq!(revoked_after.lock().unwrap().len(), 1);
+}
+
+/// A revocation notice for `grant_id` to `agent`, from `issuer`, signed by `key` when given.
+async fn forged_notice(
+    agent: &str,
+    issuer: &str,
+    grant_id: &str,
+    key: Option<&HolderKey>,
+    now: DateTime<Utc>,
+) -> String {
+    let notice_id = document::new_id().unwrap();
+    let payload = json!({ "grantId": grant_id, "noticeId": notice_id, "revokedAt": document::timestamp(now) });
+    let doc = document::unsigned(REVOKED, payload, issuer, agent, Some(&notice_id), now).unwrap();
+    match key {
+        Some(k) => sign(doc, k).await.unwrap().text,
+        None => serde_json::to_string(&doc).unwrap(),
+    }
+}
+
+/// `text` with its `issuer` replaced by `issuer`, its proof left as it was.
+fn claiming(text: &str, issuer: &str) -> String {
+    let mut v: Value = serde_json::from_str(text).unwrap();
+    v["issuer"] = json!(issuer);
+    serde_json::to_string(&v).unwrap()
+}
+
+#[tokio::test]
+async fn a_notice_from_anyone_else_is_permission_denied_an_unsigned_or_forged_one_proof_invalid_and_the_grant_is_kept()
+ {
+    let s = setup();
+    let (g, _) = granted(&s).await;
+    let (did, private_key, _) = generate_did_key().unwrap();
+    let stranger = HolderKey::from_did_key(&did, private_key).unwrap();
+    let now = s.clock.now();
+    let vid = s.agent.vid().to_string();
+    let cases = [
+        (
+            forged_notice(&vid, &did, &g.grant_id, Some(&stranger), now).await,
+            "permissionDenied",
+            true,
+        ),
+        (
+            forged_notice(&vid, &s.vta.vid, &g.grant_id, None, now).await,
+            "proofInvalid",
+            false,
+        ),
+        // Signed by someone else, then made to name the VTA as its issuer: the proof does not verify as the VTA's.
+        (
+            claiming(
+                &forged_notice(&vid, &did, &g.grant_id, Some(&stranger), now).await,
+                &s.vta.vid,
+            ),
+            "proofInvalid",
+            false,
+        ),
+    ];
+    for (text, code, signed) in cases {
+        let notice = TrustTaskDoc::from_json(&text).unwrap();
+        let answer = s.vta.push_raw(&vid, &text).await;
+        let answer = answer.unwrap_or_else(|| panic!("an answer to the {code} case"));
+        assert_eq!(answer.type_uri, uris::TRUST_TASK_ERROR);
+        assert_eq!(answer.payload["code"], code);
+        assert_eq!(answer.thread_id, notice.thread_id);
+        assert_eq!(answer.payload["inResponseTo"]["id"], json!(notice.id));
+        assert_eq!(
+            answer.proof.is_some(),
+            signed,
+            "{code}: a pipeline code goes unsigned"
+        );
+    }
+    assert!(s.agent.grant(&g.grant_id).is_some(), "the grant is kept");
+    assert!(s.revoked.lock().unwrap().is_empty());
+    assert!(s.agent.processed_notices().is_empty());
+    // A notice addressed to another VID is not this agent's to answer: dropped, with nothing sent back.
+    let elsewhere = forged_notice(&did, &s.vta.vid, &g.grant_id, None, now).await;
+    assert!(s.vta.push_raw(&vid, &elsewhere).await.is_none());
+    assert!(s.agent.grant(&g.grant_id).is_some());
+}
+
+#[tokio::test]
+async fn a_query_in_flight_when_the_notice_lands_is_no_grant_and_its_answer_is_not_used() {
+    let s = setup();
+    let (g, _) = granted(&s).await;
+    let gate = s.vta.hold_next_query();
+    let queries_before = s
+        .vta
+        .received()
+        .iter()
+        .filter(|e| e.request.type_uri == uris::ENTRIES_QUERY)
+        .count();
+    let landing = async {
+        // The VTA has answered the query (with entries) but the answer is still on its way.
+        while s
+            .vta
+            .received()
+            .iter()
+            .filter(|e| e.request.type_uri == uris::ENTRIES_QUERY)
+            .count()
+            == queries_before
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            s.vta.received().last().unwrap().reply_type,
+            uris::ENTRIES_QUERY_RESPONSE
+        );
+        let attempt = s.vta.send_notice(&g.grant_id, false).await;
+        assert!(attempt.ack.is_some());
+        gate.notify_one();
+    };
+    let ask = input();
+    let (outcome, ()) = tokio::join!(s.agent.query(&g.grant_id, &ask), landing);
+    assert!(
+        matches!(outcome, Ok(QueryOutcome::NoGrant { .. })),
+        "{outcome:?}"
+    );
+    assert!(s.agent.grant(&g.grant_id).is_none());
+}
+
+#[tokio::test]
+async fn a_grant_answer_after_a_real_notice_is_refused_grant_revoked() {
+    let s = setup();
+    let (g, _) = granted(&s).await;
+    // The VTA's word arrives before a resubmission's answer: the fake still answers with the grant.
+    assert!(s.vta.send_notice(&g.grant_id, false).await.ack.is_some());
+    let outcome = s.agent.resubmit(&g.thread_id).await.unwrap();
+    assert!(
+        matches!(&outcome, GrantOutcome::Refused { code, .. } if code == GRANT_REVOKED),
+        "{outcome:?}"
+    );
+    assert!(s.agent.grants().is_empty(), "its token was not kept");
+}
+
+/// A task-consent/granted notice, unsigned as the VTA sends it.
+fn consent_notice(agent: &str, issuer: Option<&str>, digest: &str, now: DateTime<Utc>) -> String {
+    let payload =
+        json!({ "status": "granted", "payloadDigest": digest, "taskType": uris::GRANTS_REQUEST });
+    let mut doc = document::unsigned(
+        uris::TASK_CONSENT_GRANTED,
+        payload,
+        "placeholder",
+        agent,
+        None,
+        now,
+    )
+    .unwrap();
+    doc.issuer = issuer.map(str::to_string);
+    serde_json::to_string(&doc).unwrap()
+}
+
+#[tokio::test]
+async fn a_consent_notice_is_reported_once_per_digest_never_answered_and_changes_nothing() {
+    let s = setup();
+    let (g, _) = granted(&s).await;
+    let vid = s.agent.vid().to_string();
+    let now = s.clock.now();
+    let digest = "uEiDrlMHSj2a1Qb0iB5i8m3K6uC1Wf8q4V3gZtB6yP0nX1A";
+    assert!(
+        s.vta
+            .push_raw(&vid, &consent_notice(&vid, Some(&s.vta.vid), digest, now))
+            .await
+            .is_none()
+    );
+    assert!(
+        s.vta
+            .push_raw(&vid, &consent_notice(&vid, None, digest, now))
+            .await
+            .is_none()
+    );
+    // Another issuer, or another recipient: dropped, not reported.
+    assert!(
+        s.vta
+            .push_raw(
+                &vid,
+                &consent_notice(&vid, Some("did:key:z6Mkother"), "uEiOther1", now)
+            )
+            .await
+            .is_none()
+    );
+    assert!(
+        s.vta
+            .push_raw(
+                &vid,
+                &consent_notice("did:key:z6Mkother", Some(&s.vta.vid), "uEiOther2", now)
+            )
+            .await
+            .is_none()
+    );
+    assert_eq!(*s.consents.lock().unwrap(), vec![digest.to_string()]);
+    assert!(s.agent.grant(&g.grant_id).is_some());
+    assert!(s.revoked.lock().unwrap().is_empty());
 }

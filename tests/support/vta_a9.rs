@@ -17,7 +17,13 @@
 //!   purpose the grant does not cover is `permissionDenied` (§7); entries are capped at the lesser of `maxEntries`
 //!   (default 5) and 20, never padded, each with `useUntil` = min(now + 1 h, the grant's `expiresAt`) (§5).
 //!
-//! Another agent reaches the same fake over its own pair ([`FakeVta::connect`]).
+//! - `hcp/grants/revoked` (the push engine, TS `sendNotice`): [`FakeVta::send_notice`] pushes one attempt of a
+//!   grant's notice, the transcript's §11 as a fresh document with `threadId` = the grant's `noticeId` (minted
+//!   once), to the VID the grant was issued to. It is delivered only by an acknowledgement: a `#response` on the
+//!   notice's thread, from that VID, to the VTA. On delivery the fake records §17's `revocation.notified` event.
+//!
+//! Another agent reaches the same fake over its own pair ([`FakeVta::connect`], or [`FakeVta::connect_for`] to
+//! push to a VID before it has sent anything).
 //!
 //! It runs on the other end of a [`MemTransport`] pair, in a spawned task, and reads the same [`ManualClock`] as
 //! the agent under test.
@@ -28,6 +34,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use std::time::Instant;
 
 use serde_json::{Value, json};
 use vta_agent_memory::hcp::clock::{Clock, ManualClock};
@@ -157,7 +164,7 @@ pub struct Exchange {
     pub reply_type: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct State {
     holds: HashMap<String, Hold>,
     grants: Vec<FakeGrant>,
@@ -166,6 +173,38 @@ struct State {
     tokens_minted: u32,
     /// The person's entries: text and category, newest first.
     entries: Vec<(String, String)>,
+    /// The VTA's end of each agent's pair, by the agent's VID (the latest pair it used).
+    ends: HashMap<String, Arc<MemTransport>>,
+    /// Each grant's notice, by grant id.
+    notices: HashMap<String, FakeNotice>,
+    /// Every document an agent sent that answered something of the fake's (acks, errors), in order.
+    answers: Vec<TrustTaskDoc>,
+    /// The latest `useUntil` disclosed under each grant.
+    last_use_until: HashMap<String, String>,
+    /// §17's audit events the fake recorded.
+    audit: Vec<Value>,
+    /// While set, the next query's answer is computed at once but sent only when this is notified.
+    hold_next_query: Option<Arc<tokio::sync::Notify>>,
+}
+
+/// One revocation notice of the push engine: minted once per grant, attempted until acknowledged.
+#[derive(Debug, Clone, Default)]
+pub struct FakeNotice {
+    pub notice_id: String,
+    pub attempts: Vec<NoticeAttempt>,
+    pub delivered: bool,
+    lose_ack: bool,
+}
+
+/// One delivery attempt: the notice sent, and the acknowledgement that came back (none when lost).
+#[derive(Debug, Clone)]
+pub struct NoticeAttempt {
+    pub notice: TrustTaskDoc,
+    /// The notice as sent.
+    pub text: String,
+    pub ack: Option<TrustTaskDoc>,
+    /// Whatever the agent answered, kept even when the acknowledgement was "lost".
+    pub answer: Option<TrustTaskDoc>,
 }
 
 /// The fake VTA. See the module docs.
@@ -197,7 +236,20 @@ impl FakeVta {
 
     /// Another pair to the same fake, for another agent: returns that agent's end.
     pub fn connect(&self) -> MemTransport {
+        self.pair(None)
+    }
+
+    /// Another pair to the same fake for the agent `vid`, which the fake pushes to from now on: a reconnect.
+    pub fn connect_for(&self, vid: &str) -> MemTransport {
+        self.pair(Some(vid))
+    }
+
+    fn pair(&self, vid: Option<&str>) -> MemTransport {
         let (agent_end, vta_end) = MemTransport::pair();
+        let vta_end = Arc::new(vta_end);
+        if let Some(vid) = vid {
+            self.lock().ends.insert(vid.to_string(), vta_end.clone());
+        }
         let serving = self.clone();
         tokio::spawn(async move { serving.serve(vta_end).await });
         agent_end
@@ -272,14 +324,214 @@ impl FakeVta {
         self.lock().received.clone()
     }
 
+    /// The grant's notice, once one was attempted.
+    pub fn notice(&self, grant_id: &str) -> Option<FakeNotice> {
+        self.lock().notices.get(grant_id).cloned()
+    }
+
+    /// Every answer an agent sent to something of the fake's, in order.
+    pub fn answers(&self) -> Vec<TrustTaskDoc> {
+        self.lock().answers.clone()
+    }
+
+    /// The audit events recorded (§17's `revocation.notified`).
+    pub fn audit(&self) -> Vec<Value> {
+        self.lock().audit.clone()
+    }
+
+    /// Holds back the next query's answer (computed when it arrives) until the returned handle is notified.
+    pub fn hold_next_query(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        self.lock().hold_next_query = Some(gate.clone());
+        gate
+    }
+
+    /// Pushes `text` as is to the agent `vid` (a forged or malformed notice), waiting at most a second for an
+    /// answer; returns it.
+    pub async fn push_raw(&self, vid: &str, text: &str) -> Option<TrustTaskDoc> {
+        let end = self
+            .lock()
+            .ends
+            .get(vid)
+            .cloned()
+            .expect("a pair to that VID");
+        let before = self.lock().answers.len();
+        end.send(text.as_bytes())
+            .await
+            .expect("the agent's end is open");
+        self.wait_for(
+            |s| (s.answers.len() > before).then(|| s.answers[before].clone()),
+            Duration::from_secs(1),
+        )
+        .await
+    }
+
+    /// One attempt of `grant_id`'s revocation notice (TS `sendNotice`), see the module docs. With `lose_ack`, the
+    /// acknowledgement is dropped on its way back: the notice stays undelivered. Waits (in real time, at most 5 s)
+    /// for the agent's answer.
+    pub async fn send_notice(&self, grant_id: &str, lose_ack: bool) -> NoticeAttempt {
+        let (grant, notice_id, end) = {
+            let mut s = self.lock();
+            let grant = s
+                .grants
+                .iter()
+                .find(|g| g.grant_id == grant_id)
+                .cloned()
+                .expect("a grant");
+            let end = s
+                .ends
+                .get(&grant.client)
+                .cloned()
+                .expect("a pair to the grant's client");
+            let record = s
+                .notices
+                .entry(grant_id.to_string())
+                .or_insert_with(|| FakeNotice {
+                    notice_id: document::new_id().expect("an id"),
+                    ..Default::default()
+                });
+            record.lose_ack = lose_ack;
+            (grant, record.notice_id.clone(), end)
+        };
+        let template = self.template_at(11, uris::GRANTS_REVOKED, None);
+        let filled = self.fill(&template, &grant.client);
+        let payload = json!({
+            "grantId": grant_id,
+            "noticeId": notice_id,
+            "revokedAt": timestamp(self.clock.now()),
+        });
+        let doc = document::unsigned(
+            filled["type"].as_str().expect("a type"),
+            payload,
+            &self.vid,
+            &grant.client,
+            Some(&notice_id),
+            self.clock.now(),
+        )
+        .expect("a notice");
+        let signed = document::sign(doc, &self.key)
+            .await
+            .expect("the fake signs");
+        let at = {
+            let mut s = self.lock();
+            let record = s.notices.get_mut(grant_id).expect("the record");
+            record.attempts.push(NoticeAttempt {
+                notice: signed.doc.clone(),
+                text: signed.text.clone(),
+                ack: None,
+                answer: None,
+            });
+            record.attempts.len() - 1
+        };
+        end.send(signed.text.as_bytes())
+            .await
+            .expect("the agent's end is open");
+        let grant_id = grant_id.to_string();
+        self.wait_for(
+            |s| {
+                let a = &s.notices[&grant_id].attempts[at];
+                a.answer.as_ref().map(|_| a.clone())
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_or_else(|| self.lock().notices[&grant_id].attempts[at].clone())
+    }
+
+    async fn wait_for<R>(
+        &self,
+        mut ready: impl FnMut(&State) -> Option<R>,
+        limit: Duration,
+    ) -> Option<R> {
+        let start = Instant::now();
+        loop {
+            if let Some(r) = ready(&self.lock()) {
+                return Some(r);
+            }
+            if start.elapsed() > limit {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// An agent's answer to something of the fake's: kept, and, on a notice's thread, attached to its latest
+    /// attempt. A `#response` from the notice's recipient to the fake on that thread delivers the notice.
+    fn on_answer(&self, doc: TrustTaskDoc) {
+        let mut s = self.lock();
+        s.answers.push(doc.clone());
+        let vta = self.vid.clone();
+        let Some((grant_id, record)) = s
+            .notices
+            .iter_mut()
+            .find(|(_, n)| doc.thread_id.as_deref() == Some(n.notice_id.as_str()))
+        else {
+            return;
+        };
+        let grant_id = grant_id.clone();
+        let Some(attempt) = record.attempts.last_mut() else {
+            return;
+        };
+        attempt.answer = Some(doc.clone());
+        if record.lose_ack {
+            return;
+        }
+        attempt.ack = Some(doc.clone());
+        let is_ack = doc.type_uri == uris::GRANTS_REVOKED_RESPONSE
+            && doc.issuer == attempt.notice.recipient
+            && doc.recipient.as_deref() == Some(vta.as_str());
+        if !is_ack || record.delivered {
+            return;
+        }
+        record.delivered = true;
+        let (notice_id, attempts) = (record.notice_id.clone(), record.attempts.len());
+        let last_use_until = s.last_use_until.get(&grant_id).cloned().or_else(|| {
+            s.grants
+                .iter()
+                .find(|g| g.grant_id == grant_id)
+                .map(|g| g.expires_at.clone())
+        });
+        s.audit.push(json!({
+            "eventType": "revocation.notified",
+            "grantId": grant_id,
+            "data": {
+                "attempts": attempts,
+                "lastUseUntil": last_use_until,
+                "noticeId": notice_id,
+                "outcome": "delivered",
+            },
+        }));
+    }
+
     // ---- Serving -------------------------------------------------------------------------------------------------
 
-    async fn serve(self, end: MemTransport) {
+    async fn serve(self, end: Arc<MemTransport>) {
         loop {
             match end.next(Duration::from_millis(20)).await {
                 Ok(None) => {}
                 Ok(Some(text)) => {
+                    let doc = TrustTaskDoc::from_json(&text).expect("a Trust Task document");
+                    if uris::is_response(&doc.type_uri) || doc.type_uri == uris::TRUST_TASK_ERROR {
+                        self.on_answer(doc);
+                        continue;
+                    }
+                    if let Some(issuer) = &doc.issuer {
+                        self.lock().ends.insert(issuer.clone(), end.clone());
+                    }
                     let reply = self.answer(&text).await;
+                    let gate = if uris::base(&doc.type_uri) == uris::ENTRIES_QUERY {
+                        self.lock().hold_next_query.take()
+                    } else {
+                        None
+                    };
+                    if let Some(gate) = gate {
+                        let end = end.clone();
+                        tokio::spawn(async move {
+                            gate.notified().await;
+                            let _ = end.send(reply.as_bytes()).await;
+                        });
+                        continue;
+                    }
                     if end.send(reply.as_bytes()).await.is_err() {
                         return;
                     }
@@ -483,6 +735,11 @@ impl FakeVta {
                 e
             })
             .collect();
+        if !list.is_empty() {
+            self.lock()
+                .last_use_until
+                .insert(grant.grant_id.clone(), use_until.clone());
+        }
         let payload = &mut response["payload"];
         payload["entries"] = json!(list);
         payload["categoriesSearched"] = json!(asked);

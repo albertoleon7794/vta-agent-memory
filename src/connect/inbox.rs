@@ -356,6 +356,53 @@ pub fn room_line_id(room_id: &str, key: &str, version: u64) -> String {
 /// type: it is the plugin's own, and nothing arrives under it from Keyring.
 pub const ROOM_MENTION: &str = "room-mention";
 
+/// The kind of a line kept for another member's mention of this agent, while "Answers other people" is on (plan
+/// §3.13). A third party's request: the room session is shown it with `senderRole` `other`, and only while the
+/// setting is still on ([`room_line_shown`]).
+pub const ROOM_MENTION_OTHER: &str = "room-mention-other";
+
+/// Whether a room-inbox line may be shown to the room session now: an owner's mention always, another member's only
+/// while "Answers other people" is on in `settings_path`. A setting file that cannot be read is off.
+pub fn room_line_shown(event: &Event, settings_path: &Path) -> bool {
+    event.kind != ROOM_MENTION_OTHER || Settings::load(settings_path).answers_others
+}
+
+/// Keep another member's mention of this agent as the next room-inbox line (plan §3.13, "Answers other people" on),
+/// its text fenced as a third party's ([`Provenance::RoomOther`]): `issuer` the author as the host recorded it, and
+/// the payload [`keep_room_mention`]'s, with `senderRole` `other`. Called only while the setting is on. Answers the
+/// line kept, or `None` for one already there.
+#[allow(clippy::too_many_arguments)]
+pub fn keep_other_room_mention(
+    config_path: &Path,
+    room_id: &str,
+    key: &str,
+    version: u64,
+    author: &str,
+    offered_by: &str,
+    text: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<Event>> {
+    let id = room_line_id(room_id, key, version);
+    let paths = Paths::room_beside(config_path);
+    append_next_seeing(&paths.inbox, |seq, kept| {
+        if kept.iter().any(|e| e.id == id) {
+            return None;
+        }
+        Some(Event {
+            seq,
+            received_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+            id: id.clone(),
+            kind: ROOM_MENTION_OTHER.to_string(),
+            issuer: author.to_string(),
+            issued_at: None,
+            text: Some(Fence::new(Provenance::RoomOther).wrap(text)),
+            payload: Some(json!({
+                "roomId": room_id, "key": key, "version": version, "offeredBy": offered_by, "senderRole": "other"
+            })),
+        })
+    })
+}
+
 /// Keep the owner's mention of this agent in a room as the next line, its text fenced as a room message
 /// ([`Provenance::Room`]): `issuer` the record's author as the host recorded it, `payload` the room, the record and the
 /// `chatDid` that offered the room (`offeredBy`, so a reply is refused once another pairing is current), as

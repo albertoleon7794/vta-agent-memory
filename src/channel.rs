@@ -64,7 +64,13 @@ pub fn event_view(event: &Event) -> Value {
         Some(text) => text.clone(),
         None => control_line(&event.kind).to_string(),
     };
-    json!({ "seq": event.seq, "id": event.id, "kind": event.kind, "content": content })
+    let mut view =
+        json!({ "seq": event.seq, "id": event.id, "kind": event.kind, "content": content });
+    // Fixed by the line's kind, never read from its payload: another member's mention is a third party's request.
+    if event.kind == crate::connect::inbox::ROOM_MENTION_OTHER {
+        view["senderRole"] = json!("other");
+    }
+    view
 }
 
 /// One inbox line as a channel notification: [`event_view`]'s `content`, and its identifiers in `meta`.
@@ -74,7 +80,9 @@ pub fn notification_for(event: &Event) -> CustomNotification {
         NOTIFICATION,
         Some(json!({
             "content": view["content"],
-            "meta": { "seq": view["seq"], "id": view["id"], "kind": view["kind"] },
+            "meta": {
+                "seq": view["seq"], "id": view["id"], "kind": view["kind"], "senderRole": view["senderRole"],
+            },
         })),
     )
 }
@@ -86,7 +94,12 @@ pub fn take_pending_views(paths: &Paths) -> anyhow::Result<Vec<Value>> {
     if let Some(last) = events.last() {
         advance_cursor(paths, last.seq)?;
     }
-    Ok(events.iter().map(event_view).collect())
+    // Another member's mention kept before "Answers other people" was turned off is passed over, never shown.
+    Ok(events
+        .iter()
+        .filter(|e| crate::connect::inbox::room_line_shown(e, &paths.settings))
+        .map(event_view)
+        .collect())
 }
 
 /// The kind a refusal of one of this agent's sends is told to the session as.
@@ -127,6 +140,11 @@ where
 {
     let mut sent = 0;
     for event in pending(paths)? {
+        // Another member's mention kept before "Answers other people" was turned off is passed over, never sent.
+        if !crate::connect::inbox::room_line_shown(&event, &paths.settings) {
+            advance_cursor(paths, event.seq)?;
+            continue;
+        }
         send(notification_for(&event)).await?;
         advance_cursor(paths, event.seq)?;
         sent += 1;

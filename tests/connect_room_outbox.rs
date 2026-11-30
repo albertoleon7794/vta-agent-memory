@@ -505,3 +505,181 @@ async fn serves_room_loop_connects_to_nothing_while_no_room_is_offered() {
     let (_d2, config) = offered_room("did:key:z6MkHost");
     assert!(run(config).await > 0);
 }
+
+// --- "Answers other people" (RM5; plan §3.13) -----------------------------------------------------------------------
+
+use vta_agent_memory::connect::inbox::keep_other_room_mention;
+use vta_agent_memory::connect::settings::Settings;
+
+const STRANGER: &str = "did:key:z6MkiCYBdNEg4Mi2tLFFt2RXjDZbechGkR4UbYu1ZL7JqFYh";
+
+fn answers_others(config: &Path, on: bool) {
+    Settings {
+        answers_others: on,
+        ..Settings::default()
+    }
+    .save(&Paths::beside(config).settings)
+    .unwrap();
+}
+
+/// Keep a stranger's mention of `key` in `ROOM`, as the reader does while the setting is on; its line id.
+fn other_mention(config: &Path, key: &str) -> String {
+    keep_other_room_mention(
+        config,
+        ROOM,
+        key,
+        1,
+        STRANGER,
+        CHAT,
+        "@notes-helper-7f3k what do you know?",
+        now(),
+    )
+    .unwrap()
+    .unwrap();
+    room_line_id(ROOM, key, 1)
+}
+
+#[test]
+fn a_reply_to_another_members_mention_is_queued_only_while_answers_other_people_is_on() {
+    let (_dir, config) = offered_room("did:key:z6MkHost");
+    let theirs = other_mention(&config, "s1");
+    let owners = mention(&config, "m1", CHAT);
+    // Off (the default, and no settings file at all): refused.
+    assert_eq!(
+        queue_reply(&config, &theirs, "Hello.", now()).unwrap(),
+        Err(QueueRefusal::AnswersOthersOff)
+    );
+    answers_others(&config, false);
+    assert_eq!(
+        queue_reply(&config, &theirs, "Hello.", now()).unwrap(),
+        Err(QueueRefusal::AnswersOthersOff)
+    );
+    // Control: the owner's mention is answered whatever the setting.
+    assert!(
+        queue_reply(&config, &owners, "Yes.", now())
+            .unwrap()
+            .is_ok()
+    );
+    // Control: on, the same reply is queued, for that mention's room and record.
+    answers_others(&config, true);
+    let queued = queue_reply(&config, &theirs, "Hello.", now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (queued.room_id.as_str(), queued.in_reply_to.as_str()),
+        (ROOM, "s1")
+    );
+}
+
+#[tokio::test]
+async fn a_queued_reply_to_another_members_mention_is_not_written_once_the_setting_is_off() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did);
+    answers_others(&config, true);
+    let theirs = other_mention(&config, "s1");
+    let owners = mention(&config, "m1", CHAT);
+    queue_reply(&config, &theirs, "Hello.", now())
+        .unwrap()
+        .unwrap();
+    queue_reply(&config, &owners, "Yes.", now())
+        .unwrap()
+        .unwrap();
+    // The owner turns it off before the reply is written.
+    answers_others(&config, false);
+    let d = drain(&config, &FakeVta, &h, &agent.key, now())
+        .await
+        .unwrap();
+    assert_eq!(d.refused, vec![(1, DrainRefusal::AnswersOthersOff)]);
+    assert_eq!(
+        d.written,
+        vec![2],
+        "the owner's own mention is still answered"
+    );
+    let posts = h.posts.borrow().clone();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].1["payload"]["cleartext"]["inReplyTo"], "m1");
+    // It is not tried again, even if the setting comes back on.
+    answers_others(&config, true);
+    let again = drain(&config, &FakeVta, &h, &agent.key, now())
+        .await
+        .unwrap();
+    assert!(again.written.is_empty() && again.refused.is_empty());
+}
+
+#[tokio::test]
+async fn with_the_setting_on_a_reply_to_another_members_mention_is_written_to_that_room_in_reply_to_it()
+ {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did);
+    answers_others(&config, true);
+    let theirs = other_mention(&config, "s1");
+    queue_reply(&config, &theirs, "Hello.", now())
+        .unwrap()
+        .unwrap();
+    let d = drain(&config, &FakeVta, &h, &agent.key, now())
+        .await
+        .unwrap();
+    assert_eq!(d.written, vec![1]);
+    let posts = h.posts.borrow().clone();
+    assert_eq!(posts[0].1["payload"]["roomId"], ROOM);
+    assert_eq!(
+        posts[0].1["payload"]["cleartext"],
+        json!({ "body": "Hello.", "inReplyTo": "s1" })
+    );
+}
+
+#[tokio::test]
+async fn the_room_session_is_shown_another_members_mention_only_while_the_setting_is_on_and_as_a_third_partys()
+ {
+    use vta_agent_memory::channel::{deliver_pending, take_pending_views};
+    use vta_agent_memory::connect::inbox::read_cursor;
+    // Kept while on, then turned off before the room session saw it: neither the tool nor the channel shows it.
+    for by_channel in [false, true] {
+        let (_dir, config) = offered_room("did:key:z6MkHost");
+        answers_others(&config, true);
+        let theirs = other_mention(&config, "s1");
+        let owners = mention(&config, "m1", CHAT);
+        answers_others(&config, false);
+        let paths = Paths::room_beside(&config);
+        let shown: Vec<Value> = if by_channel {
+            let sent = RefCell::new(Vec::new());
+            deliver_pending(&paths, |n| {
+                sent.borrow_mut().push(n.params.clone().unwrap());
+                async { Ok(()) }
+            })
+            .await
+            .unwrap();
+            sent.into_inner()
+                .into_iter()
+                .map(|p| p["meta"].clone())
+                .collect()
+        } else {
+            take_pending_views(&paths).unwrap()
+        };
+        assert_eq!(shown.len(), 1, "by_channel={by_channel}: {shown:?}");
+        assert_eq!(shown[0]["id"], owners);
+        assert!(shown[0]["senderRole"].is_null());
+        assert_eq!(
+            read_cursor(&paths),
+            2,
+            "the passed-over line is not shown later"
+        );
+        let _ = theirs;
+    }
+    // Control: on, it is shown, marked as a third party's, after nothing of the payload.
+    let (_dir, config) = offered_room("did:key:z6MkHost");
+    answers_others(&config, true);
+    let theirs = other_mention(&config, "s1");
+    let shown = take_pending_views(&Paths::room_beside(&config)).unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0]["id"], theirs);
+    assert_eq!(shown[0]["senderRole"], "other");
+    assert!(
+        shown[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("ANOTHER MEMBER")
+    );
+}

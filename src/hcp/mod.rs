@@ -1,0 +1,18 @@
+//! The HCP Context Client: the protocol core by which this agent asks a person's VTA for access to their context,
+//! reads it under that grant, and stops when the person revokes it. Behind the `hcp` feature, off by default
+//! (agent-connect plan D43), so with the feature off nothing here is built.
+//!
+//! The design is track B of the Keyring wallet's agent-connect plan (B1-B7, steps 7.27 and 7.29), held to VTI's V0
+//! HCP contract: VTI's A9 demo transcript is vendored under `tests/fixtures/hcp/vta-a9/` and every wire type here is
+//! checked against it.
+//!
+//! **The layer rule.** This module is self-contained: it uses vta-sdk and the general-purpose crates this crate
+//! already depends on, and nothing else of this crate — not `crate::connect`, `crate::config` or `crate::server`.
+//! The socket, the CLI, the MCP tool and the host contract are adapters over it, outside it.
+//! `tests/hcp_core_is_self_contained.rs` fails on an import that breaks the rule.
+//!
+//! - [`uris`]: the type URIs, as the transcript spells them.
+//! - [`wire`]: the documents and payloads as serde types; no I/O.
+
+pub mod uris;
+pub mod wire;

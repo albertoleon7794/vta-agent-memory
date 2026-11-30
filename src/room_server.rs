@@ -212,10 +212,50 @@ pub fn room_session_env(dir: &std::path::Path) -> Vec<(String, String)> {
 /// and its settings carrying the hook gate), then `claude` with [`room_session_env`], an empty working folder, and
 /// `--strict-mcp-config`, `--tools ""`, `--disable-slash-commands`, `--settings` and the development-channel flag.
 /// `extra` goes to Claude Code as it is.
+/// The host environment variables the room session's Claude Code is given; everything else of the owner's is left
+/// out (their plugin and CLAUDE.md folders, their API settings among them). `LC_*` passes too.
+pub const PASSED_ENV: [&str; 17] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "COLORTERM",
+    "TMPDIR",
+    "LANG",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+];
+
+/// Whether the owner's environment variable `name` is passed to the room session.
+pub fn passed_env(name: &str) -> bool {
+    PASSED_ENV.contains(&name) || name.starts_with("LC_")
+}
+
+/// [`room_session_command_with`] for `claude`, from this process's environment.
 pub fn room_session_command(
     exe: &std::path::Path,
     config_path: &std::path::Path,
     extra: &[String],
+) -> anyhow::Result<std::process::Command> {
+    room_session_command_with("claude", exe, config_path, extra, std::env::vars())
+}
+
+/// The room session's command, run by `program`, with `host_env` (the owner's environment) cleared down to
+/// [`PASSED_ENV`] before the room session's own variables are set.
+pub fn room_session_command_with(
+    program: impl AsRef<std::ffi::OsStr>,
+    exe: &std::path::Path,
+    config_path: &std::path::Path,
+    extra: &[String],
+    host_env: impl IntoIterator<Item = (String, String)>,
 ) -> anyhow::Result<std::process::Command> {
     let dir = room_session_dir(config_path);
     for sub in ["", "cwd", "claude-config"] {
@@ -236,6 +276,9 @@ pub fn room_session_command(
     crate::config::write_owner_only(
         &settings,
         &serde_json::to_string_pretty(&json!({
+            // Nothing synced from the owner's claude.ai account: no plugin or skill of theirs loads here.
+            "syncClaudeAiPlugins": false,
+            "syncClaudeAiSkills": false,
             "hooks": { "PreToolUse": [ { "matcher": "*", "hooks": [ {
                 "type": "command",
                 "command": format!("{} hook-gate", exe.display()),
@@ -243,8 +286,12 @@ pub fn room_session_command(
             } ] } ] }
         }))?,
     )?;
-    let mut command = std::process::Command::new("claude");
+    let mut command = std::process::Command::new(program);
     command.current_dir(dir.join("cwd"));
+    command.env_clear();
+    for (k, v) in host_env.into_iter().filter(|(k, _)| passed_env(k)) {
+        command.env(k, v);
+    }
     for (k, v) in room_session_env(&dir) {
         command.env(k, v);
     }
@@ -527,11 +574,93 @@ mod tests {
             settings.contains("/opt/vta-agent-memory hook-gate"),
             "{settings}"
         );
+        let settings: Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(
+            settings["syncClaudeAiPlugins"], false,
+            "no synced claude.ai plugin"
+        );
+        assert_eq!(
+            settings["syncClaudeAiSkills"], false,
+            "no synced claude.ai skill"
+        );
         // Control: the command shown is the command run.
         let text = shown(&command);
         assert!(
             text.contains("VTA_AGENT_MEMORY_ROLE=room") && text.contains("--tools ''"),
             "{text}"
+        );
+    }
+
+    /// Run for real, with a stand-in for `claude` that prints its environment: only the allowlist and the room
+    /// session's own variables reach it.
+    #[cfg(unix)]
+    #[test]
+    fn the_room_session_gets_a_cleared_environment_and_the_allowlist() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let printer = dir.path().join("print-env");
+        std::fs::write(&printer, "#!/bin/sh\nexec /usr/bin/env\n").unwrap();
+        std::fs::set_permissions(&printer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let host_env = vec![
+            (
+                "PATH".to_string(),
+                std::env::var("PATH").unwrap_or_default(),
+            ),
+            ("LC_ALL".to_string(), "C".to_string()),
+            (
+                "CLAUDE_CODE_PLUGIN_DIRS".to_string(),
+                "/owner/plugins".to_string(),
+            ),
+            (
+                "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD".to_string(),
+                "1".to_string(),
+            ),
+            (
+                "ANTHROPIC_BASE_URL".to_string(),
+                "https://example.invalid".to_string(),
+            ),
+        ];
+        let out = room_session_command_with(
+            &printer,
+            std::path::Path::new("/opt/x"),
+            &config,
+            &[],
+            host_env,
+        )
+        .unwrap()
+        .output()
+        .unwrap();
+        let env = String::from_utf8(out.stdout).unwrap();
+        for kept in [
+            "PATH=",
+            "LC_ALL=C",
+            "VTA_AGENT_MEMORY_ROLE=room",
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS=1",
+        ] {
+            assert!(
+                env.lines().any(|l| l.starts_with(kept)),
+                "{kept} missing: {env}"
+            );
+        }
+        for left_out in [
+            "CLAUDE_CODE_PLUGIN_DIRS=",
+            "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=",
+            "ANTHROPIC_BASE_URL=",
+        ] {
+            assert!(
+                !env.lines().any(|l| l.starts_with(left_out)),
+                "{left_out} passed: {env}"
+            );
+        }
+        // This test process's own environment (cargo sets CARGO_PKG_NAME for it) does not leak through either.
+        assert!(
+            std::env::var("CARGO_PKG_NAME").is_ok(),
+            "control: the variable is in this process"
+        );
+        assert!(
+            !env.lines().any(|l| l.starts_with("CARGO_PKG_NAME=")),
+            "{env}"
         );
     }
 }

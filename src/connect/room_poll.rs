@@ -187,3 +187,114 @@ pub async fn poll_rooms_once(
 fn log_refusal(room_id: &str, refusal: &ReadRefusal) {
     tracing::warn!(room = %room_id, refused = refusal.code(), ?refusal, "a room was not read");
 }
+
+/// What one pass needs once connected: the VTA, the agent's key and its DID.
+pub struct Linked<V> {
+    pub vta: V,
+    pub key: HolderKey,
+    pub agent_did: String,
+}
+
+/// The connected store as the reader's and writer's VTA.
+pub struct StoreVta(pub std::sync::Arc<crate::store::Store>);
+
+impl ReadVta for StoreVta {
+    fn present_read(
+        &self,
+        room_id: &str,
+    ) -> impl std::future::Future<Output = Result<serde_json::Value, vta_sdk::error::VtaError>>
+    {
+        ReadVta::present_read(self.0.client(), room_id)
+    }
+}
+
+impl super::room_write::RoomVta for StoreVta {
+    fn present_write(
+        &self,
+        room_id: &str,
+    ) -> impl std::future::Future<Output = Result<serde_json::Value, vta_sdk::error::VtaError>>
+    {
+        super::room_write::RoomVta::present_write(self.0.client(), room_id)
+    }
+    fn check_members(
+        &self,
+        room_id: &str,
+        host_did: &str,
+        body: &serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<(), vta_sdk::error::VtaError>> {
+        super::room_write::RoomVta::check_members(self.0.client(), room_id, host_did, body)
+    }
+}
+
+/// The owner's `serve` loop for the rooms (plan D53, D56): every `interval`, while [`ReadGate`] says so, `link` connects
+/// and one pass reads the rooms ([`poll_rooms_once`]) and writes the room session's replies
+/// ([`super::room_outbox::drain`]). With no offered rooms, or another session reading, `link` is never called, so
+/// nothing connects. Ends when `stop` is set, looking at it at least once a second.
+pub async fn run_rooms<V, H, L, Fut>(
+    config_path: &Path,
+    host: &H,
+    stop: &std::sync::atomic::AtomicBool,
+    interval: std::time::Duration,
+    mut link: L,
+) where
+    V: ReadVta + super::room_write::RoomVta,
+    H: HostPort,
+    L: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Linked<V>>>,
+{
+    use std::sync::atomic::Ordering;
+    let mut gate = ReadGate::default();
+    while !stop.load(Ordering::SeqCst) {
+        if gate.ready(config_path) {
+            match link().await {
+                Ok(l) => {
+                    match poll_rooms_once(
+                        config_path,
+                        &l.vta,
+                        host,
+                        &l.key,
+                        &l.agent_did,
+                        Utc::now(),
+                    )
+                    .await
+                    {
+                        Ok(pass) => tracing::debug!(
+                            kept = pass.kept.len(),
+                            others = pass.others.len(),
+                            refused = pass.refused.len(),
+                            failed = pass.failed.len(),
+                            "rooms read"
+                        ),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "the rooms could not be read this time")
+                        }
+                    }
+                    match super::room_outbox::drain(config_path, &l.vta, host, &l.key, Utc::now())
+                        .await
+                    {
+                        Ok(d) => tracing::debug!(
+                            written = d.written.len(),
+                            refused = d.refused.len(),
+                            "room replies written"
+                        ),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "the room replies could not be written this time")
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "not connected, so rooms are not read this time")
+                }
+            }
+        }
+        let step = interval.min(std::time::Duration::from_secs(1));
+        let mut waited = std::time::Duration::ZERO;
+        while waited < interval {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(step).await;
+            waited += step;
+        }
+    }
+}

@@ -618,8 +618,7 @@ async fn run_rooms(
     session_key: &str,
     stop: &std::sync::atomic::AtomicBool,
 ) {
-    use std::sync::atomic::Ordering;
-    use vta_agent_memory::connect::{room_outbox, room_poll, room_read, room_write};
+    use vta_agent_memory::connect::{room_poll, room_read, room_write};
     let host = match room_write::NetworkHost::new().await {
         Ok(h) => h,
         Err(e) => {
@@ -627,80 +626,22 @@ async fn run_rooms(
             return;
         }
     };
-    let mut key: Option<(vta_sdk::trust_task_sign::HolderKey, String)> = None;
-    let mut gate = room_poll::ReadGate::default();
-    while !stop.load(Ordering::SeqCst) {
-        // One owner session reads the rooms at a time, and only while the current pairing has rooms: otherwise this
-        // connects to nothing, so `serve` stays as lazy as before.
-        if !gate.ready(config_path) {
-            let steps = room_read::POLL_INTERVAL.as_secs().max(1);
-            for _ in 0..steps {
-                if stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-            continue;
-        }
-        if key.is_none() {
-            key = agent_key(lazy, session_key).await.map_err(|e| tracing::warn!(error = %e, "this agent's key is not available, so rooms are not read yet")).ok();
-        }
-        if let Some((k, agent_did)) = &key {
-            match lazy.store().await {
-                Ok(store) => {
-                    match room_poll::poll_rooms_once(
-                        config_path,
-                        store.client(),
-                        &host,
-                        k,
-                        agent_did,
-                        chrono::Utc::now(),
-                    )
-                    .await
-                    {
-                        Ok(pass) => tracing::debug!(
-                            kept = pass.kept.len(),
-                            others = pass.others.len(),
-                            refused = pass.refused.len(),
-                            failed = pass.failed.len(),
-                            "rooms read"
-                        ),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "the rooms could not be read this time")
-                        }
-                    }
-                    match room_outbox::drain(
-                        config_path,
-                        store.client(),
-                        &host,
-                        k,
-                        chrono::Utc::now(),
-                    )
-                    .await
-                    {
-                        Ok(d) => tracing::debug!(
-                            written = d.written.len(),
-                            refused = d.refused.len(),
-                            "room replies written"
-                        ),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "the room replies could not be written this time")
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::debug!(error = %e, "the VTA is not reachable, so rooms are not read this time")
-                }
-            }
-        }
-        let steps = room_read::POLL_INTERVAL.as_secs().max(1);
-        for _ in 0..steps {
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
-    }
+    room_poll::run_rooms(
+        config_path,
+        &host,
+        stop,
+        room_read::POLL_INTERVAL,
+        || async {
+            let store = lazy.store().await?;
+            let (key, agent_did) = agent_key(lazy, session_key).await?;
+            Ok(room_poll::Linked {
+                vta: room_poll::StoreVta(store),
+                key,
+                agent_did,
+            })
+        },
+    )
+    .await;
 }
 
 /// `K_a`'s signing key and DID, from the session store.

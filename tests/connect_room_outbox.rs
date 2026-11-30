@@ -98,6 +98,12 @@ fn mention(config: &Path, key: &str, offered_by: &str) -> String {
 #[derive(Default)]
 struct FakeVta;
 
+impl vta_agent_memory::connect::room_read::ReadVta for FakeVta {
+    async fn present_read(&self, room_id: &str) -> Result<Value, VtaError> {
+        Ok(json!({ "presentation": { "room": room_id, "leaf": "r" } }))
+    }
+}
+
 impl RoomVta for FakeVta {
     async fn present_write(&self, room_id: &str) -> Result<Value, VtaError> {
         Ok(json!({ "presentation": { "room": room_id, "leaf": "w" } }))
@@ -461,4 +467,41 @@ fn the_rooms_are_read_only_while_there_are_rooms_and_by_one_session() {
     // Control: once the first session is gone, the second reads.
     drop(first);
     assert!(second.ready(&config));
+}
+
+#[tokio::test]
+async fn serves_room_loop_connects_to_nothing_while_no_room_is_offered() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use vta_agent_memory::connect::room_poll::{Linked, run_rooms};
+    let run = |config: PathBuf| async move {
+        let (agent, host) = (party(), party());
+        let h = FakeHost::new(host, &agent.did);
+        let links = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        tokio::join!(
+            run_rooms(
+                &config,
+                &h,
+                &stop,
+                std::time::Duration::from_millis(10),
+                || async {
+                    links.fetch_add(1, Ordering::SeqCst);
+                    Err::<Linked<FakeVta>, _>(anyhow::anyhow!("not connected in this test"))
+                }
+            ),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                stop.store(true, Ordering::SeqCst);
+            }
+        );
+        links.load(Ordering::SeqCst)
+    };
+    // No room offered: the loop never connects.
+    let dir = tempfile::tempdir().unwrap();
+    let bare = dir.path().join("config.json");
+    introduce(&bare, CHAT);
+    assert_eq!(run(bare).await, 0);
+    // Control: with a room offered, it connects on its passes.
+    let (_d2, config) = offered_room("did:key:z6MkHost");
+    assert!(run(config).await > 0);
 }

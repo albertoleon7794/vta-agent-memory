@@ -1732,9 +1732,7 @@ async fn with_answers_other_people_on_a_strangers_mention_goes_to_the_room_sessi
     assert_eq!(line.id, room_line_id(ROOM, "s1", 1));
     assert_eq!(
         line.payload,
-        Some(json!({
-            "roomId": ROOM, "key": "s1", "version": 1, "offeredBy": CHAT, "senderRole": "other"
-        }))
+        Some(json!({ "roomId": ROOM, "key": "s1", "version": 1, "offeredBy": CHAT }))
     );
     let text = line.text.as_deref().unwrap();
     assert!(text.contains("ANOTHER MEMBER") && text.contains("NOT by the user"));
@@ -1750,6 +1748,52 @@ async fn with_answers_other_people_on_a_strangers_mention_goes_to_the_room_sessi
         lines.is_empty(),
         "the stranger's text reaches no room session"
     );
+}
+
+#[tokio::test]
+async fn with_the_setting_on_a_mention_that_could_not_be_kept_gets_no_fixed_reply_and_is_read_again()
+ {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    Settings {
+        handle: Some(HANDLE.into()),
+        answers_others: true,
+        ..Settings::default()
+    }
+    .save(&Paths::beside(&config).settings)
+    .unwrap();
+    let h = FakeHost::new(host, &agent.did);
+    let read = || {
+        poll_rooms_once(
+            &config,
+            &FakeVta::default(),
+            &h,
+            &agent.key,
+            &agent.did,
+            now(),
+        )
+    };
+    read().await.unwrap();
+    h.records
+        .borrow_mut()
+        .push(held("s1", 1, STRANGER, "@notes-helper-7f3k hello there"));
+    // The room inbox cannot be written: a folder stands where its file goes.
+    let inbox = Paths::room_beside(&config).inbox;
+    std::fs::create_dir(&inbox).unwrap();
+    let pass = read().await.unwrap();
+    assert!(
+        pass.others.is_empty(),
+        "not handed on for the fixed reply: {:?}",
+        pass.others
+    );
+    assert_eq!(pass.held, vec![ROOM.to_string()]);
+    // Control: once it can be written, the same mention is read again and kept for the room session.
+    std::fs::remove_dir(&inbox).unwrap();
+    let pass = read().await.unwrap();
+    assert_eq!(pass.others.len(), 1);
+    assert!(pass.others[0].delivered);
+    assert!(pass.held.is_empty());
+    assert_eq!(read_events(&inbox).unwrap().len(), 1);
 }
 
 fn name_row(key: &str, version: u64, author: &str, name: &str) -> Held {

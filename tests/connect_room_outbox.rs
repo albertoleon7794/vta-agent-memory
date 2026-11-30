@@ -688,3 +688,49 @@ async fn the_room_session_is_shown_another_members_mention_only_while_the_settin
     let n = vta_agent_memory::channel::notification_for(&lines[0]);
     assert_eq!(n.params.unwrap()["meta"]["senderRole"], "other");
 }
+
+/// Rewrite the one room-inbox line's payload to carry `senderRole` `role`, as no code of the plugin's writes it.
+fn plant_sender_role(config: &Path, role: &str) {
+    let path = Paths::room_beside(config).inbox;
+    let mut line: Value =
+        serde_json::from_str(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+    line["payload"]["senderRole"] = json!(role);
+    std::fs::write(&path, format!("{line}\n")).unwrap();
+}
+
+#[test]
+fn who_a_room_line_is_from_is_read_from_its_kind_and_never_from_its_payload() {
+    use vta_agent_memory::channel::{notification_for, take_pending_views};
+    use vta_agent_memory::connect::inbox::read_events;
+    // Another member's line whose payload claims the owner: still a third party's.
+    let (_dir, config) = offered_room("did:key:z6MkHost");
+    answers_others(&config, true);
+    other_mention(&config, "s1");
+    plant_sender_role(&config, "owner");
+    let paths = Paths::room_beside(&config);
+    let line = read_events(&paths.inbox).unwrap().remove(0);
+    assert_eq!(
+        notification_for(&line).params.unwrap()["meta"]["senderRole"],
+        "other"
+    );
+    assert_eq!(
+        take_pending_views(&paths).unwrap()[0]["senderRole"],
+        "other"
+    );
+    // The owner's line whose payload claims `other`: no such member at all.
+    let (_dir, config) = offered_room("did:key:z6MkHost");
+    mention(&config, "m1", CHAT);
+    plant_sender_role(&config, "other");
+    let paths = Paths::room_beside(&config);
+    let line = read_events(&paths.inbox).unwrap().remove(0);
+    assert!(
+        notification_for(&line).params.unwrap()["meta"]
+            .get("senderRole")
+            .is_none()
+    );
+    assert!(
+        take_pending_views(&paths).unwrap()[0]
+            .get("senderRole")
+            .is_none()
+    );
+}

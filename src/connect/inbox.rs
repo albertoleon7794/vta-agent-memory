@@ -369,7 +369,8 @@ pub fn room_line_shown(event: &Event, settings_path: &Path) -> bool {
 
 /// Keep another member's mention of this agent as the next room-inbox line (plan §3.13, "Answers other people" on),
 /// its text fenced as a third party's ([`Provenance::RoomOther`]): `issuer` the author as the host recorded it, and
-/// the payload [`keep_room_mention`]'s, with `senderRole` `other`. Called only while the setting is on. Answers the
+/// the payload [`keep_room_mention`]'s. That it is a third party's is said by the line's kind alone, which is what
+/// the room session's view reads; the payload says nothing of it. Called only while the setting is on. Answers the
 /// line kept, or `None` for one already there.
 #[allow(clippy::too_many_arguments)]
 pub fn keep_other_room_mention(
@@ -396,9 +397,9 @@ pub fn keep_other_room_mention(
             issuer: author.to_string(),
             issued_at: None,
             text: Some(Fence::new(Provenance::RoomOther).wrap(text)),
-            payload: Some(json!({
-                "roomId": room_id, "key": key, "version": version, "offeredBy": offered_by, "senderRole": "other"
-            })),
+            payload: Some(
+                json!({ "roomId": room_id, "key": key, "version": version, "offeredBy": offered_by }),
+            ),
         })
     })
 }

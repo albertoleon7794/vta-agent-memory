@@ -170,7 +170,7 @@ pub async fn poll_rooms_once(
                     // party's request; off (the default), it reaches no session and gets the fixed reply.
                     let mut delivered = false;
                     if settings.answers_others {
-                        match super::inbox::keep_other_room_mention(
+                        if let Err(e) = super::inbox::keep_other_room_mention(
                             config_path,
                             &room.room_id,
                             &key,
@@ -180,12 +180,13 @@ pub async fn poll_rooms_once(
                             &text,
                             now,
                         ) {
-                            Ok(_) => delivered = true,
-                            Err(e) => {
-                                tracing::warn!(room = %room.room_id, %key, error = %e, "another member's mention could not be kept; the room is read again next time");
-                                all_kept = false;
-                            }
+                            // Not handed on for the fixed reply either: the room is read again, and the mention
+                            // is then kept for the room session, so its author would get both replies.
+                            tracing::warn!(room = %room.room_id, %key, error = %e, "another member's mention could not be kept; the room is read again next time");
+                            all_kept = false;
+                            continue;
                         }
+                        delivered = true;
                     }
                     pass.others.push(OtherMention {
                         room_id: room.room_id.clone(),

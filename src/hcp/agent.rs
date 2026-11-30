@@ -3,7 +3,8 @@
 //! It holds what every exchange needs — the agent's signing key, the provider's DID, the transport and the
 //! [`Correlator`] over it, the clock, and the [`ReplyChecker`] — and the state the protocol keeps between exchanges:
 //! each grant request's payload by thread (a resubmission must carry the same payload), and the grants a revocation
-//! notice has named. The operations live beside it: [`super::grant`] here; the query and the notices come next.
+//! notice has named, and the [`Wallet`] of grants and tokens. The operations live beside it: [`super::grant`],
+//! [`super::query`]; the notices come next.
 //!
 //! Something must run [`Agent::pump`] while the agent exchanges documents: it reads the transport and hands each
 //! reply to the request waiting for it.
@@ -22,6 +23,7 @@ use super::correlate::{self, Correlator, ExchangeError, Received};
 use super::document::{self, DocumentError};
 use super::reply::{DEFAULT_CLOCK_SKEW, ReplyChecker, ReplyError};
 use super::transport::{HcpTransport, TransportError};
+use super::wallet::{GrantView, Wallet};
 
 /// How long the agent waits, and how much clock difference it allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +113,8 @@ pub struct Agent<T> {
     pub(crate) grant_threads: Mutex<HashMap<String, Value>>,
     /// Every grant a revocation notice named, for the agent's life: an answer under one is refused here.
     pub(crate) revoked_grants: Mutex<HashSet<String>>,
+    /// The grants held, their tokens and the copies disclosed under them. In memory only.
+    pub(crate) wallet: Mutex<Wallet>,
 }
 
 impl<T> fmt::Debug for Agent<T> {
@@ -143,6 +147,7 @@ impl<T: HcpTransport> Agent<T> {
             config,
             grant_threads: Mutex::default(),
             revoked_grants: Mutex::default(),
+            wallet: Mutex::default(),
         }
     }
 
@@ -156,12 +161,13 @@ impl<T: HcpTransport> Agent<T> {
     }
 
     /// Sends a request of `type_uri` carrying `payload` on `thread` and returns its reply, once the reply has
-    /// passed every check ([`ReplyChecker::check`]).
+    /// passed every check ([`ReplyChecker::check`]). With no `thread`, the request starts its own: it carries no
+    /// `threadId`, and the reply must thread on its `id`.
     pub(crate) async fn exchange(
         &self,
         type_uri: &str,
         payload: Value,
-        thread: &str,
+        thread: Option<&str>,
     ) -> Result<Received, AgentError> {
         let issued_at = self.clock.now();
         let doc = document::unsigned(
@@ -169,10 +175,11 @@ impl<T: HcpTransport> Agent<T> {
             payload,
             self.vid(),
             self.provider(),
-            Some(thread),
+            thread,
             issued_at,
         )?;
         let signed = document::sign(doc, &self.key).await?;
+        let thread = signed.thread().to_string();
         let reply = correlate::exchange(
             &*self.transport,
             &self.correlator,
@@ -181,7 +188,7 @@ impl<T: HcpTransport> Agent<T> {
         )
         .await?;
         self.checker
-            .check(&reply, thread, Some(issued_at), self.clock.now())
+            .check(&reply, &thread, Some(issued_at), self.clock.now())
             .await?;
         Ok(reply)
     }
@@ -206,6 +213,32 @@ impl<T> Agent<T> {
     /// The correlator over the transport.
     pub fn correlator(&self) -> &Correlator {
         &self.correlator
+    }
+
+    /// The grants held, without tokens, ordered by grant id.
+    pub fn grants(&self) -> Vec<GrantView> {
+        Self::lock(&self.wallet).list()
+    }
+
+    /// One grant held, without its tokens.
+    pub fn grant(&self, grant_id: &str) -> Option<GrantView> {
+        Self::lock(&self.wallet).view(grant_id)
+    }
+
+    /// Stops using a grant: drops its tokens and the copies disclosed under it. Returns whether it was held.
+    pub fn forget_grant(&self, grant_id: &str) -> bool {
+        Self::lock(&self.wallet).forget(grant_id)
+    }
+
+    /// Drops copies whose `useUntil` has passed and grants that have ended. Returns how many copies were dropped.
+    pub fn purge_expired(&self) -> usize {
+        Self::lock(&self.wallet).purge_expired(self.clock.now())
+    }
+
+    /// Whether `text` contains a token the agent holds, or one of the last it dropped. Every model-facing result
+    /// is checked with it ([`super::results::guard`]).
+    pub fn contains_token(&self, text: &str) -> bool {
+        Self::lock(&self.wallet).contains_token(text)
     }
 
     pub(crate) fn lock<'a, V>(m: &'a Mutex<V>) -> MutexGuard<'a, V> {

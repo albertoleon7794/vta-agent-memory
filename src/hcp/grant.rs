@@ -18,7 +18,8 @@ use super::match_number::match_number;
 use super::transport::HcpTransport;
 use super::uris;
 use super::wire::{
-    GrantRequest, GrantResponse, GrantType, NextStep, NextStepHint, TrustTaskDoc, TrustTaskError,
+    Grant, GrantRequest, GrantResponse, GrantType, NextStep, NextStepHint, TrustTaskDoc,
+    TrustTaskError,
 };
 
 /// The agent's own refusal code for a grant answer that arrives after a revocation notice for the same grant: the
@@ -37,12 +38,15 @@ pub struct GrantThread {
     pub match_number: String,
 }
 
-/// The grant, as the provider answered.
+/// The grant, as the provider answered. The token it carried is in the agent's wallet, not here.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Granted {
     pub thread_id: String,
-    /// The grant and the newly issued token. Its `Debug` hides the token.
-    pub response: GrantResponse,
+    pub grant_id: String,
+    pub grant: Grant,
+    pub token_expires_at: String,
+    /// How many tokens the agent now holds under the grant: 1 for a first answer, one more per resubmission.
+    pub token_count: usize,
 }
 
 /// One hold: the provider asked the agent to resubmit after `retry_after` seconds.
@@ -138,7 +142,7 @@ impl<T: HcpTransport> Agent<T> {
             .cloned()
             .ok_or_else(|| AgentError::UnknownThread(thread_id.to_string()))?;
         let reply = self
-            .exchange(uris::GRANTS_REQUEST, payload, thread_id)
+            .exchange(uris::GRANTS_REQUEST, payload, Some(thread_id))
             .await?;
         self.grant_outcome(thread_id, &reply.doc)
     }
@@ -200,9 +204,23 @@ impl<T: HcpTransport> Agent<T> {
                         message: "The grant was revoked before its answer arrived.".to_string(),
                     });
                 }
+                let GrantResponse {
+                    access_token,
+                    token_expires_at,
+                    grant,
+                } = response;
+                let token_count = Self::lock(&self.wallet).add_token(
+                    &thread_id,
+                    grant.clone(),
+                    access_token,
+                    token_expires_at.clone(),
+                );
                 Ok(GrantOutcome::Granted(Box::new(Granted {
                     thread_id,
-                    response,
+                    grant_id: grant.grant_id.clone(),
+                    grant,
+                    token_expires_at,
+                    token_count,
                 })))
             }
             uris::TRUST_TASK_ERROR => {

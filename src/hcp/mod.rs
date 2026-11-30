@@ -22,6 +22,10 @@
 //! - [`agent`]: one HCP identity and its provider, over one transport.
 //! - [`grant`]: asking for a grant and waiting through the hold.
 //! - [`match_number`]: the four digits the person compares on the phone.
+//! - [`wallet`]: the grants and tokens held, in memory only; views without tokens.
+//! - [`query`]: querying the person's context under a grant, each copy's `useUntil` capped.
+//! - [`results`]: what a model sees of a query (directives applied in code, a last guard against any token), and
+//!   token digests for logs.
 
 pub mod agent;
 pub mod clock;
@@ -29,7 +33,10 @@ pub mod correlate;
 pub mod document;
 pub mod grant;
 pub mod match_number;
+pub mod query;
 pub mod reply;
+pub mod results;
 pub mod transport;
 pub mod uris;
+pub mod wallet;
 pub mod wire;

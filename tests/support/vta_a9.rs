@@ -10,7 +10,14 @@
 //! - `hcp/grants/request`: held with `trust-task-next-step` (the transcript's `retryAfter` 5, or [`FakeVta::set_hint`])
 //!   until the person decides; once approved, each resubmission on the thread gets the same grant and a newly
 //!   minted token, earlier tokens staying valid until the grant ends; a decline, or a hold that lapsed
-//!   ([`HOLD_SECONDS`]), answers `permissionDenied` and no grant.
+//!   ([`HOLD_SECONDS`]), answers `permissionDenied` and no grant;
+//! - `hcp/entries/query`, checked in the VTA's order (VTI #2939, trust-tasks #1427): an unknown token is
+//!   `hcp:invalidToken` whoever sends it; any token of another VID's grant, live, revoked or expired, is
+//!   `permissionDenied` (§6); only the owner hears `hcp:invalidToken` for a revoked or expired one (§13); then a
+//!   purpose the grant does not cover is `permissionDenied` (§7); entries are capped at the lesser of `maxEntries`
+//!   (default 5) and 20, never padded, each with `useUntil` = min(now + 1 h, the grant's `expiresAt`) (§5).
+//!
+//! Another agent reaches the same fake over its own pair ([`FakeVta::connect`]).
 //!
 //! It runs on the other end of a [`MemTransport`] pair, in a spawned task, and reads the same [`ManualClock`] as
 //! the agent under test.
@@ -36,6 +43,14 @@ use vta_sdk::trust_task_sign::HolderKey;
 pub const HOLD_SECONDS: i64 = 300;
 /// A grant's lifetime.
 pub const GRANT_SECONDS: i64 = 4 * 3600;
+/// How long a disclosed copy may be used.
+pub const USE_SECONDS: i64 = 3600;
+/// A query's default and greatest number of entries.
+pub const DEFAULT_MAX: usize = 5;
+pub const CAP: usize = 20;
+/// The purpose the transcript's grant covers, and one it does not.
+pub const PURPOSE: &str = "https://registry.trustoverip.org/dtg/purpose/task-execution/1";
+pub const OTHER_PURPOSE: &str = "https://registry.trustoverip.org/dtg/purpose/personalisation/1";
 
 /// One document of the transcript.
 #[derive(Debug, Clone)]
@@ -125,6 +140,8 @@ pub struct FakeGrant {
     pub client: String,
     pub thread_id: String,
     pub expires_at: String,
+    pub purposes: Vec<String>,
+    pub categories: Vec<String>,
     pub revoked: bool,
     /// Every token minted under the grant, oldest first.
     pub tokens: Vec<String>,
@@ -147,6 +164,8 @@ struct State {
     received: Vec<Exchange>,
     hint: Option<Value>,
     tokens_minted: u32,
+    /// The person's entries: text and category, newest first.
+    entries: Vec<(String, String)>,
 }
 
 /// The fake VTA. See the module docs.
@@ -171,10 +190,25 @@ impl FakeVta {
             golden: Arc::new(read_a9()),
             state: Arc::default(),
         };
-        let (agent_end, vta_end) = MemTransport::pair();
-        let serving = fake.clone();
-        tokio::spawn(async move { serving.serve(vta_end).await });
+        fake.set_entries(&[("Prefers a window seat", "preferences")]);
+        let agent_end = fake.connect();
         (fake, agent_end)
+    }
+
+    /// Another pair to the same fake, for another agent: returns that agent's end.
+    pub fn connect(&self) -> MemTransport {
+        let (agent_end, vta_end) = MemTransport::pair();
+        let serving = self.clone();
+        tokio::spawn(async move { serving.serve(vta_end).await });
+        agent_end
+    }
+
+    /// The person's entries, newest first (the transcript's §5 entry by default).
+    pub fn set_entries(&self, entries: &[(&str, &str)]) {
+        self.lock().entries = entries
+            .iter()
+            .map(|(t, c)| (t.to_string(), c.to_string()))
+            .collect();
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -291,6 +325,7 @@ impl FakeVta {
     fn respond(&self, request: &TrustTaskDoc) -> TrustTaskDoc {
         match uris::base(&request.type_uri) {
             uris::GRANTS_REQUEST => self.grant_request(request),
+            uris::ENTRIES_QUERY => self.query(request),
             other => panic!("the fake VTA does not serve {other}"),
         }
     }
@@ -341,6 +376,12 @@ impl FakeVta {
                     client: request.issuer.clone().unwrap_or_default(),
                     thread_id: thread.clone(),
                     expires_at: timestamp(now + chrono::Duration::seconds(GRANT_SECONDS)),
+                    purposes: access_list(&request.payload, "purposes")
+                        .filter_map(|p| p["code"].as_str().map(str::to_string))
+                        .collect(),
+                    categories: access_list(&request.payload, "categories")
+                        .filter_map(|c| c.as_str().map(str::to_string))
+                        .collect(),
                     revoked: false,
                     tokens: Vec::new(),
                 });
@@ -374,6 +415,79 @@ impl FakeVta {
         p["grant"]["grantId"] = json!(grant_id);
         p["grant"]["expiresAt"] = json!(expires_at);
         p["grant"]["access"] = request.payload["access"].clone();
+        self.reply(request, response)
+    }
+
+    fn query(&self, request: &TrustTaskDoc) -> TrustTaskDoc {
+        let p = &request.payload;
+        let token = p["accessToken"].as_str().unwrap_or_default();
+        let now = self.clock.now();
+        let s = self.lock();
+        let Some(grant) = s
+            .grants
+            .iter()
+            .find(|g| g.tokens.iter().any(|t| t == token))
+            .cloned()
+        else {
+            drop(s);
+            return self.refuse(request, 13, Some(0)); // an unknown token: hcp:invalidToken, whoever sends it
+        };
+        let entries = s.entries.clone();
+        drop(s);
+        // The VTA's order since VTI #2939: token, grant, binding, then tombstone and expiry, then scope. The
+        // binding comes before the token's status, so another VID learns nothing about a token's state.
+        if request.issuer.as_deref() != Some(grant.client.as_str()) {
+            return self.refuse(request, 6, None);
+        }
+        if grant.revoked || grant.expires_at <= timestamp(now) {
+            return self.refuse(request, 13, Some(0)); // the owner's dead token
+        }
+        if !grant
+            .purposes
+            .iter()
+            .any(|x| Some(x.as_str()) == p["purpose"].as_str())
+        {
+            return self.refuse(request, 7, None);
+        }
+        let mut response = self.template(5, uris::ENTRIES_QUERY_RESPONSE, 0);
+        let shape = response["payload"]["entries"][0].clone();
+        let use_until = timestamp(
+            (now + chrono::Duration::seconds(USE_SECONDS)).min(
+                chrono::DateTime::parse_from_rfc3339(&grant.expires_at)
+                    .unwrap()
+                    .with_timezone(&chrono::Utc),
+            ),
+        );
+        let asked: Vec<String> = match p["categories"].as_array() {
+            Some(a) => a
+                .iter()
+                .filter_map(|c| c.as_str().map(str::to_string))
+                .collect(),
+            None => grant.categories.clone(),
+        };
+        let cap = p["maxEntries"]
+            .as_u64()
+            .map_or(DEFAULT_MAX, |m| m as usize)
+            .min(CAP);
+        let list: Vec<Value> = entries
+            .iter()
+            .filter(|(_, c)| asked.contains(c))
+            .take(cap)
+            .enumerate()
+            .map(|(i, (text, category))| {
+                let mut e = shape.clone();
+                e["ref"] = json!(format!("hcp-ref-{}", i + 1));
+                e["content"]["value"] = json!(text);
+                e["classification"] = json!({ "categories": [category] });
+                e["useUntil"] = json!(use_until);
+                e
+            })
+            .collect();
+        let payload = &mut response["payload"];
+        payload["entries"] = json!(list);
+        payload["categoriesSearched"] = json!(asked);
+        response["payload"]["retrievalId"] = json!(document::new_id().expect("an id"));
+        response["payload"]["respondedAt"] = json!(timestamp(now));
         self.reply(request, response)
     }
 
@@ -462,6 +576,15 @@ impl FakeVta {
             other => other.clone(),
         }
     }
+}
+
+/// The members `key` of every access request in a grant request's payload, flattened.
+fn access_list<'a>(payload: &'a Value, key: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
+    payload["access"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(move |a| a[key].as_array().into_iter().flatten())
 }
 
 fn lapsed(hold: &Hold, now: chrono::DateTime<chrono::Utc>) -> bool {

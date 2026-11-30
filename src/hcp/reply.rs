@@ -23,7 +23,7 @@ use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 use super::correlate::Received;
 use super::document::{DocumentError, verify_value};
 use super::uris;
-use super::wire::{GrantResponse, NextStep, TrustTaskDoc, TrustTaskError};
+use super::wire::{EntriesQueryResponse, GrantResponse, NextStep, TrustTaskDoc, TrustTaskError};
 
 /// The purpose every proof on an HCP reply is made for.
 pub const PROOF_PURPOSE: &str = "authentication";
@@ -272,6 +272,9 @@ fn check_payload(doc: &TrustTaskDoc) -> Result<(), ReplyError> {
         uris::TRUST_TASK_NEXT_STEP => doc.payload_as::<NextStep>(&doc.type_uri).map(drop),
         uris::GRANTS_REQUEST_RESPONSE => doc.payload_as::<GrantResponse>(&doc.type_uri).map(drop),
         uris::TRUST_TASK_ERROR => doc.payload_as::<TrustTaskError>(&doc.type_uri).map(drop),
+        uris::ENTRIES_QUERY_RESPONSE => doc
+            .payload_as::<EntriesQueryResponse>(&doc.type_uri)
+            .map(drop),
         _ => Ok(()),
     };
     shape.map_err(|e| ReplyError::Payload {

@@ -208,10 +208,6 @@ pub fn room_session_env(dir: &std::path::Path) -> Vec<(String, String)> {
     ]
 }
 
-/// The room session's Claude Code command: written files first (its MCP configuration naming the room server alone,
-/// and its settings carrying the hook gate), then `claude` with [`room_session_env`], an empty working folder, and
-/// `--strict-mcp-config`, `--tools ""`, `--disable-slash-commands`, `--settings` and the development-channel flag.
-/// `extra` goes to Claude Code as it is.
 /// The host environment variables the room session's Claude Code is given; everything else of the owner's is left
 /// out (their plugin and CLAUDE.md folders, their API settings among them). `LC_*` passes too.
 pub const PASSED_ENV: [&str; 17] = [
@@ -239,23 +235,29 @@ pub fn passed_env(name: &str) -> bool {
     PASSED_ENV.contains(&name) || name.starts_with("LC_")
 }
 
-/// [`room_session_command_with`] for `claude`, from this process's environment.
+/// [`room_session_command_with`] for `claude`, from this process's environment (read as bytes, so a variable that is
+/// not Unicode cannot fail it).
 pub fn room_session_command(
     exe: &std::path::Path,
     config_path: &std::path::Path,
     extra: &[String],
 ) -> anyhow::Result<std::process::Command> {
-    room_session_command_with("claude", exe, config_path, extra, std::env::vars())
+    room_session_command_with("claude", exe, config_path, extra, std::env::vars_os())
 }
 
-/// The room session's command, run by `program`, with `host_env` (the owner's environment) cleared down to
-/// [`PASSED_ENV`] before the room session's own variables are set.
+/// The room session's Claude Code command: written files first (its MCP configuration naming the room server alone,
+/// and its settings carrying the hook gate), then `claude` with [`room_session_env`], an empty working folder, and
+/// `--strict-mcp-config`, `--tools ""`, `--disable-slash-commands`, `--settings` and the development-channel flag.
+/// `extra` goes to Claude Code as it is.
+///
+/// Run by `program`, with `host_env` (the owner's environment) cleared down to [`PASSED_ENV`], each variable chosen by
+/// its name before its value is read, and the room session's own variables set after.
 pub fn room_session_command_with(
     program: impl AsRef<std::ffi::OsStr>,
     exe: &std::path::Path,
     config_path: &std::path::Path,
     extra: &[String],
-    host_env: impl IntoIterator<Item = (String, String)>,
+    host_env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> anyhow::Result<std::process::Command> {
     let dir = room_session_dir(config_path);
     for sub in ["", "cwd", "claude-config"] {
@@ -289,7 +291,10 @@ pub fn room_session_command_with(
     let mut command = std::process::Command::new(program);
     command.current_dir(dir.join("cwd"));
     command.env_clear();
-    for (k, v) in host_env.into_iter().filter(|(k, _)| passed_env(k)) {
+    for (k, v) in host_env
+        .into_iter()
+        .filter(|(k, _)| k.to_str().is_some_and(passed_env))
+    {
         command.env(k, v);
     }
     for (k, v) in room_session_env(&dir) {
@@ -313,35 +318,32 @@ pub fn room_session_command_with(
     Ok(command)
 }
 
-/// The command as a person would type it: its environment, `cd` into its folder, and its arguments.
+/// The command as a person would type it into a POSIX shell, and the same command run: `cd` into its folder, then
+/// `env -i` (so nothing of the shell's own environment comes along), each variable passed from the owner's environment
+/// by name only (`NAME="$NAME"`, its value read from the shell it is pasted into, so no value of the owner's, a proxy's
+/// credentials among them, is printed), the room session's own variables, the program and its arguments, each quoted.
 pub fn shown(command: &std::process::Command) -> String {
-    let quote = |s: &str| {
-        if s.is_empty() {
-            "''".to_string()
+    fn quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(d) = command.get_current_dir() {
+        parts.push(format!("cd {} &&", quote(&d.display().to_string())));
+    }
+    parts.push("env -i".into());
+    for (k, v) in command.get_envs() {
+        let (Some(name), Some(v)) = (k.to_str(), v) else {
+            continue;
+        };
+        if passed_env(name) {
+            parts.push(format!("{name}=\"${name}\""));
         } else {
-            s.to_string()
+            parts.push(format!("{name}={}", quote(&v.to_string_lossy())));
         }
-    };
-    let env: Vec<String> = command
-        .get_envs()
-        .filter_map(|(k, v)| {
-            v.map(|v| format!("{}={}", k.to_string_lossy(), quote(&v.to_string_lossy())))
-        })
-        .collect();
-    let args: Vec<String> = command
-        .get_args()
-        .map(|a| quote(&a.to_string_lossy()))
-        .collect();
-    let cd = command
-        .get_current_dir()
-        .map(|d| format!("cd {} && ", d.display()))
-        .unwrap_or_default();
-    format!(
-        "{cd}{} {} {}",
-        env.join(" "),
-        command.get_program().to_string_lossy(),
-        args.join(" ")
-    )
+    }
+    parts.push(quote(&command.get_program().to_string_lossy()));
+    parts.extend(command.get_args().map(|a| quote(&a.to_string_lossy())));
+    parts.join(" ")
 }
 
 /// The `PreToolUse` hook's answer for `tool_name`: in room mode, a denial for anything but the room server's own
@@ -586,7 +588,10 @@ mod tests {
         // Control: the command shown is the command run.
         let text = shown(&command);
         assert!(
-            text.contains("VTA_AGENT_MEMORY_ROLE=room") && text.contains("--tools ''"),
+            text.starts_with("cd ")
+                && text.contains(" env -i ")
+                && text.contains("VTA_AGENT_MEMORY_ROLE='room'")
+                && text.contains("'--tools' ''"),
             "{text}"
         );
     }
@@ -621,6 +626,10 @@ mod tests {
                 "https://example.invalid".to_string(),
             ),
         ];
+        let host_env: Vec<(std::ffi::OsString, std::ffi::OsString)> = host_env
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
         let out = room_session_command_with(
             &printer,
             std::path::Path::new("/opt/x"),
@@ -661,6 +670,74 @@ mod tests {
         assert!(
             !env.lines().any(|l| l.starts_with("CARGO_PKG_NAME=")),
             "{env}"
+        );
+    }
+
+    /// The text `--print` shows, pasted into a shell, starts the very same environment as the command run, and prints
+    /// no value of the owner's.
+    #[cfg(unix)]
+    #[test]
+    fn the_shown_command_run_through_a_shell_is_the_command_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let printer = dir.path().join("print-env");
+        std::fs::write(&printer, "#!/bin/sh\nexec /usr/bin/env\n").unwrap();
+        std::fs::set_permissions(&printer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner: Vec<(String, String)> = vec![
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+            ("HOME".into(), "/home/owner".into()),
+            ("LC_ALL".into(), "C".into()),
+            (
+                "HTTPS_PROXY".into(),
+                "http://alice:s3cret@proxy.example:3128".into(),
+            ),
+            ("CLAUDE_CODE_PLUGIN_DIRS".into(), "/owner/plugins".into()),
+            (
+                "ANTHROPIC_BASE_URL".into(),
+                "https://example.invalid".into(),
+            ),
+        ];
+        let os = |e: &[(String, String)]| -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+            e.iter().map(|(k, v)| (k.into(), v.into())).collect()
+        };
+        let mut command = room_session_command_with(
+            &printer,
+            std::path::Path::new("/opt/x"),
+            &config,
+            &[],
+            os(&owner),
+        )
+        .unwrap();
+        let text = shown(&command);
+        assert!(
+            !text.contains("s3cret") && !text.contains("alice"),
+            "no value of the owner's printed: {text}"
+        );
+        assert!(text.contains(r#"HTTPS_PROXY="$HTTPS_PROXY""#), "{text}");
+        let lines = |out: std::process::Output| -> std::collections::BTreeSet<String> {
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        let run = lines(command.output().unwrap());
+        // The shown text, in a shell whose environment is the owner's whole environment.
+        let mut shell = std::process::Command::new("/bin/sh");
+        shell.env_clear().arg("-c").arg(&text);
+        for (k, v) in &owner {
+            shell.env(k, v);
+        }
+        let pasted = lines(shell.output().unwrap());
+        assert_eq!(pasted, run, "the shown command and the command run differ");
+        assert!(
+            run.contains("HTTPS_PROXY=http://alice:s3cret@proxy.example:3128"),
+            "the value itself still reaches it"
+        );
+        assert!(
+            !run.iter().any(|l| l.starts_with("CLAUDE_CODE_PLUGIN_DIRS=")
+                || l.starts_with("ANTHROPIC_BASE_URL="))
         );
     }
 }

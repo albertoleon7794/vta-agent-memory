@@ -92,14 +92,15 @@ fn room_session_print_shows_the_command_and_writes_its_files_owner_only() {
     );
     let command = String::from_utf8(out.stdout).unwrap();
     for part in [
-        "VTA_AGENT_MEMORY_ROLE=room",
-        "CLAUDE_CODE_DISABLE_CLAUDE_MDS=1",
-        "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
-        "ENABLE_CLAUDEAI_MCP_SERVERS=false",
-        "CLAUDE_CONFIG_DIR=",
-        " claude --strict-mcp-config --mcp-config ",
-        " --tools '' ",
-        " --disable-slash-commands ",
+        " env -i ",
+        "VTA_AGENT_MEMORY_ROLE='room'",
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS='1'",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY='1'",
+        "ENABLE_CLAUDEAI_MCP_SERVERS='false'",
+        "CLAUDE_CONFIG_DIR='",
+        "'claude' '--strict-mcp-config' '--mcp-config' ",
+        " '--tools' '' ",
+        " '--disable-slash-commands' ",
     ] {
         assert!(command.contains(part), "{part}: {command}");
     }

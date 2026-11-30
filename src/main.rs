@@ -69,6 +69,9 @@ enum Command {
 
     /// Start the room-only session (plan D56): Claude Code with only the room server, in room mode, so the room
     /// replies never see the owner's memories. Arguments after `--` go to Claude Code as they are.
+    ///
+    /// It signs in on its own: it has a Claude Code configuration folder of its own, so its first run asks you to log
+    /// in, and a sign-in held in your environment (an ANTHROPIC_* key or an OAuth token variable) is not passed to it.
     RoomSession {
         /// Print the command and write the room server's configuration, without starting Claude Code.
         #[arg(long)]
@@ -633,7 +636,11 @@ async fn run_rooms(
         room_read::POLL_INTERVAL,
         || async {
             let store = lazy.store().await?;
-            let (key, agent_did) = agent_key(lazy, session_key).await?;
+            // Read from the session store on every pass, so a key the VTA rotated is used at once. Missing, it is a
+        // warning: the rooms are not read until it is there.
+        let (key, agent_did) = agent_key(lazy, session_key).await.inspect_err(|e| {
+            tracing::warn!(error = %e, "this agent's key is not available, so the rooms are not read")
+        })?;
             Ok(room_poll::Linked {
                 vta: room_poll::StoreVta(store),
                 key,

@@ -229,7 +229,8 @@ impl super::room_write::RoomVta for StoreVta {
 /// The owner's `serve` loop for the rooms (plan D53, D56): every `interval`, while [`ReadGate`] says so, `link` connects
 /// and one pass reads the rooms ([`poll_rooms_once`]) and writes the room session's replies
 /// ([`super::room_outbox::drain`]). With no offered rooms, or another session reading, `link` is never called, so
-/// nothing connects. Ends when `stop` is set, looking at it at least once a second.
+/// nothing connects. `link` is called on every pass that reads, so what it supplies (the agent's key among it) is
+/// current each time. Ends when `stop` is set, looking at it at least once a second.
 pub async fn run_rooms<V, H, L, Fut>(
     config_path: &Path,
     host: &H,

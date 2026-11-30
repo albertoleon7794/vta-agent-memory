@@ -168,7 +168,7 @@ fn the_minor_is_ascii_digits_as_keyring_reads_it_and_an_overflowing_one_is_later
     for refused in ["1.+1", "1. 1", "1.", "1.1a", "1.-1", "1.١", "2.0", "1"] {
         assert_eq!(
             check_payload(&with(refused)).err(),
-            Some(ReportProblem::Missing),
+            Some(ReportProblem::Version),
             "{refused}"
         );
     }

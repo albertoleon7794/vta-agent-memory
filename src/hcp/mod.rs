@@ -13,6 +13,13 @@
 //!
 //! - [`uris`]: the type URIs, as the transcript spells them.
 //! - [`wire`]: the documents and payloads as serde types; no I/O.
+//! - [`document`]: building a document, signing it for `authentication`, and verifying a received one's proof.
+//! - [`transport`]: the [`transport::HcpTransport`] trait the core is written against, and an in-memory pair.
+//! - [`correlate`]: matching what arrives to what was asked (on the thread), dropping stale replies, routing
+//!   pushes.
 
+pub mod correlate;
+pub mod document;
+pub mod transport;
 pub mod uris;
 pub mod wire;

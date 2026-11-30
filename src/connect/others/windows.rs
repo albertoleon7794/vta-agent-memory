@@ -41,6 +41,10 @@ pub struct Window {
     pub opened_at: DateTime<Utc>,
     pub count: u64,
     pub replied: bool,
+    /// The mentions counted, by their room line id (`room`, `key`, `version`): a room held for another pass reads the
+    /// same records again, and each is counted once.
+    #[serde(default)]
+    pub counted: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -68,12 +72,14 @@ fn save(config_path: &Path, windows: &Windows) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Count one mention by `author` in `room_id` at `now`, and whether the fixed reply went for it.
+/// Count the mention `mention` (its room line id) by `author` in `room_id` at `now`, and whether the fixed reply went
+/// for it: once per window, however many passes read it.
 pub fn count(
     config_path: &Path,
     room_id: &str,
     offered_by: &str,
     author: &str,
+    mention: &str,
     replied: bool,
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
@@ -83,9 +89,11 @@ pub fn count(
         .iter_mut()
         .find(|w| w.author == author && w.room_id == room_id && now - w.opened_at < WINDOW)
     {
+        Some(w) if w.counted.iter().any(|m| m == mention) => return Ok(()),
         Some(w) => {
             w.count += 1;
             w.replied |= replied;
+            w.counted.push(mention.to_string());
         }
         None => windows.open.push(Window {
             author: author.to_string(),
@@ -94,6 +102,7 @@ pub fn count(
             opened_at: now,
             count: 1,
             replied,
+            counted: vec![mention.to_string()],
         }),
     }
     save(config_path, &windows)

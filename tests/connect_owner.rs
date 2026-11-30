@@ -1341,3 +1341,51 @@ fn a_re_pair_drops_the_mention_reports_and_their_windows() {
         assert!(!p.exists(), "{}", p.display());
     }
 }
+
+#[test]
+fn a_mention_reports_envelope_id_is_fixed_by_its_pairing_and_sequence() {
+    use vta_agent_memory::connect::envelope::is_urn_uuid;
+    use vta_agent_memory::connect::owner::report_envelope_id;
+    let a = report_envelope_id("did:key:z6MkChat", 7);
+    assert!(is_urn_uuid(&a), "{a}");
+    assert_eq!(
+        a,
+        report_envelope_id("did:key:z6MkChat", 7),
+        "a resend is the same document"
+    );
+    // Control: another report, or another pairing, is another id.
+    assert_ne!(a, report_envelope_id("did:key:z6MkChat", 8));
+    assert_ne!(a, report_envelope_id("did:key:z6MkOther", 7));
+}
+
+#[tokio::test]
+async fn a_report_queued_again_after_a_stop_is_sent_under_the_same_id() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::others::report::{MENTION_REPORT, build};
+    use vta_agent_memory::connect::others::windows::{queue_report, reports_cursor_path};
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    let chat = f.chat.holder_did().to_string();
+    queue_report(&config, &chat, build("Ana", "Book club", 1, false).unwrap()).unwrap();
+    f.owner.refill().await;
+    let first: Vec<_> = f
+        .owner
+        .take_outgoing()
+        .into_iter()
+        .filter(|o| o.msg_type == MENTION_REPORT)
+        .collect();
+    // A stop before the cursor was kept: the next refill queues it again.
+    std::fs::remove_file(reports_cursor_path(&config)).unwrap();
+    f.owner.refill().await;
+    let again: Vec<_> = f
+        .owner
+        .take_outgoing()
+        .into_iter()
+        .filter(|o| o.msg_type == MENTION_REPORT)
+        .collect();
+    assert_eq!(first.len(), 1);
+    assert_eq!(again.len(), 1);
+    assert_eq!(
+        first[0].body["id"], again[0].body["id"],
+        "Keyring drops the repeat by its id"
+    );
+}

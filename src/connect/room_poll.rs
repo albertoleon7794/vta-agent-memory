@@ -353,6 +353,7 @@ where
             &mention.room_id,
             &room.offered_by,
             &mention.author,
+            &super::inbox::room_line_id(&mention.room_id, &mention.key, mention.version),
             replied,
             now,
         ) {

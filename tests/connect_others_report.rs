@@ -6,7 +6,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
-use vta_agent_memory::connect::others::names::{name_of, observe};
+use vta_agent_memory::connect::others::names::{forget, member_profile_name, name_of, offer};
 use vta_agent_memory::connect::others::windows::{
     WINDOW, close_due, count, pending_reports, reports_done,
 };
@@ -23,54 +23,135 @@ fn now() -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
-fn profile(key: &str, version: u64, author: &str, title: &str, stored: &str) -> Value {
-    json!({ "key": key, "version": version, "kind": "memberProfile", "author": author, "createdBy": author,
-            "title": title, "bodyStoredAt": stored, "updatedAt": stored })
+// --- names ---------------------------------------------------------------------------------------------------
+
+const BO: &str = "did:key:z6MkBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBo";
+const CY: &str = "did:key:z6MkCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCy";
+
+fn name_body(title: &str) -> serde_json::Map<String, Value> {
+    json!({ "kind": "memberProfile", "title": title, "body": "" })
+        .as_object()
+        .unwrap()
+        .clone()
 }
 
-// --- names -------------------------------------------------------------------------------------------------------
+fn named(config: &Path, key: &str, version: u64, author: &str, title: &str, stored: &str) {
+    offer(
+        config,
+        ROOM,
+        key,
+        author,
+        &name_body(title),
+        Some(stored),
+        Some(version),
+    )
+    .unwrap();
+}
 
 #[test]
-fn an_authors_name_is_their_most_recently_stored_member_profile() {
+fn an_authors_name_is_their_heaviest_current_record_in_any_order() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
-    observe(&config, ROOM, &[
-        profile("p1", 3, ANA, "Ana", "2026-11-29T10:00:00Z"),
-        profile("p2", 4, ANA, "Ana B.", "2026-11-29T11:00:00Z"),
-        json!({ "key": "m", "version": 5, "kind": "message", "author": ANA, "title": "not a name" }),
-    ])
-    .unwrap();
-    assert_eq!(name_of(&config, ROOM, ANA).as_deref(), Some("Ana B."));
-    // An older one seen later does not replace it; of two stored at once, the greater version does.
-    observe(
-        &config,
-        ROOM,
-        &[profile("p0", 9, ANA, "Old", "2026-11-29T09:00:00Z")],
-    )
-    .unwrap();
-    assert_eq!(name_of(&config, ROOM, ANA).as_deref(), Some("Ana B."));
-    observe(
-        &config,
-        ROOM,
-        &[profile("p3", 7, ANA, "Ana C.", "2026-11-29T11:00:00Z")],
-    )
-    .unwrap();
+    named(&config, "p2", 4, ANA, "Ana B.", "2026-11-29T11:00:00Z");
+    named(&config, "p1", 3, ANA, "Ana", "2026-11-29T10:00:00Z");
+    assert_eq!(
+        name_of(&config, ROOM, ANA).as_deref(),
+        Some("Ana B."),
+        "the latest stored, whatever order read in"
+    );
+    // Of two stored at once, the greater version.
+    named(&config, "p3", 7, ANA, "Ana C.", "2026-11-29T11:00:00Z");
     assert_eq!(name_of(&config, ROOM, ANA).as_deref(), Some("Ana C."));
-    // A tombstone withdraws the name its key gave.
-    observe(
-        &config,
-        ROOM,
-        &[json!({ "key": "p3", "version": 8, "kind": "memberProfile", "status": "retracted" })],
-    )
-    .unwrap();
-    assert_eq!(name_of(&config, ROOM, ANA), None);
     // Control: names are per room.
-    observe(
+    assert_eq!(
+        name_of(&config, "did:webvh:QmOther:rooms.example", ANA),
+        None
+    );
+}
+
+#[test]
+fn a_retracted_record_leaves_the_name_an_older_one_gives() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    named(&config, "old", 1, ANA, "Ana", "2026-11-29T09:00:00Z");
+    named(&config, "new", 2, ANA, "Ana B.", "2026-11-29T10:00:00Z");
+    assert_eq!(name_of(&config, ROOM, ANA).as_deref(), Some("Ana B."));
+    forget(&config, ROOM, "new").unwrap();
+    assert_eq!(
+        name_of(&config, ROOM, ANA).as_deref(),
+        Some("Ana"),
+        "the older record still names her"
+    );
+}
+
+#[test]
+fn a_record_another_member_rewrote_names_them_not_its_first_author() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    named(&config, "k", 1, BO, "Bo", "2026-11-29T09:00:00Z");
+    assert_eq!(name_of(&config, ROOM, BO).as_deref(), Some("Bo"));
+    // Cy rewrites Bo's record: its current version is Cy's.
+    named(&config, "k", 2, CY, "Cy", "2026-11-29T10:00:00Z");
+    assert_eq!(
+        name_of(&config, ROOM, BO),
+        None,
+        "no name for Bo from Cy's version"
+    );
+    assert_eq!(name_of(&config, ROOM, CY).as_deref(), Some("Cy"));
+}
+
+#[test]
+fn only_a_record_passing_the_member_profile_check_gives_a_name() {
+    assert_eq!(
+        member_profile_name(&name_body("Ana")).as_deref(),
+        Some("Ana")
+    );
+    assert_eq!(
+        member_profile_name(&name_body(&"a".repeat(64))).as_deref(),
+        Some("a".repeat(64).as_str())
+    );
+    for (label, body) in [
+        ("65 code points", name_body(&"a".repeat(65))),
+        ("100 code points", name_body(&"b".repeat(100))),
+        ("a line break", name_body("Ana\nB")),
+        ("a control character", name_body("Ana\u{0007}")),
+        (
+            "a body that is not empty",
+            json!({ "kind": "memberProfile", "title": "Ana", "body": "hi" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        ),
+        (
+            "another member",
+            json!({ "kind": "memberProfile", "title": "Ana", "body": "", "tags": [] })
+                .as_object()
+                .unwrap()
+                .clone(),
+        ),
+        (
+            "another kind",
+            json!({ "kind": "message", "title": "Ana", "body": "" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        ),
+        ("a withdrawal", name_body("   ")),
+    ] {
+        assert_eq!(member_profile_name(&body), None, "{label}");
+    }
+    // A record the check refuses still weighs for its author: if it is the heaviest, there is no name.
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    named(&config, "p1", 1, ANA, "Ana", "2026-11-29T09:00:00Z");
+    named(
         &config,
-        "did:webvh:QmOther:rooms.example",
-        &[profile("q", 1, ANA, "Elsewhere", "2026-11-29T12:00:00Z")],
-    )
-    .unwrap();
+        "p2",
+        2,
+        ANA,
+        &"x".repeat(100),
+        "2026-11-29T10:00:00Z",
+    );
     assert_eq!(name_of(&config, ROOM, ANA), None);
 }
 
@@ -80,12 +161,13 @@ fn an_authors_name_is_their_most_recently_stored_member_profile() {
 fn a_window_counts_every_mention_for_an_hour_then_closes() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
-    count(&config, ROOM, CHAT, ANA, true, now()).unwrap();
+    count(&config, ROOM, CHAT, ANA, "m1", true, now()).unwrap();
     count(
         &config,
         ROOM,
         CHAT,
         ANA,
+        "mm1",
         false,
         now() + Duration::minutes(30),
     )
@@ -95,6 +177,7 @@ fn a_window_counts_every_mention_for_an_hour_then_closes() {
         ROOM,
         CHAT,
         ANA,
+        "mm2",
         false,
         now() + Duration::minutes(59),
     )
@@ -118,6 +201,7 @@ fn a_window_counts_every_mention_for_an_hour_then_closes() {
         ROOM,
         CHAT,
         ANA,
+        "mm3",
         false,
         now() + WINDOW + Duration::minutes(1),
     )
@@ -162,18 +246,14 @@ fn a_closed_window_becomes_one_report_naming_the_member_and_the_room() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
     offered(&config, Some("Book club"), "1.1");
-    observe(
-        &config,
-        ROOM,
-        &[profile("p1", 1, ANA, "Ana", "2026-11-29T10:00:00Z")],
-    )
-    .unwrap();
-    count(&config, ROOM, CHAT, ANA, true, now()).unwrap();
+    named(&config, "p1", 1, ANA, "Ana", "2026-11-29T10:00:00Z");
+    count(&config, ROOM, CHAT, ANA, "m2", true, now()).unwrap();
     count(
         &config,
         ROOM,
         CHAT,
         ANA,
+        "mm4",
         false,
         now() + Duration::minutes(10),
     )
@@ -201,20 +281,15 @@ fn no_report_without_the_rooms_name_or_the_members() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
     offered(&config, None, "1.0");
-    observe(
-        &config,
-        ROOM,
-        &[profile("p1", 1, ANA, "Ana", "2026-11-29T10:00:00Z")],
-    )
-    .unwrap();
-    count(&config, ROOM, CHAT, ANA, false, now()).unwrap();
+    named(&config, "p1", 1, ANA, "Ana", "2026-11-29T10:00:00Z");
+    count(&config, ROOM, CHAT, ANA, "m3", false, now()).unwrap();
     report_closed_windows(&config, now() + WINDOW);
     assert!(pending_reports(&config).unwrap().is_empty(), "no room name");
     // A member with no name record.
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
     offered(&config, Some("Book club"), "1.1");
-    count(&config, ROOM, CHAT, ANA, false, now()).unwrap();
+    count(&config, ROOM, CHAT, ANA, "m4", false, now()).unwrap();
     report_closed_windows(&config, now() + WINDOW);
     assert!(
         pending_reports(&config).unwrap().is_empty(),
@@ -241,4 +316,29 @@ fn a_room_name_is_taken_from_the_offer_only_when_keyring_would_draw_it() {
     let config = dir.path().join("config.json");
     offered(&config, None, "1.0");
     assert_eq!(current(&config)[0].room_name, None, "a 1.0 offer has none");
+}
+
+#[test]
+fn a_mention_read_again_on_a_later_pass_is_counted_once_in_its_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    // A room held for another pass reads the same record three times.
+    for _ in 0..3 {
+        count(&config, ROOM, CHAT, ANA, "room:s1", false, now()).unwrap();
+    }
+    count(
+        &config,
+        ROOM,
+        CHAT,
+        ANA,
+        "room:s2",
+        false,
+        now() + Duration::minutes(1),
+    )
+    .unwrap();
+    let closed = close_due(&config, now() + WINDOW).unwrap();
+    assert_eq!(
+        closed[0].count, 2,
+        "two mentions, however many passes read them"
+    );
 }

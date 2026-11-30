@@ -1554,7 +1554,7 @@ async fn serves_room_loop_answers_a_strangers_mention_with_the_fixed_reply_once(
 }
 
 #[tokio::test]
-async fn a_members_name_is_taken_from_the_rooms_own_listing_even_on_a_baseline() {
+async fn a_members_name_is_read_from_the_room_even_on_a_baseline_and_a_tombstone_withdraws_it() {
     use vta_agent_memory::connect::others::names::name_of;
     let (agent, host) = (party(), party());
     let (_dir, config) = offered_room(&host.did);
@@ -1563,6 +1563,7 @@ async fn a_members_name_is_taken_from_the_rooms_own_listing_even_on_a_baseline()
     let mut name = held("p1", 1, STRANGER, "");
     name.kind = Some("memberProfile".into());
     name.title = Some("Bea".into());
+    name.body = json!({ "kind": "memberProfile", "title": "Bea", "body": "" });
     h.records.borrow_mut().push(name);
     let base = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
         .await
@@ -1573,13 +1574,81 @@ async fn a_members_name_is_taken_from_the_rooms_own_listing_even_on_a_baseline()
         "a baseline, which delivers nothing, still learns names"
     );
     assert_eq!(name_of(&config, ROOM, STRANGER).as_deref(), Some("Bea"));
-    assert_eq!(
-        h.tasks(),
-        vec![LIST.to_string()],
-        "from the listing alone: no other request"
-    );
+    // The body is read from the host, like any record: one listing, one get, both the reader's.
+    assert_eq!(h.tasks(), vec![LIST.to_string(), GET.to_string()]);
+    commit(&config, &base).unwrap();
     // Control: a record of another kind names no one.
     assert_eq!(name_of(&config, ROOM, OWNER), None);
+    // Retracted: the row carries no `kind`, and the name it gave is dropped by its key.
+    {
+        let mut records = h.records.borrow_mut();
+        records[0].version = 2;
+        records[0].status = Some("retracted".into());
+        records[0].kind = None;
+        records[0].title = None;
+    }
+    poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(name_of(&config, ROOM, STRANGER), None);
+}
+
+#[tokio::test]
+async fn a_mention_the_limiter_held_back_is_still_counted_for_the_owners_report() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vta_agent_memory::connect::others::windows::close_due;
+    use vta_agent_memory::connect::room_poll::{Linked, run_rooms};
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    with_handle(&config);
+    let h = FakeHost::new(host, &agent.did);
+    poll_rooms_once(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        &agent.did,
+        now(),
+    )
+    .await
+    .unwrap();
+    // Two mentions by one stranger: the first is answered, the second held back by the limiter.
+    h.records.borrow_mut().extend([
+        held("s1", 1, STRANGER, "@notes-helper-7f3k one"),
+        held("s2", 2, STRANGER, "@notes-helper-7f3k two"),
+    ]);
+    let stop = AtomicBool::new(false);
+    let (key, did) = (agent.key.clone(), agent.did.clone());
+    tokio::join!(
+        run_rooms(
+            &config,
+            &h,
+            &stop,
+            std::time::Duration::from_millis(10),
+            || {
+                let (key, did) = (key.clone(), did.clone());
+                async move {
+                    Ok(Linked {
+                        vta: FakeVta::default(),
+                        key,
+                        agent_did: did,
+                    })
+                }
+            }
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            stop.store(true, Ordering::SeqCst);
+        }
+    );
+    let windows = close_due(&config, chrono::Utc::now() + chrono::Duration::minutes(61)).unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(
+        windows[0].count, 2,
+        "the held-back one counts too, and each once"
+    );
+    assert!(windows[0].replied);
 }
 
 #[tokio::test]

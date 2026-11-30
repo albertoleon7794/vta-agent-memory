@@ -344,9 +344,67 @@ pub async fn poll(
         last = Some(version);
         through = through.max(version);
     }
-    // Members' names, from every listing that passed its checks, a baseline's included (the owner's report names a member as the room does).
-    if let Err(e) = super::others::names::observe(config_path, room_id, &listed) {
-        tracing::warn!(room = %room_id, error = %e, "members' names could not be kept");
+    // Members' names, for the owner's report (it names a member as the room does), from every listing that passed its
+    // checks, a baseline's included: each `memberProfile` row's current body is read from the host like any record,
+    // under the same bounds; a tombstone (which carries no `kind`) or a record that is no longer one is dropped by its
+    // key.
+    for meta in &listed {
+        let key = text(meta, "key").unwrap_or_default();
+        let kind = text(meta, "kind");
+        let retracted = text(meta, "status").as_deref() == Some("retracted");
+        let profile = super::others::names::KIND;
+        if retracted || kind.as_deref().is_some_and(|k| k != profile) {
+            if super::others::names::holds(config_path, room_id, &key)
+                && let Err(e) = super::others::names::forget(config_path, room_id, &key)
+            {
+                tracing::warn!(room = %room_id, error = %e, "a member's name could not be dropped");
+            }
+            continue;
+        }
+        if kind.as_deref() != Some(profile) {
+            continue;
+        }
+        let payload = json!({ "roomId": room_id, "key": key, "presentation": presentation });
+        let got = match ask(
+            host,
+            &endpoint,
+            key_a,
+            agent_did,
+            &room.host_did,
+            GET,
+            payload,
+        )
+        .await?
+        {
+            Ok(g) => g,
+            Err(ReadRefusal::HostRefused(_)) => continue,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if text(&got, "key").as_deref() != Some(key.as_str()) {
+            return Ok(Err(ReadRefusal::Malformed(format!(
+                "the host answered for another record than {key}"
+            ))));
+        }
+        let Some(author) = text(&got, "author").or_else(|| text(&got, "createdBy")) else {
+            continue;
+        };
+        let cleartext = got
+            .get("cleartext")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let stored = text(&got, "bodyStoredAt").or_else(|| text(&got, "updatedAt"));
+        if let Err(e) = super::others::names::offer(
+            config_path,
+            room_id,
+            &key,
+            &author,
+            &cleartext,
+            stored.as_deref(),
+            got.get("version").and_then(Value::as_u64),
+        ) {
+            tracing::warn!(room = %room_id, error = %e, "a member's name could not be kept");
+        }
     }
     let mut polled = Polled {
         room_id: room_id.to_string(),

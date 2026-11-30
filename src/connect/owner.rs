@@ -703,20 +703,17 @@ impl InboundSink for Owner {
         for report in reports {
             if report.offered_by == introduced.chat_did {
                 let kind = super::others::report::MENTION_REPORT;
-                let signed = match super::envelope::new_envelope_id() {
-                    Ok(id) => {
-                        super::envelope::sign(
-                            &key,
-                            kind,
-                            &id,
-                            &introduced.chat_did,
-                            Utc::now(),
-                            report.payload.clone(),
-                        )
-                        .await
-                    }
-                    Err(e) => Err(e),
-                };
+                // The same report has the same id however often it is queued, so a resend is one document to Keyring.
+                let id = report_envelope_id(&introduced.chat_did, report.seq);
+                let signed = super::envelope::sign(
+                    &key,
+                    kind,
+                    &id,
+                    &introduced.chat_did,
+                    Utc::now(),
+                    report.payload.clone(),
+                )
+                .await;
                 match signed {
                     Ok(body) => {
                         let queued = super::mediator::Outgoing {
@@ -768,6 +765,27 @@ impl InboundSink for Owner {
             self.persist_outgoing();
         }
     }
+}
+
+/// A mention report's envelope id, fixed by the pairing (`chat_did`) and the report's sequence number: a `urn:uuid`
+/// in RFC 9562's version 8 layout, from SHA-256 of the two.
+pub fn report_envelope_id(chat_did: &str, seq: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest =
+        Sha256::digest(format!("keyring/agent/mention-report\n{chat_did}\n{seq}").as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    b[6] = (b[6] & 0x0f) | 0x80;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "urn:uuid:{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
 }
 
 /// The refusal side: the outbox learns of it, and the owner's terminal log carries the plan's line.

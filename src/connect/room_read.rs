@@ -353,15 +353,17 @@ pub async fn poll(
         let kind = text(meta, "kind");
         let retracted = text(meta, "status").as_deref() == Some("retracted");
         let profile = super::others::names::KIND;
-        if retracted || kind.as_deref().is_some_and(|k| k != profile) {
+        let drop_key = |config_path: &Path| {
             if super::others::names::holds(config_path, room_id, &key)
                 && let Err(e) = super::others::names::forget(config_path, room_id, &key)
             {
                 tracing::warn!(room = %room_id, error = %e, "a member's name could not be dropped");
             }
-            continue;
-        }
-        if kind.as_deref() != Some(profile) {
+        };
+        // A record that is no longer a member's name, whether retracted, of another kind, or rewritten to a body with
+        // no `kind` at all (which an open room's listing leaves `kind` off), names no one from now on.
+        if retracted || kind.as_deref() != Some(profile) {
+            drop_key(config_path);
             continue;
         }
         let payload = json!({ "roomId": room_id, "key": key, "presentation": presentation });
@@ -385,7 +387,8 @@ pub async fn poll(
                 "the host answered for another record than {key}"
             ))));
         }
-        let Some(author) = text(&got, "author").or_else(|| text(&got, "createdBy")) else {
+        // The current version's author, as the host recorded it; a row with none is passed over.
+        let Some(author) = text(&got, "author") else {
             continue;
         };
         let cleartext = got
@@ -393,6 +396,11 @@ pub async fn poll(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        // Edited into another kind between the listing and the get: it is no longer a member's name.
+        if cleartext.get("kind").and_then(Value::as_str) != Some(profile) {
+            drop_key(config_path);
+            continue;
+        }
         let stored = text(&got, "bodyStoredAt").or_else(|| text(&got, "updatedAt"));
         if let Err(e) = super::others::names::offer(
             config_path,

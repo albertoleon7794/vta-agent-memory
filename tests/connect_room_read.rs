@@ -1716,3 +1716,79 @@ async fn with_answers_other_people_on_the_fixed_reply_is_still_sent_until_the_ro
         "and the stranger's text reaches no room session"
     );
 }
+
+fn name_row(key: &str, version: u64, author: &str, name: &str) -> Held {
+    let mut h = held(key, version, author, "");
+    h.kind = Some("memberProfile".into());
+    h.title = Some(name.into());
+    h.body = json!({ "kind": "memberProfile", "title": name, "body": "" });
+    h
+}
+
+#[tokio::test]
+async fn a_name_record_rewritten_to_a_plain_note_names_no_one() {
+    use vta_agent_memory::connect::others::names::name_of;
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let h = FakeHost::new(host, &agent.did);
+    const BO: &str = "did:key:z6MkBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBo";
+    const CY: &str = "did:key:z6MkCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCy";
+    h.records.borrow_mut().extend([
+        name_row("bea", 1, STRANGER, "Bea"),
+        name_row("bo", 2, BO, "Bo"),
+    ]);
+    let base = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    commit(&config, &base).unwrap();
+    assert_eq!(name_of(&config, ROOM, STRANGER).as_deref(), Some("Bea"));
+    assert_eq!(name_of(&config, ROOM, BO).as_deref(), Some("Bo"));
+    // Bea's record rewritten to a body with no kind (the listing leaves kind off it), and Cy rewriting Bo's to one.
+    {
+        let mut r = h.records.borrow_mut();
+        r[0] = held("bea", 3, STRANGER, "just a note");
+        r[1] = held("bo", 4, CY, "just a note");
+    }
+    poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        name_of(&config, ROOM, STRANGER),
+        None,
+        "no name from a note"
+    );
+    assert_eq!(
+        name_of(&config, ROOM, BO),
+        None,
+        "Bo has no name from Cy's note"
+    );
+    assert_eq!(name_of(&config, ROOM, CY), None, "nor Cy");
+}
+
+#[tokio::test]
+async fn a_record_edited_into_another_kind_before_its_get_does_not_hide_an_older_name() {
+    use vta_agent_memory::connect::others::names::name_of;
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let h = FakeHost::new(host, &agent.did);
+    h.records
+        .borrow_mut()
+        .push(name_row("old", 1, STRANGER, "Ana"));
+    // Listed as a member's name, but edited into a message by the time it is read.
+    let mut edited = name_row("new", 2, STRANGER, "Ana B.");
+    edited.body = json!({ "kind": "message", "body": "hello" });
+    h.records.borrow_mut().push(edited);
+    poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        name_of(&config, ROOM, STRANGER).as_deref(),
+        Some("Ana"),
+        "the older name stands"
+    );
+}

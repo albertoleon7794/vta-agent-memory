@@ -342,3 +342,19 @@ fn a_mention_read_again_on_a_later_pass_is_counted_once_in_its_window() {
         "two mentions, however many passes read them"
     );
 }
+
+#[test]
+fn the_length_is_counted_both_as_written_and_after_nfc() {
+    // U+0958 normalises to two code points: 32 pass (64 after NFC), 33 do not (66 after NFC, though 33 as written).
+    assert!(member_profile_name(&name_body(&"\u{0958}".repeat(32))).is_some());
+    assert_eq!(
+        member_profile_name(&name_body(&"\u{0958}".repeat(33))),
+        None
+    );
+    // A decomposed é is two code points as written and one after NFC: 32 pass (64 written), 33 do not (66 written).
+    assert!(member_profile_name(&name_body(&"e\u{301}".repeat(32))).is_some());
+    assert_eq!(
+        member_profile_name(&name_body(&"e\u{301}".repeat(33))),
+        None
+    );
+}

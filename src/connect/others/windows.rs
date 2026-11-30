@@ -73,7 +73,8 @@ fn save(config_path: &Path, windows: &Windows) -> anyhow::Result<()> {
 }
 
 /// Count the mention `mention` (its room line id) by `author` in `room_id` at `now`, and whether the fixed reply went
-/// for it: once per window, however many passes read it.
+/// for it: once per window, however many passes read it. A new version of the same record is a new mention, since
+/// the line id names the version: an author who edits their message to mention the agent again is counted again.
 pub fn count(
     config_path: &Path,
     room_id: &str,

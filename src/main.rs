@@ -636,11 +636,11 @@ async fn run_rooms(
         room_read::POLL_INTERVAL,
         || async {
             let store = lazy.store().await?;
-            // Read from the session store on every pass, so a key the VTA rotated is used at once. Missing, it is a
-        // warning: the rooms are not read until it is there.
-        let (key, agent_did) = agent_key(lazy, session_key).await.inspect_err(|e| {
-            tracing::warn!(error = %e, "this agent's key is not available, so the rooms are not read")
-        })?;
+            // Read from the session store on every pass, so a key the VTA rotated is used at once. Missing, it is
+            // a warning: the rooms are not read until it is there.
+            let (key, agent_did) = agent_key(lazy, session_key).await.inspect_err(|e| {
+                tracing::warn!(error = %e, "this agent's key is not available, so the rooms are not read")
+            })?;
             Ok(room_poll::Linked {
                 vta: room_poll::StoreVta(store),
                 key,

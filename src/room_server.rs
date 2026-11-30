@@ -231,8 +231,20 @@ pub const PASSED_ENV: [&str; 17] = [
 ];
 
 /// Whether the owner's environment variable `name` is passed to the room session.
+/// Only a name that is a plain identifier (`[A-Za-z_][A-Za-z0-9_]*`) is passed, so the shown command, which names it
+/// to a shell, and the command run always pass the same variables.
 pub fn passed_env(name: &str) -> bool {
-    PASSED_ENV.contains(&name) || name.starts_with("LC_")
+    let mut chars = name.chars();
+    let identifier = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    identifier && (PASSED_ENV.contains(&name) || name.starts_with("LC_"))
+}
+
+/// `s` as one word for a POSIX shell: single-quoted, each `'` written as `'\''`.
+pub(crate) fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// [`room_session_command_with`] for `claude`, from this process's environment (read as bytes, so a variable that is
@@ -320,12 +332,10 @@ pub fn room_session_command_with(
 
 /// The command as a person would type it into a POSIX shell, and the same command run: `cd` into its folder, then
 /// `env -i` (so nothing of the shell's own environment comes along), each variable passed from the owner's environment
-/// by name only (`NAME="$NAME"`, its value read from the shell it is pasted into, so no value of the owner's, a proxy's
+/// by name only (`${NAME+"NAME=$NAME"}`, its value read from the shell it is pasted into, so no value of the owner's, a proxy's
 /// credentials among them, is printed), the room session's own variables, the program and its arguments, each quoted.
 pub fn shown(command: &std::process::Command) -> String {
-    fn quote(s: &str) -> String {
-        format!("'{}'", s.replace('\'', r"'\''"))
-    }
+    let quote = shell_quote;
     let mut parts: Vec<String> = Vec::new();
     if let Some(d) = command.get_current_dir() {
         parts.push(format!("cd {} &&", quote(&d.display().to_string())));
@@ -336,7 +346,8 @@ pub fn shown(command: &std::process::Command) -> String {
             continue;
         };
         if passed_env(name) {
-            parts.push(format!("{name}=\"${name}\""));
+            // Set only if it is set in the shell pasted into, so an unset variable stays unset, not empty.
+            parts.push(format!("${{{name}+\"{name}=${name}\"}}"));
         } else {
             parts.push(format!("{name}={}", quote(&v.to_string_lossy())));
         }
@@ -714,7 +725,10 @@ mod tests {
             !text.contains("s3cret") && !text.contains("alice"),
             "no value of the owner's printed: {text}"
         );
-        assert!(text.contains(r#"HTTPS_PROXY="$HTTPS_PROXY""#), "{text}");
+        assert!(
+            text.contains(r#"${HTTPS_PROXY+"HTTPS_PROXY=$HTTPS_PROXY"}"#),
+            "{text}"
+        );
         let lines = |out: std::process::Output| -> std::collections::BTreeSet<String> {
             String::from_utf8(out.stdout)
                 .unwrap()
@@ -731,6 +745,21 @@ mod tests {
         }
         let pasted = lines(shell.output().unwrap());
         assert_eq!(pasted, run, "the shown command and the command run differ");
+        // Pasted into a shell where a passed variable is unset, it stays unset in the child, not empty.
+        let mut shell = std::process::Command::new("/bin/sh");
+        shell.env_clear().arg("-c").arg(&text);
+        for (k, v) in owner.iter().filter(|(k, _)| k != "LC_ALL") {
+            shell.env(k, v);
+        }
+        let pasted = lines(shell.output().unwrap());
+        assert!(
+            !pasted.iter().any(|l| l.starts_with("LC_ALL")),
+            "{pasted:?}"
+        );
+        assert!(
+            pasted.iter().any(|l| l.starts_with("HOME=")),
+            "control: a set one is there"
+        );
         assert!(
             run.contains("HTTPS_PROXY=http://alice:s3cret@proxy.example:3128"),
             "the value itself still reaches it"
@@ -739,5 +768,85 @@ mod tests {
             !run.iter().any(|l| l.starts_with("CLAUDE_CODE_PLUGIN_DIRS=")
                 || l.starts_with("ANTHROPIC_BASE_URL="))
         );
+    }
+
+    #[test]
+    fn a_passed_name_is_a_plain_identifier() {
+        for ok in ["PATH", "LC_ALL", "LC_CTYPE", "HTTPS_PROXY"] {
+            assert!(passed_env(ok), "{ok}");
+        }
+        for bad in [
+            "LC_X$(touch /tmp/ran)",
+            "LC_X;id",
+            "LC_ X",
+            "LC_X-Y",
+            "1LC",
+            "",
+            "CLAUDE_CODE_PLUGIN_DIRS",
+        ] {
+            assert!(!passed_env(bad), "{bad:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_an_identifier_is_neither_passed_nor_shown() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let printer = dir.path().join("print-env");
+        std::fs::write(&printer, "#!/bin/sh\nexec /usr/bin/env\n").unwrap();
+        std::fs::set_permissions(&printer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = dir.path().join("RAN");
+        let name = format!("LC_X$(touch {})", marker.display());
+        let host: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+            (
+                "PATH".into(),
+                std::env::var("PATH").unwrap_or_default().into(),
+            ),
+            (name.clone().into(), "v".into()),
+        ];
+        let mut command =
+            room_session_command_with(&printer, std::path::Path::new("/opt/x"), &config, &[], host)
+                .unwrap();
+        assert!(
+            !command.get_envs().any(|(k, _)| k.to_string_lossy() == name),
+            "not passed"
+        );
+        let text = shown(&command);
+        assert!(!text.contains("LC_X"), "not shown: {text}");
+        let out = String::from_utf8(command.output().unwrap().stdout).unwrap();
+        assert!(!out.contains("LC_X"), "{out}");
+        // The shown text, pasted into a shell, runs nothing it should not.
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&text)
+            .output()
+            .unwrap();
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_quote_keeps_every_string_one_word_and_as_it_is() {
+        for s in [
+            "",
+            "plain",
+            "it's",
+            "a b",
+            "'",
+            "''",
+            "$(touch x)",
+            "`id`",
+            "a\"b",
+            "\\'n",
+        ] {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("printf %s {}", shell_quote(s)))
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), s, "{s:?}");
+        }
     }
 }

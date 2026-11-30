@@ -1763,16 +1763,8 @@ async fn with_the_setting_on_a_mention_that_could_not_be_kept_gets_no_fixed_repl
     .save(&Paths::beside(&config).settings)
     .unwrap();
     let h = FakeHost::new(host, &agent.did);
-    let read = || {
-        poll_rooms_once(
-            &config,
-            &FakeVta::default(),
-            &h,
-            &agent.key,
-            &agent.did,
-            now(),
-        )
-    };
+    let vta = FakeVta::default();
+    let read = || poll_rooms_once(&config, &vta, &h, &agent.key, &agent.did, now());
     read().await.unwrap();
     h.records
         .borrow_mut()

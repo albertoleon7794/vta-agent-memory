@@ -22,6 +22,7 @@ fn obj(v: &Value) -> Map<String, Value> {
 
 fn problem(code: &str) -> ReportProblem {
     [
+        ReportProblem::Version,
         ReportProblem::Missing,
         ReportProblem::ExtraMember,
         ReportProblem::Member,
@@ -69,7 +70,7 @@ fn every_valid_payload_reads_as_its_report_and_is_what_build_sends() {
 fn every_refusal_is_refused_for_its_stated_reason() {
     let v = vectors();
     let refuse = v["refuse"].as_array().unwrap();
-    assert_eq!(refuse.len(), 37);
+    assert_eq!(refuse.len(), 39);
     for case in refuse {
         assert_eq!(
             check_payload(&obj(&case["payload"])),

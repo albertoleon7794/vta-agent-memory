@@ -1278,3 +1278,66 @@ async fn an_introduction_naming_another_id_drops_the_queue_and_the_same_id_keeps
     let (mut f, _config, _vta) = owner_with_a_queued_acceptance().await;
     assert_eq!(f.owner.take_outgoing().len(), 1);
 }
+
+#[tokio::test]
+async fn a_queued_mention_report_of_this_pairing_is_signed_and_sent_and_an_earlier_pairings_is_not()
+{
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::others::report::{MENTION_REPORT, build};
+    use vta_agent_memory::connect::others::windows::{pending_reports, queue_report};
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    let chat = f.chat.holder_did().to_string();
+    let payload = build("Ana", "Book club", 3, true).unwrap();
+    queue_report(&config, "did:key:z6MkEarlierChat", payload.clone()).unwrap();
+    queue_report(&config, &chat, payload).unwrap();
+    f.owner.refill().await;
+    let out = f.owner.take_outgoing();
+    let reports: Vec<_> = out
+        .iter()
+        .filter(|o| o.msg_type == MENTION_REPORT)
+        .collect();
+    assert_eq!(reports.len(), 1, "only this pairing's");
+    assert_eq!(reports[0].recipient, chat);
+    assert_eq!(reports[0].body["type"], MENTION_REPORT);
+    assert_eq!(reports[0].body["payload"]["member"], "Ana");
+    assert_eq!(reports[0].body["payload"]["count"], 3);
+    assert!(reports[0].body.get("proof").is_some(), "signed");
+    assert!(
+        pending_reports(&config).unwrap().is_empty(),
+        "both passed by the cursor"
+    );
+    // Control: refilled again, nothing more is queued.
+    f.owner.hand_back(out);
+    let _ = f.owner.take_outgoing();
+    f.owner.refill().await;
+    assert!(
+        f.owner
+            .take_outgoing()
+            .iter()
+            .all(|o| o.msg_type != MENTION_REPORT)
+    );
+}
+
+#[test]
+fn a_re_pair_drops_the_mention_reports_and_their_windows() {
+    use vta_agent_memory::connect::others::windows::{
+        reports_cursor_path, reports_path, windows_path,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    for p in [
+        windows_path(&config),
+        reports_path(&config),
+        reports_cursor_path(&config),
+    ] {
+        std::fs::write(&p, "x").unwrap();
+    }
+    start_after_pairing(&config, at("2026-11-29T12:00:00Z"), None).unwrap();
+    for p in [
+        windows_path(&config),
+        reports_path(&config),
+        reports_cursor_path(&config),
+    ] {
+        assert!(!p.exists(), "{}", p.display());
+    }
+}

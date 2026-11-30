@@ -121,6 +121,9 @@ struct Held {
     created_by: String,
     status: Option<String>,
     body: Value,
+    /// An open room's listing shows `kind` and `title`.
+    kind: Option<String>,
+    title: Option<String>,
 }
 
 fn held(key: &str, version: u64, by: &str, text: &str) -> Held {
@@ -130,6 +133,8 @@ fn held(key: &str, version: u64, by: &str, text: &str) -> Held {
         created_by: by.into(),
         status: None,
         body: json!({ "body": text }),
+        kind: None,
+        title: None,
     }
 }
 
@@ -204,6 +209,12 @@ impl FakeHost {
                                             "createdBy": r.created_by, "author": r.created_by });
                         if let Some(s) = &r.status {
                             m["status"] = json!(s);
+                        }
+                        if let Some(k) = &r.kind {
+                            m["kind"] = json!(k);
+                        }
+                        if let Some(t) = &r.title {
+                            m["title"] = json!(t);
                         }
                         m
                     })
@@ -1540,4 +1551,99 @@ async fn serves_room_loop_answers_a_strangers_mention_with_the_fixed_reply_once(
     );
     // Control: the owner's mention went to the room inbox, not to a fixed reply.
     assert_eq!(pending(&Paths::room_beside(&config)).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_members_name_is_taken_from_the_rooms_own_listing_even_on_a_baseline() {
+    use vta_agent_memory::connect::others::names::name_of;
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let h = FakeHost::new(host, &agent.did);
+    let mut name = held("p1", 1, STRANGER, "");
+    name.kind = Some("memberProfile".into());
+    name.title = Some("Bea".into());
+    h.records.borrow_mut().push(name);
+    let base = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        base.baseline,
+        "a baseline, which delivers nothing, still learns names"
+    );
+    assert_eq!(name_of(&config, ROOM, STRANGER).as_deref(), Some("Bea"));
+    assert_eq!(
+        h.tasks(),
+        vec![LIST.to_string()],
+        "from the listing alone: no other request"
+    );
+    // Control: a record of another kind names no one.
+    assert_eq!(name_of(&config, ROOM, OWNER), None);
+}
+
+#[tokio::test]
+async fn with_answers_other_people_on_the_fixed_reply_is_still_sent_until_the_room_session_acts_on_it()
+ {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vta_agent_memory::connect::room_poll::{Linked, run_rooms};
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    Settings {
+        handle: Some(HANDLE.into()),
+        answers_others: true,
+        ..Settings::default()
+    }
+    .save(&Paths::beside(&config).settings)
+    .unwrap();
+    let h = FakeHost::new(host, &agent.did);
+    poll_rooms_once(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        &agent.did,
+        now(),
+    )
+    .await
+    .unwrap();
+    h.records
+        .borrow_mut()
+        .push(held("s1", 1, STRANGER, "@notes-helper-7f3k hello"));
+    h.posts.borrow_mut().clear();
+    let stop = AtomicBool::new(false);
+    let (key, did) = (agent.key.clone(), agent.did.clone());
+    tokio::join!(
+        run_rooms(
+            &config,
+            &h,
+            &stop,
+            std::time::Duration::from_millis(10),
+            || {
+                let (key, did) = (key.clone(), did.clone());
+                async move {
+                    Ok(Linked {
+                        vta: FakeVta::default(),
+                        key,
+                        agent_did: did,
+                    })
+                }
+            }
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            stop.store(true, Ordering::SeqCst);
+        }
+    );
+    let puts = h
+        .posts
+        .borrow()
+        .iter()
+        .filter(|(_, r)| r["type"] == vta_agent_memory::connect::room_write::PUT)
+        .count();
+    assert_eq!(puts, 1, "answered as if off: the fixed reply");
+    assert!(
+        pending(&Paths::room_beside(&config)).unwrap().is_empty(),
+        "and the stranger's text reaches no room session"
+    );
 }

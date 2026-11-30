@@ -344,6 +344,10 @@ pub async fn poll(
         last = Some(version);
         through = through.max(version);
     }
+    // Members' names, from every listing that passed its checks, a baseline's included (the owner's report names a member as the room does).
+    if let Err(e) = super::others::names::observe(config_path, room_id, &listed) {
+        tracing::warn!(room = %room_id, error = %e, "members' names could not be kept");
+    }
     let mut polled = Polled {
         room_id: room_id.to_string(),
         offered_by: room.offered_by.clone(),

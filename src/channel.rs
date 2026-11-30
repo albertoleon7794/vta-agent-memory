@@ -69,6 +69,11 @@ pub fn event_view(event: &Event) -> Value {
     // Fixed by the line's kind, never read from its payload: another member's mention is a third party's request.
     if event.kind == crate::connect::inbox::ROOM_MENTION_OTHER {
         view["senderRole"] = json!("other");
+        // Nothing another member wrote is shown outside the fence. Such a line's id is a digest
+        // (`other_room_line_id`); one of any other shape is not shown as it is, and cannot be answered.
+        if !crate::connect::inbox::is_other_room_line_id(&event.id) {
+            view["id"] = json!("room-other:unreadable");
+        }
     }
     view
 }

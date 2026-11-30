@@ -356,6 +356,29 @@ pub fn room_line_id(room_id: &str, key: &str, version: u64) -> String {
 /// type: it is the plugin's own, and nothing arrives under it from Keyring.
 pub const ROOM_MENTION: &str = "room-mention";
 
+/// The id of a line kept for another member's mention: `room-other:` and the first 16 bytes of SHA-256 of
+/// [`room_line_id`], in hex. A record's key is text its writer chose, and a line's id is shown to the room session
+/// outside the fence, so another member's line never carries the key: its id is this digest, and the room and the
+/// record it answers are read from the kept line.
+pub fn other_room_line_id(room_id: &str, key: &str, version: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(room_line_id(room_id, key, version).as_bytes());
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{OTHER_ID_PREFIX}{hex}")
+}
+
+const OTHER_ID_PREFIX: &str = "room-other:";
+
+/// Whether `id` has the shape [`other_room_line_id`] gives: the prefix and 32 lower-case hex digits, nothing else.
+pub fn is_other_room_line_id(id: &str) -> bool {
+    id.strip_prefix(OTHER_ID_PREFIX).is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 /// The kind of a line kept for another member's mention of this agent, while "Answers other people" is on (plan
 /// §3.13). A third party's request: the room session is shown it with `senderRole` `other`, and only while the
 /// setting is still on ([`room_line_shown`]).
@@ -370,8 +393,8 @@ pub fn room_line_shown(event: &Event, settings_path: &Path) -> bool {
 /// Keep another member's mention of this agent as the next room-inbox line (plan §3.13, "Answers other people" on),
 /// its text fenced as a third party's ([`Provenance::RoomOther`]): `issuer` the author as the host recorded it, and
 /// the payload [`keep_room_mention`]'s. That it is a third party's is said by the line's kind alone, which is what
-/// the room session's view reads; the payload says nothing of it. Called only while the setting is on. Answers the
-/// line kept, or `None` for one already there.
+/// the room session's view reads; the payload says nothing of it. The line's id is [`other_room_line_id`], never the
+/// record's key. Called only while the setting is on. Answers the line kept, or `None` for one already there.
 #[allow(clippy::too_many_arguments)]
 pub fn keep_other_room_mention(
     config_path: &Path,
@@ -383,7 +406,7 @@ pub fn keep_other_room_mention(
     text: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<Event>> {
-    let id = room_line_id(room_id, key, version);
+    let id = other_room_line_id(room_id, key, version);
     let paths = Paths::room_beside(config_path);
     append_next_seeing(&paths.inbox, |seq, kept| {
         if kept.iter().any(|e| e.id == id) {

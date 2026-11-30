@@ -1729,7 +1729,10 @@ async fn with_answers_other_people_on_a_strangers_mention_goes_to_the_room_sessi
     let line = &lines[0];
     assert_eq!(line.kind, ROOM_MENTION_OTHER);
     assert_eq!(line.issuer, STRANGER);
-    assert_eq!(line.id, room_line_id(ROOM, "s1", 1));
+    assert_eq!(
+        line.id,
+        vta_agent_memory::connect::inbox::other_room_line_id(ROOM, "s1", 1)
+    );
     assert_eq!(
         line.payload,
         Some(json!({ "roomId": ROOM, "key": "s1", "version": 1, "offeredBy": CHAT }))

@@ -9,9 +9,11 @@
 //!   so the plugin's `SessionStart` hook injects nothing.
 //! - **Room events only.** The room channel and `room_inbox` read the room inbox (`connect-room-inbox.jsonl`) and its
 //!   own cursor, never the chat's ([`crate::connect::inbox::Paths::room_beside`]).
-//! - **No other memory-capable server, and no built-in tool.** `vta-agent-memory room-session` starts Claude Code with
-//!   `--strict-mcp-config` and a configuration naming this server alone ([`room_mcp_config`]), and `--tools ""`, which
-//!   disables every built-in tool (no shell that could run `recall` itself, no file reads).
+//! - **No other memory-capable server, no built-in tool, and no startup context of the host's own.**
+//!   `vta-agent-memory room-session` starts Claude Code ([`room_session_command`]) with `--strict-mcp-config` and a
+//!   configuration naming this server alone ([`room_mcp_config`]), `--tools ""` (every built-in tool disabled),
+//!   `--disable-slash-commands`, an empty working folder, a Claude Code configuration folder of its own, and no
+//!   CLAUDE.md, auto memory or claude.ai connector loaded ([`room_session_env`]).
 //! - **The hook gate, as a second line.** In room mode the `PreToolUse` hook denies every tool but this server's
 //!   two ([`hook_decision`]).
 //!
@@ -59,7 +61,9 @@ fn ok_json(value: impl serde::Serialize) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
+/// Exactly a mention and a text: the model cannot name a room or a record, which come from the kept mention.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RoomReplyParams {
     /// The `id` of the room event being answered, as `room_inbox` or the channel gave it.
     pub mention: String,
@@ -180,6 +184,117 @@ pub fn room_mcp_config(exe: &str, config_path: &std::path::Path) -> Value {
             }
         }
     })
+}
+
+/// Where the room session's own files live, beside the configuration: its MCP configuration, its settings, an empty
+/// working folder and a Claude Code configuration folder of its own.
+pub fn room_session_dir(config_path: &std::path::Path) -> std::path::PathBuf {
+    config_path.with_file_name("room-session")
+}
+
+/// The environment the room session's Claude Code runs with, beyond room mode: no CLAUDE.md of any kind and no auto
+/// memory loaded, no claude.ai connectors, and a configuration folder of its own (no other plugin, no user settings or
+/// hooks, no session history of the owner's).
+pub fn room_session_env(dir: &std::path::Path) -> Vec<(String, String)> {
+    vec![
+        (ROLE_ENV.into(), ROOM_ROLE.into()),
+        (
+            "CLAUDE_CONFIG_DIR".into(),
+            dir.join("claude-config").display().to_string(),
+        ),
+        ("CLAUDE_CODE_DISABLE_CLAUDE_MDS".into(), "1".into()),
+        ("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()),
+        ("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into()),
+    ]
+}
+
+/// The room session's Claude Code command: written files first (its MCP configuration naming the room server alone,
+/// and its settings carrying the hook gate), then `claude` with [`room_session_env`], an empty working folder, and
+/// `--strict-mcp-config`, `--tools ""`, `--disable-slash-commands`, `--settings` and the development-channel flag.
+/// `extra` goes to Claude Code as it is.
+pub fn room_session_command(
+    exe: &std::path::Path,
+    config_path: &std::path::Path,
+    extra: &[String],
+) -> anyhow::Result<std::process::Command> {
+    let dir = room_session_dir(config_path);
+    for sub in ["", "cwd", "claude-config"] {
+        let d = dir.join(sub);
+        std::fs::create_dir_all(&d)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    let mcp = dir.join("mcp.json");
+    crate::config::write_owner_only(
+        &mcp,
+        &serde_json::to_string_pretty(&room_mcp_config(&exe.display().to_string(), config_path))?,
+    )?;
+    let settings = dir.join("settings.json");
+    crate::config::write_owner_only(
+        &settings,
+        &serde_json::to_string_pretty(&json!({
+            "hooks": { "PreToolUse": [ { "matcher": "*", "hooks": [ {
+                "type": "command",
+                "command": format!("{} hook-gate", exe.display()),
+                "timeout": 10
+            } ] } ] }
+        }))?,
+    )?;
+    let mut command = std::process::Command::new("claude");
+    command.current_dir(dir.join("cwd"));
+    for (k, v) in room_session_env(&dir) {
+        command.env(k, v);
+    }
+    command.args([
+        "--strict-mcp-config".to_string(),
+        "--mcp-config".to_string(),
+        mcp.display().to_string(),
+        // No built-in tool at all (no shell, no file reads): the room server's two tools are the session's only ones.
+        "--tools".to_string(),
+        String::new(),
+        "--disable-slash-commands".to_string(),
+        "--settings".to_string(),
+        settings.display().to_string(),
+        // Channels are a research preview: a plugin not on the allowlist loads its channel only with this flag.
+        "--dangerously-load-development-channels".to_string(),
+        format!("server:{ROOM_SERVER}"),
+    ]);
+    command.args(extra);
+    Ok(command)
+}
+
+/// The command as a person would type it: its environment, `cd` into its folder, and its arguments.
+pub fn shown(command: &std::process::Command) -> String {
+    let quote = |s: &str| {
+        if s.is_empty() {
+            "''".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    let env: Vec<String> = command
+        .get_envs()
+        .filter_map(|(k, v)| {
+            v.map(|v| format!("{}={}", k.to_string_lossy(), quote(&v.to_string_lossy())))
+        })
+        .collect();
+    let args: Vec<String> = command
+        .get_args()
+        .map(|a| quote(&a.to_string_lossy()))
+        .collect();
+    let cd = command
+        .get_current_dir()
+        .map(|d| format!("cd {} && ", d.display()))
+        .unwrap_or_default();
+    format!(
+        "{cd}{} {} {}",
+        env.join(" "),
+        command.get_program().to_string_lossy(),
+        args.join(" ")
+    )
 }
 
 /// The `PreToolUse` hook's answer for `tool_name`: in room mode, a denial for anything but the room server's own
@@ -312,5 +427,111 @@ mod tests {
         let text = format!("{shown:?}");
         assert!(text.contains("room's words"), "{text}");
         assert!(!text.contains("private words"), "{text}");
+    }
+
+    #[test]
+    fn room_replys_input_is_a_mention_and_a_text_and_nothing_else() {
+        let schema = serde_json::to_value(schemars::schema_for!(RoomReplyParams)).unwrap();
+        let mut props: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+        props.sort();
+        assert_eq!(props, vec!["mention", "text"]);
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        required.sort();
+        assert_eq!(required, vec!["mention", "text"]);
+        // A room or a record named by the model is refused, not ignored.
+        let named: Result<RoomReplyParams, _> =
+            serde_json::from_value(json!({ "mention": "m", "text": "t", "room_id": "did:x" }));
+        assert!(named.is_err());
+        // Control: exactly the two parse.
+        assert!(
+            serde_json::from_value::<RoomReplyParams>(json!({ "mention": "m", "text": "t" }))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_room_session_command_starts_claude_with_nothing_of_the_owners_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let exe = std::path::Path::new("/opt/vta-agent-memory");
+        let command = room_session_command(exe, &config, &["--model".into(), "x".into()]).unwrap();
+        let room = room_session_dir(&config);
+        // The environment, read from the command itself.
+        let env: std::collections::BTreeMap<String, String> = command
+            .get_envs()
+            .filter_map(|(k, v)| {
+                v.map(|v| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(env.get(ROLE_ENV).map(String::as_str), Some(ROOM_ROLE));
+        assert_eq!(
+            env.get("CLAUDE_CODE_DISABLE_CLAUDE_MDS")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("ENABLE_CLAUDEAI_MCP_SERVERS").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some(room.join("claude-config").display().to_string().as_str())
+        );
+        // An empty folder of its own, never the owner's current one.
+        let cwd = command.get_current_dir().unwrap();
+        assert_eq!(cwd, room.join("cwd"));
+        assert_eq!(std::fs::read_dir(cwd).unwrap().count(), 0);
+        // The arguments.
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let after = |flag: &str| {
+            args.iter()
+                .position(|a| a == flag)
+                .map(|i| args[i + 1].clone())
+        };
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
+        assert_eq!(after("--tools").as_deref(), Some(""), "no built-in tool");
+        assert!(args.contains(&"--disable-slash-commands".to_string()));
+        assert_eq!(
+            after("--dangerously-load-development-channels").as_deref(),
+            Some("server:vta-memory-room")
+        );
+        assert_eq!(
+            &args[args.len() - 2..],
+            ["--model", "x"],
+            "extra arguments pass through last"
+        );
+        let mcp: Value =
+            serde_json::from_str(&std::fs::read_to_string(after("--mcp-config").unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(mcp["mcpServers"].as_object().unwrap().len(), 1);
+        let settings = std::fs::read_to_string(after("--settings").unwrap()).unwrap();
+        assert!(
+            settings.contains("/opt/vta-agent-memory hook-gate"),
+            "{settings}"
+        );
+        // Control: the command shown is the command run.
+        let text = shown(&command);
+        assert!(
+            text.contains("VTA_AGENT_MEMORY_ROLE=room") && text.contains("--tools ''"),
+            "{text}"
+        );
     }
 }

@@ -25,6 +25,48 @@ use super::room_events::{Reader, RoomEvent, on_record};
 use super::room_read::{ReadRefusal, ReadVta, commit, poll};
 use super::room_write::HostPort;
 
+/// The right to read the rooms, held by one owner's `serve` at a time (`connect-room-reads.lock`): a second window
+/// of the owner's session neither reads nor writes for the room session while the first does.
+pub struct PollerLock(#[allow(dead_code)] std::fs::File);
+
+impl PollerLock {
+    /// The lock, if no other process holds it.
+    pub fn try_acquire(config_path: &Path) -> anyhow::Result<Option<Self>> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(config_path.with_file_name("connect-room-reads.lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+}
+
+/// Whether this owner's `serve` reads the rooms now: only while it holds the [`PollerLock`] and the current pairing
+/// has offered rooms. With no rooms it connects to nothing, so `serve` stays as lazy as it is without them.
+#[derive(Default)]
+pub struct ReadGate {
+    held: Option<PollerLock>,
+}
+
+impl ReadGate {
+    pub fn ready(&mut self, config_path: &Path) -> bool {
+        if super::room_offer::current(config_path).is_empty() {
+            return false;
+        }
+        if self.held.is_none() {
+            self.held = PollerLock::try_acquire(config_path).ok().flatten();
+        }
+        self.held.is_some()
+    }
+}
+
 /// Another member's mention of this agent, for the fixed reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtherMention {

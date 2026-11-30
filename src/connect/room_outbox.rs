@@ -11,7 +11,10 @@
 //! - **The caps** ([`queue_reply`]): at most one reply per mention; at most [`MAX_WAITING`] replies waiting; text
 //!   non-empty and at most [`super::inbox::MAX_TEXT_BYTES`]. So a room model in a loop can queue at most one reply
 //!   per owner mention and never flood a host.
-//! - **The drain refuses** a reply whose mention came from an earlier pairing (the line's `offeredBy` is not the
+//! - **One drain at a time** (`connect-room-outbox.lock`), and a reply's record key is fixed by its mention
+//!   ([`reply_key`]), so a reply written before a crash and written again is one record, never two.
+//! - **The drain refuses** a reply that names another room or record than its kept mention, one whose mention came
+//!   from an earlier pairing (the line's `offeredBy` is not the
 //!   current introduction's `chatDid`), or whose room is not in the current pairing's registry. Each refusal is
 //!   logged and the reply is not written; a host that cannot be reached leaves the reply waiting for the next drain.
 
@@ -155,6 +158,8 @@ pub enum DrainRefusal {
     NotIntroduced,
     /// The mention is no longer kept.
     MentionGone,
+    /// The queued reply names another room or record than the kept mention it answers.
+    NotTheMention,
     /// The mention came from a room an earlier pairing offered.
     EarlierPairing,
     /// The room is not in the current pairing's registry.
@@ -168,6 +173,7 @@ impl DrainRefusal {
         match self {
             Self::NotIntroduced => "not-introduced",
             Self::MentionGone => "mention-gone",
+            Self::NotTheMention => "not-the-mention",
             Self::EarlierPairing => "earlier-pairing",
             Self::RoomNotCurrent => "room-not-current",
             Self::Write(w) => w.code(),
@@ -184,9 +190,21 @@ pub struct Drained {
     pub refused: Vec<(u64, DrainRefusal)>,
     /// The drain stopped at this reply, which waits for the next one (a host that could not be reached).
     pub waiting: Option<u64>,
+    /// Another process was draining, so this drain wrote nothing.
+    pub busy: bool,
 }
 
-/// Write every waiting reply, oldest first, through the room writer.
+/// The room record key a reply to the kept mention `line_id` is written under: `reply-` and the first 16 bytes of
+/// SHA-256 of the line id, in hex. Fixed by the mention, so a retry writes the same record.
+pub fn reply_key(line_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(line_id.as_bytes());
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("reply-{hex}")
+}
+
+/// Write every waiting reply, oldest first, through the room writer. A drain that finds another under way writes
+/// nothing ([`Drained::busy`]).
 pub async fn drain(
     config_path: &Path,
     vta: &impl RoomVta,
@@ -195,6 +213,26 @@ pub async fn drain(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Drained> {
     let mut drained = Drained::default();
+    // One drain at a time across processes: two owner sessions draining one outbox would write a reply twice.
+    let lock_path = config_path.with_file_name("connect-room-outbox.lock");
+    let lock = {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&lock_path)?
+    };
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            drained.busy = true;
+            return Ok(drained);
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
     let done = read_cursor(config_path);
     let waiting: Vec<QueuedReply> = match std::fs::read_to_string(outbox_path(config_path)) {
         Ok(raw) => raw
@@ -219,12 +257,19 @@ pub async fn drain(
             (None, _) => Some(DrainRefusal::NotIntroduced),
             (_, None) => Some(DrainRefusal::MentionGone),
             (Some(chat), Some(line)) => {
-                let offered_by = line
-                    .payload
-                    .as_ref()
-                    .and_then(|p| p.get("offeredBy"))
-                    .and_then(Value::as_str);
-                if offered_by != Some(chat.as_str()) {
+                let field = |name: &str| {
+                    line.payload
+                        .as_ref()
+                        .and_then(|p| p.get(name))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                };
+                // The kept mention is the authority on where a reply goes, not the outbox's copy of it.
+                if field("roomId").as_deref() != Some(reply.room_id.as_str())
+                    || field("key").as_deref() != Some(reply.in_reply_to.as_str())
+                {
+                    Some(DrainRefusal::NotTheMention)
+                } else if field("offeredBy").as_deref() != Some(chat.as_str()) {
                     Some(DrainRefusal::EarlierPairing)
                 } else if !current_rooms.iter().any(|r| r.room_id == reply.room_id) {
                     Some(DrainRefusal::RoomNotCurrent)
@@ -242,7 +287,8 @@ pub async fn drain(
         let mut body: Map<String, Value> = Map::new();
         body.insert("body".into(), json!(reply.text));
         body.insert("inReplyTo".into(), json!(reply.in_reply_to));
-        let record_key = format!("reply-{}", super::pairing::new_request_id()?);
+        // The same reply gets the same key on every try, so a write sent before a crash and sent again is one record.
+        let record_key = reply_key(&reply.mention);
         match super::room_write::write(
             config_path,
             vta,

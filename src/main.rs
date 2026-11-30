@@ -488,54 +488,26 @@ async fn serve_room(config_path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Start the room-only session: write its MCP configuration (the room server alone), then run Claude Code with it,
-/// `--strict-mcp-config`, the room channel, and room mode.
+/// Start the room-only session (plan D56): [`room_session_command`](vta_agent_memory::room_server::room_session_command),
+/// shown with `--print`, run otherwise.
 fn room_session(
     config_path: &std::path::Path,
     print: bool,
     claude_args: &[String],
 ) -> anyhow::Result<()> {
-    use vta_agent_memory::room_server::{ROLE_ENV, ROOM_ROLE, ROOM_SERVER, room_mcp_config};
+    use vta_agent_memory::room_server::{room_session_command, shown};
     let exe = std::env::current_exe()?;
-    let file = config_path.with_file_name("room-session.mcp.json");
-    let config = room_mcp_config(&exe.display().to_string(), config_path);
-    vta_agent_memory::config::write_owner_only(&file, &serde_json::to_string_pretty(&config)?)?;
-    let mut args = vec![
-        "--strict-mcp-config".to_string(),
-        "--mcp-config".to_string(),
-        file.display().to_string(),
-        // No built-in tool at all (no shell, no file reads): the room server's two tools are the session's only ones.
-        "--tools".to_string(),
-        String::new(),
-        // Channels are a research preview: a plugin not on the allowlist loads its channel only with this flag.
-        "--dangerously-load-development-channels".to_string(),
-        format!("server:{ROOM_SERVER}"),
-    ];
-    args.extend(claude_args.iter().cloned());
-    let shown = args
-        .iter()
-        .map(|a| {
-            if a.is_empty() {
-                "''".to_string()
-            } else {
-                a.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut command = room_session_command(&exe, config_path, claude_args)?;
+    let text = shown(&command);
     if print {
-        println!("{ROLE_ENV}={ROOM_ROLE} claude {shown}");
+        println!("{text}");
         return Ok(());
     }
-    let status = std::process::Command::new("claude")
-        .env(ROLE_ENV, ROOM_ROLE)
-        .args(&args)
-        .status()
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Claude Code (`claude`) could not be started: {e}. Run it yourself:\n  {ROLE_ENV}={ROOM_ROLE} claude {shown}"
-            )
-        })?;
+    let status = command.status().map_err(|e| {
+        anyhow::anyhow!(
+            "Claude Code (`claude`) could not be started: {e}. Run it yourself:\n  {text}"
+        )
+    })?;
     std::process::exit(status.code().unwrap_or(1));
 }
 
@@ -656,7 +628,20 @@ async fn run_rooms(
         }
     };
     let mut key: Option<(vta_sdk::trust_task_sign::HolderKey, String)> = None;
+    let mut gate = room_poll::ReadGate::default();
     while !stop.load(Ordering::SeqCst) {
+        // One owner session reads the rooms at a time, and only while the current pairing has rooms: otherwise this
+        // connects to nothing, so `serve` stays as lazy as before.
+        if !gate.ready(config_path) {
+            let steps = room_read::POLL_INTERVAL.as_secs().max(1);
+            for _ in 0..steps {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            continue;
+        }
         if key.is_none() {
             key = agent_key(lazy, session_key).await.map_err(|e| tracing::warn!(error = %e, "this agent's key is not available, so rooms are not read yet")).ok();
         }

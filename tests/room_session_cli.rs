@@ -78,7 +78,7 @@ fn the_hook_gate_denies_memory_and_every_other_tool_in_room_mode() {
 }
 
 #[test]
-fn room_session_names_the_room_server_alone_with_strict_mcp_config() {
+fn room_session_print_shows_the_command_and_writes_its_files_owner_only() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
     let out = bin(config.to_str().unwrap())
@@ -91,29 +91,35 @@ fn room_session_names_the_room_server_alone_with_strict_mcp_config() {
         String::from_utf8_lossy(&out.stderr)
     );
     let command = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        command.starts_with("VTA_AGENT_MEMORY_ROLE=room claude "),
-        "{command}"
-    );
-    assert!(
-        command.contains("--strict-mcp-config --mcp-config "),
-        "{command}"
-    );
-    assert!(
-        command.contains(" --tools '' "),
-        "no built-in tool: {command}"
-    );
-    let file = dir.path().join("room-session.mcp.json");
-    let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    for part in [
+        "VTA_AGENT_MEMORY_ROLE=room",
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS=1",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
+        "ENABLE_CLAUDEAI_MCP_SERVERS=false",
+        "CLAUDE_CONFIG_DIR=",
+        " claude --strict-mcp-config --mcp-config ",
+        " --tools '' ",
+        " --disable-slash-commands ",
+    ] {
+        assert!(command.contains(part), "{part}: {command}");
+    }
+    let room = dir.path().join("room-session");
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(room.join("mcp.json")).unwrap()).unwrap();
     let servers = written["mcpServers"].as_object().unwrap();
     assert_eq!(servers.keys().collect::<Vec<_>>(), vec!["vta-memory-room"]);
-    assert_eq!(servers["vta-memory-room"]["args"][0], "serve");
-    assert_eq!(servers["vta-memory-room"]["args"][1], "--room");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o077, 0, "{mode:o}");
+        for f in ["mcp.json", "settings.json"] {
+            let mode = std::fs::metadata(room.join(f))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "{f} {mode:o}");
+        }
+        let mode = std::fs::metadata(&room).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "folder {mode:o}");
     }
 }
 

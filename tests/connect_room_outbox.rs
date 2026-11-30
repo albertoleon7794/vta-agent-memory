@@ -333,3 +333,132 @@ async fn a_host_that_cannot_be_reached_leaves_the_reply_waiting() {
         .unwrap();
     assert_eq!(d.written, vec![1]);
 }
+
+// --- review follow-ups ----------------------------------------------------------------------------------------------
+
+use vta_agent_memory::connect::room_outbox::{cursor_path, reply_key};
+
+#[tokio::test]
+async fn a_reply_whose_mention_is_no_longer_kept_is_refused() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did);
+    let line = mention(&config, "m1", CHAT);
+    queue_reply(&config, &line, "hi", now()).unwrap().unwrap();
+    // The room inbox no longer holds the mention.
+    std::fs::write(Paths::room_beside(&config).inbox, "").unwrap();
+    let d = drain(&config, &FakeVta, &h, &agent.key, now())
+        .await
+        .unwrap();
+    assert_eq!(d.refused, vec![(1, DrainRefusal::MentionGone)]);
+    assert!(h.posts.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn a_queued_reply_naming_another_room_than_its_mention_is_refused() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did);
+    let line = mention(&config, "m1", CHAT);
+    queue_reply(&config, &line, "hi", now()).unwrap().unwrap();
+    // The outbox's copy says another room: the kept mention is the authority.
+    // Only the `roomId` member: the mention's line id names the room too, and stays as it was.
+    let raw = std::fs::read_to_string(outbox_path(&config)).unwrap();
+    let mut queued: Value = serde_json::from_str(raw.trim()).unwrap();
+    queued["roomId"] = json!("did:webvh:QmElse:rooms.example");
+    std::fs::write(outbox_path(&config), format!("{queued}\n")).unwrap();
+    let d = drain(&config, &FakeVta, &h, &agent.key, now())
+        .await
+        .unwrap();
+    assert_eq!(d.refused, vec![(1, DrainRefusal::NotTheMention)]);
+    assert!(h.posts.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn one_drain_at_a_time() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did);
+    let line = mention(&config, "m1", CHAT);
+    queue_reply(&config, &line, "hi", now()).unwrap().unwrap();
+    // Another process is draining.
+    let other = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(config.with_file_name("connect-room-outbox.lock"))
+        .unwrap();
+    other.lock().unwrap();
+    let d = drain(&config, &FakeVta, &h, &agent.key, now())
+        .await
+        .unwrap();
+    assert!(d.busy && d.written.is_empty());
+    assert!(h.posts.borrow().is_empty());
+    // Control: once it is done, this drain writes.
+    other.unlock().unwrap();
+    let d = drain(&config, &FakeVta, &h, &agent.key, now())
+        .await
+        .unwrap();
+    assert_eq!(d.written, vec![1]);
+}
+
+#[tokio::test]
+async fn a_reply_written_again_after_a_crash_is_the_same_record() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did);
+    let line = mention(&config, "m1", CHAT);
+    queue_reply(&config, &line, "hi", now()).unwrap().unwrap();
+    drain(&config, &FakeVta, &h, &agent.key, now())
+        .await
+        .unwrap();
+    // The process stopped after the write and before the cursor moved: the next drain writes it again.
+    std::fs::remove_file(cursor_path(&config)).unwrap();
+    drain(&config, &FakeVta, &h, &agent.key, now())
+        .await
+        .unwrap();
+    let posts = h.posts.borrow().clone();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(
+        posts[0].1["payload"]["key"], posts[1].1["payload"]["key"],
+        "one record, not two"
+    );
+    assert_eq!(posts[0].1["payload"]["key"], reply_key(&line));
+    // Control: another mention's reply is another record.
+    assert_ne!(reply_key(&line), reply_key(&room_line_id(ROOM, "m2", 1)));
+}
+
+#[test]
+fn one_owner_session_reads_the_rooms_at_a_time() {
+    use vta_agent_memory::connect::room_poll::PollerLock;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let first = PollerLock::try_acquire(&config).unwrap();
+    assert!(first.is_some());
+    assert!(
+        PollerLock::try_acquire(&config).unwrap().is_none(),
+        "a second session does not read"
+    );
+    // Control: once the first lets go, another can.
+    drop(first);
+    assert!(PollerLock::try_acquire(&config).unwrap().is_some());
+}
+
+#[test]
+fn the_rooms_are_read_only_while_there_are_rooms_and_by_one_session() {
+    use vta_agent_memory::connect::room_poll::ReadGate;
+    // No rooms offered: nothing is read, so nothing connects.
+    let dir = tempfile::tempdir().unwrap();
+    let bare = dir.path().join("config.json");
+    introduce(&bare, CHAT);
+    assert!(!ReadGate::default().ready(&bare));
+    // Rooms offered: the first gate reads, a second session's does not.
+    let (_d2, config) = offered_room("did:key:z6MkHost");
+    let mut first = ReadGate::default();
+    assert!(first.ready(&config));
+    let mut second = ReadGate::default();
+    assert!(!second.ready(&config), "one session at a time");
+    // Control: once the first session is gone, the second reads.
+    drop(first);
+    assert!(second.ready(&config));
+}

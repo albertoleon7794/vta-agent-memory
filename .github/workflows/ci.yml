@@ -26,7 +26,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # `integration/agent-connect` is the agent-connect work's own `main` in this fork: its pull requests are merged
+    # there, so it is built on every push as `main` is.
+    branches: [main, integration/agent-connect]
   pull_request:
   merge_group:
 
@@ -78,16 +80,23 @@ jobs:
       # pull request can read it but cannot seed what later runs restore.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/integration/agent-connect' }}
+
+      # The committed Cargo.lock is the one built: a dependency added to Cargo.toml without its lock line fails here
+      # rather than being rewritten quietly in the runner, which would build something no one reviewed.
+      - name: Lockfile
+        run: cargo metadata --locked --format-version 1 > /dev/null
 
       - name: Format
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features
+        run: cargo clippy --locked --all-targets --all-features
 
+      # Two tests resolve `localtest.me` (public DNS that answers 127.0.0.1) to show a private address is refused by
+      # the room writer's kept DNS client; they need the runner's outbound DNS, which hosted runners have.
       - name: Test
-        run: cargo test --all-features
+        run: cargo test --locked --all-features
 
       # The memory quality evaluation (#35) already ran as part of `cargo test`
       # above, where a failed hard check fails the build. This runs it again —
@@ -97,7 +106,7 @@ jobs:
       - name: Memory quality evaluation
         env:
           EVAL_SUMMARY: "1"
-        run: cargo test --all-features --test eval
+        run: cargo test --locked --all-features --test eval
 
   workflows:
     name: workflow hygiene

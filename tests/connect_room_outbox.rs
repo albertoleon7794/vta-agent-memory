@@ -682,4 +682,9 @@ async fn the_room_session_is_shown_another_members_mention_only_while_the_settin
             .unwrap()
             .contains("ANOTHER MEMBER")
     );
+    // The channel's notification says so too, in its meta; an owner's line carries no such member at all.
+    let lines =
+        vta_agent_memory::connect::inbox::read_events(&Paths::room_beside(&config).inbox).unwrap();
+    let n = vta_agent_memory::channel::notification_for(&lines[0]);
+    assert_eq!(n.params.unwrap()["meta"]["senderRole"], "other");
 }

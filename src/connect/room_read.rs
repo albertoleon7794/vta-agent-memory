@@ -185,6 +185,9 @@ pub struct Polled {
     pub complete: bool,
     /// Listed records whose body the host would not give, with its code. Passed over.
     pub unread: Vec<(String, String)>,
+    /// Member-name records whose body the host would not give: the caller holds the room's watermark, so the name is
+    /// read on a later pass rather than left stale until the record changes again.
+    pub names_unread: Vec<String>,
 }
 
 /// Move `polled.room_id`'s watermark to `polled.through`, once the caller has handled what it read.
@@ -348,6 +351,7 @@ pub async fn poll(
     // checks, a baseline's included: each `memberProfile` row's current body is read from the host like any record,
     // under the same bounds; a tombstone (which carries no `kind`) or a record that is no longer one is dropped by its
     // key.
+    let mut names_unread: Vec<String> = Vec::new();
     for meta in &listed {
         let key = text(meta, "key").unwrap_or_default();
         let kind = text(meta, "kind");
@@ -379,7 +383,10 @@ pub async fn poll(
         .await?
         {
             Ok(g) => g,
-            Err(ReadRefusal::HostRefused(_)) => continue,
+            Err(ReadRefusal::HostRefused(_)) => {
+                names_unread.push(key.clone());
+                continue;
+            }
             Err(refusal) => return Ok(Err(refusal)),
         };
         if text(&got, "key").as_deref() != Some(key.as_str()) {
@@ -422,6 +429,7 @@ pub async fn poll(
         baseline,
         complete,
         unread: Vec::new(),
+        names_unread,
     };
     if !complete {
         tracing::info!(room = %room_id, pages = MAX_PAGES, through, "the room changed by more than a poll reads; what was read is delivered and the next poll continues from it");

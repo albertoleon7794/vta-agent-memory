@@ -174,7 +174,9 @@ pub async fn poll_rooms_once(
                 }
             }
         }
-        if !all_kept {
+        // A member's name the host would not give is read again on a later pass, as an unkept mention is: the
+        // watermark stays, so the record is listed again.
+        if !all_kept || !polled.names_unread.is_empty() {
             pass.held.push(room.room_id.clone());
         } else if let Err(e) = commit(config_path, &polled) {
             tracing::warn!(room = %room.room_id, error = %e, "a room's watermark could not be written; it is read again next time");

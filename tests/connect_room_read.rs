@@ -1792,3 +1792,63 @@ async fn a_record_edited_into_another_kind_before_its_get_does_not_hide_an_older
         "the older name stands"
     );
 }
+
+#[tokio::test]
+async fn a_name_record_the_host_would_not_give_holds_the_room_until_it_does() {
+    use vta_agent_memory::connect::others::names::name_of;
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    with_handle(&config);
+    let mut h = FakeHost::new(host, &agent.did);
+    poll_rooms_once(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        &agent.did,
+        now(),
+    )
+    .await
+    .unwrap();
+    let before = place(&config, ROOM).unwrap().watermark;
+    h.records
+        .borrow_mut()
+        .push(name_row("bea", 1, STRANGER, "Bea"));
+    h.refuse_get = Some("bea".into());
+    let pass = poll_rooms_once(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        &agent.did,
+        now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pass.held,
+        vec![ROOM.to_string()],
+        "held, as for an unkept mention"
+    );
+    assert_eq!(
+        place(&config, ROOM).unwrap().watermark,
+        before,
+        "the watermark stays"
+    );
+    assert_eq!(name_of(&config, ROOM, STRANGER), None);
+    // Control: once the host gives it, the name is learned and the watermark moves.
+    h.refuse_get = None;
+    let pass = poll_rooms_once(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        &agent.did,
+        now(),
+    )
+    .await
+    .unwrap();
+    assert!(pass.held.is_empty());
+    assert_eq!(name_of(&config, ROOM, STRANGER).as_deref(), Some("Bea"));
+    assert!(place(&config, ROOM).unwrap().watermark > before);
+}

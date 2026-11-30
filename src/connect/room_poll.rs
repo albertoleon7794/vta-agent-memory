@@ -101,6 +101,7 @@ pub async fn poll_rooms_once(
                         &key,
                         version,
                         &introduction.owner_persona_did,
+                        &room.offered_by,
                         &text,
                         now,
                     ) {

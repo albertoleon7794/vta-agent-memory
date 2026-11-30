@@ -17,9 +17,19 @@
 //! - [`transport`]: the [`transport::HcpTransport`] trait the core is written against, and an in-memory pair.
 //! - [`correlate`]: matching what arrives to what was asked (on the thread), dropping stale replies, routing
 //!   pushes.
+//! - [`clock`]: the injected clock: now, and waiting.
+//! - [`reply`]: the checks a reply passes before it is used (sender, thread, freshness, replay, proof, shape).
+//! - [`agent`]: one HCP identity and its provider, over one transport.
+//! - [`grant`]: asking for a grant and waiting through the hold.
+//! - [`match_number`]: the four digits the person compares on the phone.
 
+pub mod agent;
+pub mod clock;
 pub mod correlate;
 pub mod document;
+pub mod grant;
+pub mod match_number;
+pub mod reply;
 pub mod transport;
 pub mod uris;
 pub mod wire;

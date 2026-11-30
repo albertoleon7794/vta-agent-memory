@@ -1,0 +1,214 @@
+//! The agent: one HCP identity talking to one provider (the person's VTA) over one transport.
+//!
+//! It holds what every exchange needs — the agent's signing key, the provider's DID, the transport and the
+//! [`Correlator`] over it, the clock, and the [`ReplyChecker`] — and the state the protocol keeps between exchanges:
+//! each grant request's payload by thread (a resubmission must carry the same payload), and the grants a revocation
+//! notice has named. The operations live beside it: [`super::grant`] here; the query and the notices come next.
+//!
+//! Something must run [`Agent::pump`] while the agent exchanges documents: it reads the transport and hands each
+//! reply to the request waiting for it.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde_json::Value;
+use vta_sdk::trust_task_proof::TrustTaskVmResolver;
+use vta_sdk::trust_task_sign::HolderKey;
+
+use super::clock::Clock;
+use super::correlate::{self, Correlator, ExchangeError, Received};
+use super::document::{self, DocumentError};
+use super::reply::{DEFAULT_CLOCK_SKEW, ReplyChecker, ReplyError};
+use super::transport::{HcpTransport, TransportError};
+
+/// How long the agent waits, and how much clock difference it allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentConfig {
+    /// How long one request waits for its reply.
+    pub reply_timeout: Duration,
+    /// How long a held grant request is waited through, resubmitting, before the agent gives up and reports it
+    /// still held (600 s, as the TS client). A `retryAfter` reaching past it is waited only until then.
+    pub max_hold: Duration,
+    /// The allowance on a reply's `issuedAt` (60 s).
+    pub clock_skew: Duration,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            reply_timeout: Duration::from_secs(30),
+            max_hold: Duration::from_secs(600),
+            clock_skew: DEFAULT_CLOCK_SKEW,
+        }
+    }
+}
+
+/// Why an operation failed. A refusal by the provider is not an error: it is an outcome of the operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentError {
+    /// Building or signing our document failed.
+    Document(DocumentError),
+    /// No reply: the transport is gone, the wait timed out, or the thread is busy.
+    Exchange(ExchangeError),
+    /// The reply failed its checks and was not used.
+    Reply(ReplyError),
+    /// The reply passed its checks but is not one this agent can act on.
+    Protocol(String),
+    /// A grant request asked for a persistent grant, which this agent never does (agent-connect plan D42).
+    PersistentGrant,
+    /// No grant request was opened on this thread.
+    UnknownThread(String),
+}
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AgentError::Document(e) => e.fmt(f),
+            AgentError::Exchange(e) => e.fmt(f),
+            AgentError::Reply(e) => e.fmt(f),
+            AgentError::Protocol(why) => {
+                write!(f, "the provider's reply cannot be followed: {why}")
+            }
+            AgentError::PersistentGrant => {
+                write!(f, "this agent never asks for a persistent grant")
+            }
+            AgentError::UnknownThread(t) => write!(f, "no grant request on thread {t}"),
+        }
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+impl From<DocumentError> for AgentError {
+    fn from(e: DocumentError) -> Self {
+        AgentError::Document(e)
+    }
+}
+
+impl From<ExchangeError> for AgentError {
+    fn from(e: ExchangeError) -> Self {
+        AgentError::Exchange(e)
+    }
+}
+
+impl From<ReplyError> for AgentError {
+    fn from(e: ReplyError) -> Self {
+        AgentError::Reply(e)
+    }
+}
+
+/// One HCP identity and its provider. See the module docs.
+pub struct Agent<T> {
+    pub(crate) key: HolderKey,
+    pub(crate) transport: Arc<T>,
+    pub(crate) correlator: Correlator,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) checker: ReplyChecker,
+    pub(crate) config: AgentConfig,
+    /// Each grant request's payload, by thread: a resubmission sends it again, unchanged.
+    pub(crate) grant_threads: Mutex<HashMap<String, Value>>,
+    /// Every grant a revocation notice named, for the agent's life: an answer under one is refused here.
+    pub(crate) revoked_grants: Mutex<HashSet<String>>,
+}
+
+impl<T> fmt::Debug for Agent<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Agent")
+            .field("vid", &self.vid())
+            .field("provider", &self.provider())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: HcpTransport> Agent<T> {
+    /// An agent signing with `key`, talking to `provider` over `transport`, verifying the provider's proofs through
+    /// `resolver`.
+    pub fn new(
+        key: HolderKey,
+        provider: impl Into<String>,
+        transport: Arc<T>,
+        resolver: TrustTaskVmResolver,
+        clock: Arc<dyn Clock>,
+        config: AgentConfig,
+    ) -> Self {
+        let checker = ReplyChecker::new(provider, key.holder_did(), resolver, config.clock_skew);
+        Self {
+            key,
+            transport,
+            correlator: Correlator::new(),
+            clock,
+            checker,
+            config,
+            grant_threads: Mutex::default(),
+            revoked_grants: Mutex::default(),
+        }
+    }
+
+    /// Reads the transport until it is gone, handing replies to their requests and pushes to `on_push`. See
+    /// [`correlate::pump`].
+    pub async fn pump<F>(&self, idle: Duration, on_push: F) -> TransportError
+    where
+        F: FnMut(Received) + Send,
+    {
+        correlate::pump(&*self.transport, &self.correlator, idle, on_push).await
+    }
+
+    /// Sends a request of `type_uri` carrying `payload` on `thread` and returns its reply, once the reply has
+    /// passed every check ([`ReplyChecker::check`]).
+    pub(crate) async fn exchange(
+        &self,
+        type_uri: &str,
+        payload: Value,
+        thread: &str,
+    ) -> Result<Received, AgentError> {
+        let issued_at = self.clock.now();
+        let doc = document::unsigned(
+            type_uri,
+            payload,
+            self.vid(),
+            self.provider(),
+            Some(thread),
+            issued_at,
+        )?;
+        let signed = document::sign(doc, &self.key).await?;
+        let reply = correlate::exchange(
+            &*self.transport,
+            &self.correlator,
+            &signed,
+            self.config.reply_timeout,
+        )
+        .await?;
+        self.checker
+            .check(&reply, thread, Some(issued_at), self.clock.now())
+            .await?;
+        Ok(reply)
+    }
+}
+
+impl<T> Agent<T> {
+    /// The agent's VID.
+    pub fn vid(&self) -> &str {
+        self.key.holder_did()
+    }
+
+    /// The provider's DID.
+    pub fn provider(&self) -> &str {
+        self.checker.provider()
+    }
+
+    /// The transport.
+    pub fn transport(&self) -> &Arc<T> {
+        &self.transport
+    }
+
+    /// The correlator over the transport.
+    pub fn correlator(&self) -> &Correlator {
+        &self.correlator
+    }
+
+    pub(crate) fn lock<'a, V>(m: &'a Mutex<V>) -> MutexGuard<'a, V> {
+        m.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}

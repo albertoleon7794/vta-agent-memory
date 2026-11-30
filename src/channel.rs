@@ -76,14 +76,13 @@ pub fn event_view(event: &Event) -> Value {
 /// One inbox line as a channel notification: [`event_view`]'s `content`, and its identifiers in `meta`.
 pub fn notification_for(event: &Event) -> CustomNotification {
     let view = event_view(event);
+    let mut meta = json!({ "seq": view["seq"], "id": view["id"], "kind": view["kind"] });
+    if let Some(role) = view.get("senderRole") {
+        meta["senderRole"] = role.clone();
+    }
     CustomNotification::new(
         NOTIFICATION,
-        Some(json!({
-            "content": view["content"],
-            "meta": {
-                "seq": view["seq"], "id": view["id"], "kind": view["kind"], "senderRole": view["senderRole"],
-            },
-        })),
+        Some(json!({ "content": view["content"], "meta": meta })),
     )
 }
 

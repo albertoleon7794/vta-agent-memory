@@ -10,13 +10,18 @@
 //!    mediator while the agent is offline, and must still be acknowledged when it arrives;
 //! 4. a closed `GrantsRevoked` payload whose `noticeId` is the document's `threadId` (the transcript's §11).
 //!
-//! The first time a `noticeId` is seen it is recorded in the [`NoticeLog`], the grant is marked revoked (a grant
+//! The first time a `noticeId` is seen the grant is marked revoked (a grant
 //! answer under it is then refused, [`super::grant::GRANT_REVOKED`]) and, in the same step under the wallet's lock,
-//! the grant and its copies are forgotten; then the `on_revoked` callback runs. Every time, first or repeat, the agent acknowledges: `…/grants/revoked/0.1#response`,
+//! the grant and its copies are forgotten; then it is recorded in the [`NoticeLog`]. Every time, first or repeat, the agent acknowledges: `…/grants/revoked/0.1#response`,
 //! payload `{}`, from its VID to the provider, on the notice's thread (= `noticeId`), signed for `authentication`,
 //! and sent without waiting for anything back (an answer is not answered, §12). The VTA re-sends a notice, as a fresh
 //! document, until an acknowledgement reaches it, so a repeat is normal: a lost acknowledgement, or a mediator
 //! re-delivering after a restart. A repeat document id needs no check of its own: the `noticeId` is what dedupes.
+//! The `on_revoked` callback runs (first time only) after the acknowledgement was sent, or failed to send, so a host
+//! that stops when told (the `hcp` CLI exits) never cuts the acknowledgement off; found live in P9. The revocation is
+//! observable before that, as soon as the grant is forgotten: [`Agent::is_revoked`] answers true while the
+//! acknowledgement is still being sent (which can take minutes while the transport is rebuilt), so a host never
+//! takes a revoked grant for one it simply no longer holds.
 //!
 //! **A consent notice** is advisory only: addressed to this agent, from the provider if it names an issuer, of its
 //! closed shape; then reported once per `payloadDigest` to the `on_consent_granted` callback. It is unsigned (it has
@@ -320,18 +325,22 @@ impl<T: HcpTransport> Agent<T> {
             processed_at: now,
         };
         if !seen {
+            // Marked revoked and forgotten in one step: a grant answer racing this notice is refused or forgotten.
+            // First, before the log records it: whoever reads the record (the events file's `revoked` line) finds
+            // the revocation already observable ([`Agent::is_revoked`]).
+            self.grant_was_revoked(&notice.grant_id);
             if let Err(e) = log.record(&notice) {
                 tracing::warn!(error = %e, "HCP: recording a processed notice");
             }
-            // Marked revoked and forgotten in one step: a grant answer racing this notice is refused or forgotten.
-            self.grant_was_revoked(&notice.grant_id);
-            if let Some(on_revoked) = &self.on_revoked {
-                on_revoked(&notice);
-            }
         }
+        // Acknowledge before telling the host: a host that stops on `on_revoked` must not cut the answer off.
         let acknowledged = self
             .answer(doc, uris::GRANTS_REVOKED_RESPONSE, json!({}), true)
-            .await?;
+            .await;
+        if !seen && let Some(on_revoked) = &self.on_revoked {
+            on_revoked(&notice);
+        }
+        let acknowledged = acknowledged?;
         Ok(NoticeHandled::Revoked {
             notice,
             first: !seen,

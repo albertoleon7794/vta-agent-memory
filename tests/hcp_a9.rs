@@ -1044,6 +1044,52 @@ async fn the_same_notice_document_delivered_twice_is_acknowledged_twice_and_hand
 }
 
 #[tokio::test]
+async fn a_host_that_stops_when_told_of_a_revocation_still_acknowledges_it() {
+    // P9 live: the `hcp` CLI exits as soon as `on_revoked` fires. The acknowledgement must already be out by then,
+    // or the VTA never records the notice as delivered. Here the host closes its end of the transport when told.
+    let clock = ManualClock::at(start());
+    let (vta, end) = FakeVta::start(clock.clone());
+    let (did, private_key, _) = generate_did_key().unwrap();
+    let key = HolderKey::from_did_key(&did, private_key).unwrap();
+    let end = Arc::new(end);
+    let stop = end.clone();
+    let revoked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let told = revoked.clone();
+    let agent = Arc::new(
+        Agent::new(
+            key.clone(),
+            vta.vid.clone(),
+            end,
+            TrustTaskVmResolver::did_key_only(),
+            Arc::new(clock.clone()),
+            AgentConfig::default(),
+        )
+        .on_revoked(move |n| {
+            told.lock().unwrap().push(n.notice_id.clone());
+            stop.close();
+        }),
+    );
+    let serving = agent.clone();
+    tokio::spawn(async move { serving.serve(Duration::from_millis(20)).await });
+    let s = Setup {
+        vta,
+        agent,
+        key,
+        clock,
+        revoked,
+        consents: Arc::default(),
+        log: Arc::default(),
+    };
+    let (g, _) = granted(&s).await;
+    s.vta.revoke(&g.grant_id);
+    let attempt = s.vta.send_notice(&g.grant_id, false).await;
+    assert_eq!(s.revoked.lock().unwrap().len(), 1, "the host was told");
+    let ack = attempt.ack.expect("acknowledged before the host was told");
+    assert_eq!(ack.type_uri, uris::GRANTS_REVOKED_RESPONSE);
+    assert!(s.vta.notice(&g.grant_id).unwrap().delivered);
+}
+
+#[tokio::test]
 async fn a_notice_seen_again_after_a_restart_is_acknowledged_and_not_handled_again() {
     let s = setup();
     let (g, _) = granted(&s).await;

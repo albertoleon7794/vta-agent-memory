@@ -45,6 +45,10 @@ use super::wallet::{GrantView, Wallet};
 /// re-sends an unacknowledged revocation notice).
 pub const MAX_QUEUED_PUSHES: usize = 256;
 
+/// How long a host shutting down waits for the pushes [`Agent::serve`] has read to be handled ([`Agent::settle`]):
+/// a revocation's acknowledgement in flight is then sent, not cut off with the socket.
+pub const SETTLE_WAIT: Duration = Duration::from_secs(3);
+
 /// How long a grant request's thread (and the payload a resubmission sends again) is kept after it was opened: a
 /// temporary grant lasts at most 24 hours, so a day and an hour covers every resubmission that could get a token.
 pub const GRANT_THREAD_RETENTION: Duration = Duration::from_secs(25 * 3600);
@@ -144,6 +148,8 @@ pub struct Agent<T> {
     pub(crate) on_revoked: Option<OnRevoked>,
     pub(crate) on_consent_granted: Option<OnConsentGranted>,
     pub(crate) seen_consents: Mutex<SeenConsents>,
+    /// How many pushes [`Agent::serve`] has read and not yet finished handling (a notice's acknowledgement included).
+    pub(crate) pushes_pending: tokio::sync::watch::Sender<usize>,
 }
 
 impl<T> fmt::Debug for Agent<T> {
@@ -180,6 +186,7 @@ impl<T: HcpTransport> Agent<T> {
             on_revoked: None,
             on_consent_granted: None,
             seen_consents: Mutex::default(),
+            pushes_pending: tokio::sync::watch::Sender::new(0),
         }
     }
 
@@ -190,7 +197,8 @@ impl<T: HcpTransport> Agent<T> {
         self
     }
 
-    /// Calls `f` once for each revocation notice, after its grant was forgotten.
+    /// Calls `f` once for each revocation notice, after its grant was forgotten and the acknowledgement was sent
+    /// (or failed to send), so a host may stop as soon as it is told.
     pub fn on_revoked(
         mut self,
         f: impl Fn(&super::notice::ProcessedNotice) + Send + Sync + 'static,
@@ -208,6 +216,17 @@ impl<T: HcpTransport> Agent<T> {
         self
     }
 
+    /// Waits, at most `limit`, until every push [`Agent::serve`] has read is handled: a revocation notice's
+    /// acknowledgement sent (or failed). A host calls it before it stops the receive loop and shuts the transport, so
+    /// an acknowledgement in flight is not cut off (the VTA re-sends a notice only while the agent is online). Answers
+    /// whether everything was handled in time.
+    pub async fn settle(&self, limit: Duration) -> bool {
+        let mut pending = self.pushes_pending.subscribe();
+        tokio::time::timeout(limit, pending.wait_for(|n| *n == 0))
+            .await
+            .is_ok_and(|r| r.is_ok())
+    }
+
     /// Reads the transport until it is gone, as [`Agent::pump`], and handles each push with [`Agent::on_push`].
     ///
     /// The pump's push handler cannot await, so pushes go through a channel (at most [`MAX_QUEUED_PUSHES`]; one
@@ -217,8 +236,11 @@ impl<T: HcpTransport> Agent<T> {
     /// before this returns.
     pub async fn serve(&self, idle: Duration) -> TransportError {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Received>(MAX_QUEUED_PUSHES);
+        let pending = &self.pushes_pending;
         let pumping = self.pump(idle, move |push| {
+            pending.send_modify(|n| *n += 1);
             if let Err(e) = tx.try_send(push) {
+                pending.send_modify(|n| *n = n.saturating_sub(1));
                 let type_uri = match &e {
                     tokio::sync::mpsc::error::TrySendError::Full(p)
                     | tokio::sync::mpsc::error::TrySendError::Closed(p) => p.doc.type_uri.clone(),
@@ -232,6 +254,7 @@ impl<T: HcpTransport> Agent<T> {
                 if let Err(e) = self.on_push(push).await {
                     tracing::warn!(error = %e, type_uri, "HCP: a push was dropped");
                 }
+                pending.send_modify(|n| *n = n.saturating_sub(1));
             }
         };
         let (gone, ()) = tokio::join!(pumping, handling);
@@ -350,6 +373,13 @@ impl<T> Agent<T> {
     /// One grant held, without its tokens.
     pub fn grant(&self, grant_id: &str) -> Option<GrantView> {
         Self::lock(&self.wallet).view(grant_id)
+    }
+
+    /// Whether a revocation notice named `grant_id` (its tombstone, kept [`super::wallet::REVOKED_RETENTION`]). True
+    /// from the moment the notice is handled, before its acknowledgement is sent and before `on_revoked` runs, so a
+    /// host can tell a revoked grant from one it never held while the acknowledgement is still on its way.
+    pub fn is_revoked(&self, grant_id: &str) -> bool {
+        Self::lock(&self.wallet).is_revoked(grant_id)
     }
 
     /// Stops using a grant: drops its tokens and the copies disclosed under it. Returns whether it was held.

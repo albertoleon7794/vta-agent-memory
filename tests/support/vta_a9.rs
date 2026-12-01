@@ -213,6 +213,8 @@ struct State {
     inject: VecDeque<Vec<Inject>>,
     /// The last answer sent on each thread, as sent.
     last_reply: HashMap<String, String>,
+    /// The person's directives, returned with every query's answer.
+    directives: Vec<Value>,
 }
 
 /// One revocation notice of the push engine: minted once per grant, attempted until acknowledged.
@@ -296,6 +298,11 @@ impl FakeVta {
     }
 
     // ---- The person, and what the test reads ---------------------------------------------------------------------
+
+    /// The person's directives, returned with every query's answer from now on.
+    pub fn set_directives(&self, directives: Vec<Value>) {
+        self.lock().directives = directives;
+    }
 
     pub fn approve(&self, thread_id: &str) {
         self.decide(thread_id, HoldState::Approved);
@@ -834,6 +841,7 @@ impl FakeVta {
         }
         let payload = &mut response["payload"];
         payload["entries"] = json!(list);
+        payload["directives"] = json!(self.lock().directives.clone());
         payload["categoriesSearched"] = json!(asked);
         response["payload"]["retrievalId"] = json!(document::new_id().expect("an id"));
         response["payload"]["respondedAt"] = json!(timestamp(now));

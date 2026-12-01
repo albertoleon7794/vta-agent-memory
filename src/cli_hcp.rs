@@ -324,6 +324,11 @@ pub async fn ask<T: HcpTransport>(
             Err(e) => break failed(e, purpose),
         }
     };
+    // Revoked while it was asked: a permit this answer brought must not outlive the grant (the notice's own forget may
+    // have run before it was kept).
+    if agent.is_revoked(grant_id) {
+        crate::connect::hcp::answers::forget_permit(&paths.answers, Some(grant_id));
+    }
     let result = guard(result, |t| agent.contains_token(t));
     note(
         paths,
@@ -561,6 +566,8 @@ pub mod owner {
             }
             self.serving.abort();
             self.transport.close().await;
+            // The grant goes with this session, and so does any "Answers on" permit it brought (B8).
+            crate::connect::hcp::answers::forget_permit(&self.paths.answers, None);
         }
     }
 

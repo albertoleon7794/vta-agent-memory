@@ -105,12 +105,32 @@ fn load(path: &Path) -> Result<Option<Seen>, ()> {
     }
 }
 
-/// Written whole (a temporary file renamed over it), owner-only.
+/// Held across every load-modify-save in this process: `serve`'s notice loop ([`forget_permit`] on a revocation) and
+/// its queries ([`record`]) run at the same time, and neither may lose the other's write (a `deny` above all). One
+/// owner process writes the file (the HCP identity's owner lock); other processes only read it, and a rename never
+/// shows them a torn file.
+static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn writing() -> std::sync::MutexGuard<'static, ()> {
+    WRITING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Written whole, owner-only: a temporary file of its own (this process's id and a counter), created afresh so it
+/// never keeps a leftover's wider mode, then renamed over the file.
 fn save(path: &Path, seen: &Seen) -> anyhow::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    crate::config::write_owner_only(&tmp, &serde_json::to_string_pretty(seen)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let written = crate::config::write_owner_only(&tmp, &serde_json::to_string_pretty(seen)?)
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(Into::into));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Whether the agent may answer other people at `now`, with `base` the base path's switch (RM5).
@@ -139,6 +159,7 @@ pub fn record(
     if reading == Reading::None {
         return Ok(());
     }
+    let _writing = writing();
     // A file that cannot be read stays as it is (Off) until a `deny` replaces it: a `deny` it may have held is
     // unknown, so no `permit` is taken over it.
     let mut seen = match load(path) {
@@ -185,6 +206,7 @@ pub fn record_outcome(
 /// Forgets the `permit` when it came with `grant_id` (revoked or no longer held), or any `permit` for `None` (`serve`
 /// starting again: no grant is held). A `deny` stays.
 pub fn forget_permit(path: &Path, grant_id: Option<&str>) {
+    let _writing = writing();
     let Ok(Some(mut seen)) = load(path) else {
         return;
     };
@@ -338,6 +360,59 @@ mod tests {
         assert!(!decide_at(&path, true, at(NOW)));
         let kept: Seen = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(kept.denied);
+    }
+
+    #[test]
+    fn record_and_forget_at_the_same_time_never_lose_a_deny_or_tear_the_file() {
+        for round in 0..20 {
+            let (_d, path) = file();
+            record(&path, &[answers("permit")], "g1", Some(at(END))).unwrap();
+            std::thread::scope(|s| {
+                for i in 0..8 {
+                    let path = &path;
+                    s.spawn(move || {
+                        for _ in 0..25 {
+                            if i == 0 {
+                                record(path, &[answers("deny")], "g1", Some(at(END))).unwrap();
+                            } else if i % 2 == 0 {
+                                record(path, &[answers("permit")], "g1", Some(at(END))).unwrap();
+                            } else {
+                                forget_permit(path, None);
+                            }
+                        }
+                    });
+                }
+            });
+            let kept: Seen = serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
+                .unwrap_or_else(|e| panic!("round {round}: torn file: {e}"));
+            assert!(
+                kept.denied && kept.permit.is_none(),
+                "round {round}: {kept:?}"
+            );
+            let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(left.is_empty(), "round {round}: temporary files left");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_owner_only_whatever_a_leftover_temporary_file_had() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, path) = file();
+        // A leftover with a wide mode at every name the next writes could take.
+        for n in 0..4 {
+            let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
+            std::fs::write(&tmp, "{}").unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o666)).unwrap();
+        }
+        record(&path, &[answers("permit")], "g1", Some(at(END))).unwrap();
+        record(&path, &[answers("deny")], "g1", Some(at(END))).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

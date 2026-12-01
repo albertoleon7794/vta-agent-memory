@@ -43,6 +43,7 @@ struct Setup {
     vta: FakeVta,
     agent: Arc<Agent<MemTransport>>,
     mcp: MemoryMcp,
+    clock: ManualClock,
 }
 
 /// What the person does on the phone when the request is first held.
@@ -77,7 +78,7 @@ fn setup_with(wait: Duration, phone: Phone) -> Setup {
         if phone == Phone::Wait {
             Arc::new(SystemClock) as Arc<dyn Clock>
         } else {
-            Arc::new(clock)
+            Arc::new(clock.clone())
         },
         AgentConfig::default(),
     );
@@ -110,6 +111,7 @@ fn setup_with(wait: Duration, phone: Phone) -> Setup {
         vta,
         agent,
         mcp,
+        clock,
     }
 }
 
@@ -885,4 +887,67 @@ async fn an_answers_on_permit_is_forgotten_when_its_grant_is_revoked_but_a_deny_
     call(&s, "Where do I like to sit?").await;
     forget_permit(&s.paths.answers, None);
     assert!(!room_hook(&s, true, "2026-11-30T12:00:00Z"));
+}
+
+#[tokio::test]
+async fn an_answers_on_permit_is_forgotten_once_the_session_no_longer_holds_its_grant() {
+    let s = setup();
+    approved(&s).await;
+    s.vta.set_directives(vec![directive(ANSWERS_ON, "permit")]);
+    call(&s, "Where do I like to sit?").await;
+    assert!(room_hook(&s, false, "2026-11-30T12:00:00Z"));
+    // The grant ends; the next call finds it no longer held.
+    s.clock.advance(Duration::from_secs(5 * 3600));
+    s.vta.set_directives(vec![]);
+    call(&s, "Where do I like to sit?").await;
+    assert!(
+        !room_hook(&s, false, "2026-11-30T12:00:00Z"),
+        "forgotten, not only lapsed"
+    );
+    let kept = std::fs::read_to_string(&s.paths.answers).unwrap();
+    assert!(!kept.contains("grantId"), "{kept}");
+}
+
+/// `serve` starting again holds no grant, so it forgets every permit and keeps a deny (B8).
+#[test]
+fn serve_forgets_an_answers_on_permit_when_it_starts_and_keeps_a_deny() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use vta_agent_memory::connect::hcp::answers::{Permit, Seen, path_beside};
+    for denied in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let answers = path_beside(&config);
+        let seen = Seen {
+            denied,
+            seen: true,
+            permit: (!denied).then(|| Permit {
+                grant_id: "urn:uuid:g".into(),
+                until: "2099-01-01T00:00:00.000Z".into(),
+            }),
+        };
+        std::fs::write(&answers, serde_json::to_string(&seen).unwrap()).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_vta-agent-memory"))
+            .arg("serve")
+            .env("VTA_AGENT_MEMORY_CONFIG", &config)
+            .env("HOME", dir.path())
+            .env("XDG_CACHE_HOME", dir.path().join("cache"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.as_mut().unwrap(),
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"test","version":"1"}}}}}}"#
+        )
+        .unwrap();
+        drop(child.stdin.take());
+        let _ = child.wait();
+        let after: Seen =
+            serde_json::from_str(&std::fs::read_to_string(&answers).unwrap()).unwrap();
+        assert_eq!(after.permit, None, "denied={denied}");
+        assert_eq!(after.denied, denied);
+        assert!(after.seen);
+    }
 }

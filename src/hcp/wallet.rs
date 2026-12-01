@@ -5,8 +5,10 @@
 //! token, and every view handed out ([`GrantView`]) carries a token count, never a token. Only the agent, building
 //! a query, reads one ([`Wallet::token_for`], crate-private).
 //!
-//! A grant is not used at or after its `expiresAt` (agent-connect plan D42): [`Wallet::token_for`] has no token for
-//! it then, and [`Wallet::purge_expired`] forgets it. A token is not presented at or after its own
+//! A grant is not used at or after its end, [`ends_at`] (agent-connect plan D42): [`Wallet::token_for`] has no token
+//! for it then, and [`Wallet::purge_expired`] forgets it. A temporary grant ends at its `expiresAt`. A grant with no
+//! `expiresAt` (persistent) is used as a temporary one: the agent never asks for persistence (D42) and keeps its
+//! tokens in memory only (Q12), so it ends [`PERSISTENT_GRANT_USE`] after its `issuedAt`, and the next use asks again. A token is not presented at or after its own
 //! `tokenExpiresAt`, which may come before the grant's end: while the grant is live and every token under it has
 //! expired, [`Wallet::token_for`] says so ([`TokenFor::Expired`]), and the host resubmits the grant request on its
 //! thread for a fresh token. The grant is kept.
@@ -21,7 +23,11 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 
-use super::wire::{Directive, Grant};
+use super::wire::{Directive, Grant, GrantType};
+
+/// How long the agent uses a grant that has no `expiresAt` (a persistent grant), from its `issuedAt`: HCP 6.1.3's
+/// temporary default. A persistent grant that does name an `expiresAt` ends at the earlier of the two.
+pub const PERSISTENT_GRANT_USE: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
 
 /// How many dropped tokens [`Wallet::contains_token`] still checks for (the oldest go first).
 pub const MAX_GUARDED_FORGOTTEN_TOKENS: usize = 1000;
@@ -112,9 +118,24 @@ fn parse(t: &str) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
-/// Whether `grant` has ended at `now`. A grant whose `expiresAt` does not parse is treated as ended.
+/// When the agent stops using `grant`: a temporary grant's `expiresAt`; for a persistent grant, or one with no
+/// `expiresAt`, at most [`PERSISTENT_GRANT_USE`] after its `issuedAt`. None (treated as ended) when a time it needs
+/// does not parse.
+pub fn ends_at(grant: &Grant) -> Option<DateTime<Utc>> {
+    let capped = || {
+        let held_for = chrono::Duration::from_std(PERSISTENT_GRANT_USE).ok()?;
+        parse(&grant.issued_at).map(|t| t + held_for)
+    };
+    match grant.expires_at.as_deref() {
+        Some(end) if grant.grant_type == GrantType::Temporary => parse(end),
+        Some(end) => Some(parse(end)?.min(capped()?)),
+        None => capped(),
+    }
+}
+
+/// Whether `grant` has ended at `now` ([`ends_at`]). A grant whose end does not parse is treated as ended.
 fn ended(grant: &Grant, now: DateTime<Utc>) -> bool {
-    parse(&grant.expires_at).is_none_or(|e| now >= e)
+    ends_at(grant).is_none_or(|e| now >= e)
 }
 
 impl Wallet {
@@ -283,7 +304,7 @@ impl Wallet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     const END: &str = "2026-11-30T16:00:00Z";
 
@@ -298,6 +319,61 @@ mod tests {
             "issuedAt": "2026-11-30T12:00:00Z", "expiresAt": expires_at, "status": "active"
         }))
         .unwrap()
+    }
+
+    fn grant_of(grant_type: &str, expires_at: Value) -> Grant {
+        let mut g = json!({
+            "grantId": "g1", "subject": { "id": "s" }, "authorizingPrincipal": { "id": "s" },
+            "client": { "id": "did:key:z6MkAgent" }, "access": [], "grantType": grant_type,
+            "issuedAt": "2026-11-30T12:00:00Z", "status": "active"
+        });
+        if !expires_at.is_null() || grant_type == "temporary" {
+            g["expiresAt"] = expires_at;
+        }
+        serde_json::from_value(g).unwrap()
+    }
+
+    #[test]
+    fn a_grant_with_no_expires_at_is_used_for_at_most_four_hours_from_its_issue() {
+        let cap = at("2026-11-30T16:00:00Z");
+        // Persistent, `expiresAt` null (HCP 6.1.4) or absent: four hours from `issuedAt`.
+        let null: Grant = serde_json::from_value(json!({
+            "grantId": "g1", "subject": { "id": "s" }, "authorizingPrincipal": { "id": "s" },
+            "client": { "id": "c" }, "access": [], "grantType": "persistent",
+            "issuedAt": "2026-11-30T12:00:00Z", "expiresAt": null, "status": "active"
+        }))
+        .unwrap();
+        assert_eq!(null.expires_at, None);
+        assert_eq!(ends_at(&null), Some(cap));
+        assert_eq!(ends_at(&grant_of("persistent", Value::Null)), Some(cap));
+        // A persistent grant that names an end: the earlier of the two.
+        assert_eq!(
+            ends_at(&grant_of("persistent", json!("2026-12-30T12:00:00Z"))),
+            Some(cap)
+        );
+        assert_eq!(
+            ends_at(&grant_of("persistent", json!("2026-11-30T13:00:00Z"))),
+            Some(at("2026-11-30T13:00:00Z"))
+        );
+        // A temporary grant with no end (the schema forbids it): four hours too, never unbounded.
+        assert_eq!(ends_at(&grant_of("temporary", Value::Null)), Some(cap));
+        // A temporary grant: its own `expiresAt`, whatever its length.
+        assert_eq!(
+            ends_at(&grant_of("temporary", json!("2026-11-30T20:00:00Z"))),
+            Some(at("2026-11-30T20:00:00Z"))
+        );
+        // An end that does not parse: ended.
+        assert_eq!(ends_at(&grant_of("persistent", json!("soon"))), None);
+
+        let mut w = Wallet::default();
+        w.add_token("th", null, "hcp_at_one".into(), END.into())
+            .unwrap();
+        assert!(
+            w.token_for("g1", at("2026-11-30T15:59:59Z")) == TokenFor::Token("hcp_at_one".into())
+        );
+        assert!(w.token_for("g1", cap) == TokenFor::None);
+        w.purge_expired(cap);
+        assert!(!w.has("g1"));
     }
 
     fn copy(use_until: &str) -> Copy {

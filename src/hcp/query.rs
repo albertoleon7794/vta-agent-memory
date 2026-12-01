@@ -5,7 +5,7 @@
 //! starts its own thread: it carries no `threadId`, and the answer threads on its `id`.
 //!
 //! Entries come back in the provider's order, never filtered, reordered or padded here. Each copy's `useUntil` is
-//! capped at the lesser of the response + [`MAX_USE_SECONDS`] and the grant's `expiresAt`, the response time being
+//! capped at the lesser of the response + [`MAX_USE_SECONDS`] and the grant's end ([`super::wallet::ends_at`]), the response time being
 //! the earlier of the provider's `respondedAt` and the agent's clock. On `hcp:invalidToken` the agent forgets the
 //! grant at once (hcp/grants/revoked "Independence"). An answer that arrives after the grant was forgotten (a
 //! revocation notice came in while the query was in flight) is dropped: [`QueryOutcome::NoGrant`] (HCP 6.2.2).
@@ -171,7 +171,7 @@ impl<T: HcpTransport> Agent<T> {
         let now = self.clock.now();
         let base = parse(&r.responded_at).map_or(now, |t| t.min(now));
         let mut cap = base + chrono::Duration::seconds(MAX_USE_SECONDS);
-        if let Some(expires_at) = parse(&grant.expires_at) {
+        if let Some(expires_at) = super::wallet::ends_at(&grant) {
             cap = cap.min(expires_at);
         }
         let entries: Vec<DisclosedEntry> = r

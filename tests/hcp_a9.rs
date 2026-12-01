@@ -742,8 +742,47 @@ async fn a_revoked_grants_token_is_hcp_invalid_token_and_the_client_forgets_the_
 async fn a_grant_is_not_used_at_its_expires_at_d42() {
     let s = setup();
     let (g, _) = granted(&s).await;
-    let ends = parse_time(&g.grant.expires_at);
+    let ends = parse_time(
+        g.grant
+            .expires_at
+            .as_deref()
+            .expect("a temporary grant's end"),
+    );
     s.clock.advance((ends - s.clock.now()).to_std().unwrap());
+    let before = s.vta.received().len();
+    assert!(matches!(
+        s.agent.query(&g.grant_id, &input()).await.unwrap(),
+        QueryOutcome::NoGrant { .. }
+    ));
+    assert_eq!(s.vta.received().len(), before, "nothing sent");
+    s.agent.purge_expired();
+    assert!(s.agent.grants().is_empty());
+}
+
+#[tokio::test]
+async fn a_persistent_grant_with_no_expires_at_is_used_as_a_temporary_one_d42() {
+    // The agent never asks for persistence (D42), but the person may elect it: the VTA then answers with
+    // `grantType` persistent and `expiresAt` null. The agent takes the grant, uses it, and stops using it 4 hours
+    // after its `issuedAt` (HCP 6.1.3's temporary default), as it would a temporary grant; the next use asks again.
+    let s = setup();
+    s.vta.set_persistent();
+    let (g, _) = granted(&s).await;
+    assert_eq!(g.grant.grant_type, GrantType::Persistent);
+    assert_eq!(g.grant.expires_at, None);
+    let issued = parse_time(&g.grant.issued_at);
+    let view = s.agent.grant(&g.grant_id).expect("held");
+    assert_eq!(
+        vta_agent_memory::hcp::wallet::ends_at(&view.grant),
+        Some(issued + chrono::Duration::hours(4))
+    );
+    let disclosed = entries_of(s.agent.query(&g.grant_id, &input()).await.unwrap());
+    assert!(!disclosed.entries.is_empty());
+    for e in &disclosed.entries {
+        assert!(parse_time(&e.use_until) <= issued + chrono::Duration::hours(4));
+    }
+    s.clock.advance(
+        std::time::Duration::from_secs(4 * 3600) - (s.clock.now() - issued).to_std().unwrap(),
+    );
     let before = s.vta.received().len();
     assert!(matches!(
         s.agent.query(&g.grant_id, &input()).await.unwrap(),

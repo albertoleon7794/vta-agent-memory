@@ -57,6 +57,9 @@ use vta_sdk::trust_task_sign::HolderKey;
 pub const HOLD_SECONDS: i64 = 300;
 /// A grant's lifetime.
 pub const GRANT_SECONDS: i64 = 4 * 3600;
+
+/// The fake's own end for a persistent grant (the wire says null): later than any test's clock.
+pub const PERSISTENT_END: &str = "9999-12-31T23:59:59Z";
 /// How long a disclosed copy may be used.
 pub const USE_SECONDS: i64 = 3600;
 /// A query's default and greatest number of entries.
@@ -215,6 +218,8 @@ struct State {
     last_reply: HashMap<String, String>,
     /// The person's directives, returned with every query's answer.
     directives: Vec<Value>,
+    /// While set, grants issued from now on are persistent: `grantType` `persistent`, `expiresAt` null.
+    persistent: bool,
 }
 
 /// One revocation notice of the push engine: minted once per grant, attempted until acknowledged.
@@ -331,6 +336,13 @@ impl FakeVta {
     /// Tokens minted from now on expire `seconds` after minting (or at the grant's end, if sooner).
     pub fn set_token_seconds(&self, seconds: i64) {
         self.lock().token_seconds = Some(seconds);
+    }
+
+    /// Grants issued from now on are persistent (`grantType` `persistent`, `expiresAt` null), as if the person had
+    /// elected persistence (D42 allows it as a separate act; the agent never asks for it). The fake keeps them live
+    /// until revoked; their tokens last 24 hours unless [`FakeVta::set_token_seconds`] says otherwise.
+    pub fn set_persistent(&self) {
+        self.lock().persistent = true;
     }
 
     /// Around each of the next requests' answers (one list per request, in order), does what the list says.
@@ -703,6 +715,7 @@ impl FakeVta {
             drop(s);
             return self.refuse(request, section, None);
         }
+        let issue_persistent = s.persistent;
         let grant_id = match hold.grant_id.clone() {
             Some(id) => id,
             None => {
@@ -714,7 +727,11 @@ impl FakeVta {
                     grant_id: id.clone(),
                     client: request.issuer.clone().unwrap_or_default(),
                     thread_id: thread.clone(),
-                    expires_at: timestamp(now + chrono::Duration::seconds(GRANT_SECONDS)),
+                    expires_at: if issue_persistent {
+                        PERSISTENT_END.to_string()
+                    } else {
+                        timestamp(now + chrono::Duration::seconds(GRANT_SECONDS))
+                    },
                     purposes: access_list(&request.payload, "purposes")
                         .filter_map(|p| p["code"].as_str().map(str::to_string))
                         .collect(),
@@ -741,6 +758,7 @@ impl FakeVta {
         s.tokens_minted += 1;
         let token = format!("hcp_at_fake_{}", s.tokens_minted);
         let token_seconds = s.token_seconds;
+        let persistent = s.persistent;
         let grant = s
             .grants
             .iter_mut()
@@ -749,6 +767,7 @@ impl FakeVta {
         let expires_at = grant.expires_at.clone();
         let token_expires_at = match token_seconds {
             Some(secs) => timestamp(now + chrono::Duration::seconds(secs)).min(expires_at.clone()),
+            None if persistent => timestamp(now + chrono::Duration::hours(24)),
             None => expires_at.clone(),
         };
         grant.tokens.push(token.clone());
@@ -759,7 +778,12 @@ impl FakeVta {
         p["accessToken"] = json!(token);
         p["tokenExpiresAt"] = json!(token_expires_at);
         p["grant"]["grantId"] = json!(grant_id);
-        p["grant"]["expiresAt"] = json!(expires_at);
+        if persistent {
+            p["grant"]["grantType"] = json!("persistent");
+            p["grant"]["expiresAt"] = Value::Null;
+        } else {
+            p["grant"]["expiresAt"] = json!(expires_at);
+        }
         p["grant"]["access"] = request.payload["access"].clone();
         self.reply(request, response)
     }

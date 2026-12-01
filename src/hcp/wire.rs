@@ -227,7 +227,10 @@ pub struct Grant {
     pub access: Vec<AccessDetail>,
     pub grant_type: GrantType,
     pub issued_at: String,
-    pub expires_at: String,
+    /// The grant's end. Null for a persistent grant (HCP 6.1.4, 6.1.5), which the agent never asks for (D42) but
+    /// may be given; taken as null when absent. How long the agent uses such a grant: [`super::wallet::ends_at`].
+    #[serde(default)]
+    pub expires_at: Option<String>,
     pub status: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,

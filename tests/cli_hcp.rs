@@ -575,7 +575,9 @@ fn run(config: &std::path::Path, args: &[&str]) -> std::process::Output {
         .args(args)
         .env("VTA_AGENT_MEMORY_CONFIG", config)
         // Owner locks live in the user's cache directory: this test's own. A runtime directory changes nothing.
-        .env("XDG_CACHE_HOME", cache_dir(config))
+        // On macOS that is `$HOME/Library/Caches`, which ignores `XDG_CACHE_HOME`, so the home is this test's too.
+        .env("HOME", home_dir(config))
+        .env("XDG_CACHE_HOME", config.with_file_name("cache"))
         .env("XDG_RUNTIME_DIR", config.with_file_name("run"))
         .output()
         .unwrap()
@@ -583,8 +585,17 @@ fn run(config: &std::path::Path, args: &[&str]) -> std::process::Output {
 
 const VTA: &str = "did:webvh:QmScid:vta.example";
 
+fn home_dir(config: &std::path::Path) -> std::path::PathBuf {
+    config.with_file_name("home")
+}
+
+/// The cache directory the binary sees under [`run`]'s environment, where `dirs::cache_dir` looks on this platform.
 fn cache_dir(config: &std::path::Path) -> std::path::PathBuf {
-    config.with_file_name("cache")
+    if cfg!(target_os = "macos") {
+        home_dir(config).join("Library").join("Caches")
+    } else {
+        config.with_file_name("cache")
+    }
 }
 
 #[test]

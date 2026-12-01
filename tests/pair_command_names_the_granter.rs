@@ -11,12 +11,18 @@ fn pair_command() -> String {
 #[test]
 fn the_pair_command_passes_the_granter_did() {
     let text = pair_command();
-    assert!(text.contains("--granter-did"), "/pair never passes --granter-did");
+    assert!(
+        text.contains("--granter-did"),
+        "/pair never passes --granter-did"
+    );
 }
 
 #[test]
 fn the_pair_command_says_what_a_missing_granter_costs() {
-    let text = pair_command().split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = pair_command()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
         text.contains("introduction is refused") || text.contains("introduction will be refused"),
         "/pair does not say that without the granter Keyring's introduction is refused"

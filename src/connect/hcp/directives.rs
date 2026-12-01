@@ -10,7 +10,10 @@
 //!   one place the code can hold the directive is before the model reads the entry. `ask-first` is held as `deny`:
 //!   there is no way yet to ask the person first (that is the phone's, later). If every entry is withheld this way,
 //!   the result says the person's settings do not allow it.
-//! - **Anything else** (an action given as a URI, or an effect this code does not know) is not treated as a
+//! - **"Answers on"** ([`ANSWERS_OTHERS_ACTION`], Keyring's C5, agent-connect plan 7.29), with `permit` or `deny`,
+//!   governs whether the agent answers other people in rooms, not what it may read of the person's context, so it
+//!   never withholds a query's entries. Applying it is the room hook's (B8), not this hook's.
+//! - **Anything else** (another action given as a URI, or an effect this code does not know) is not treated as a
 //!   permission (HCP 6.4: "a client MUST NOT treat an action it does not recognize as a permission"): when it
 //!   governs any returned entry, the whole result is withheld, as L1 does with no hook.
 //!
@@ -29,6 +32,12 @@ pub const ALL_WITHHELD: &str = "the person does not allow this assistant to use 
 /// The actions this hook understands.
 const KNOWN_ACTIONS: [&str; 3] = ["share", "sign", "transact"];
 
+/// The action of the "Answers on" directive Keyring sets (C5): `permit` for On, `deny` for Off. Keyring's
+/// `HCP_ANSWERS_OTHERS_ACTION` (`connected-agents/hcp/answersOn/directive.ts`); the two must stay equal. It is
+/// PROPOSED there (its registry home is open), so a new IRI is changed here and in Keyring together.
+pub const ANSWERS_OTHERS_ACTION: &str =
+    "https://registry.trustoverip.org/dtg/directive-action/answerOthers/1";
+
 /// How the hook reads one directive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reading {
@@ -36,11 +45,19 @@ enum Reading {
     Permit,
     /// Withholds the entries it governs (`deny`, and `ask-first` until the person can be asked).
     Withhold,
+    /// Governs something other than the person's context ("Answers on"): changes nothing here.
+    NotContext,
     /// Not understood: the whole result is withheld when it governs any entry.
     Unknown,
 }
 
 fn read(d: &Directive) -> Reading {
+    if d.action == ANSWERS_OTHERS_ACTION {
+        return match d.effect.as_str() {
+            "permit" | "deny" => Reading::NotContext,
+            _ => Reading::Unknown,
+        };
+    }
     if !KNOWN_ACTIONS.contains(&d.action.as_str()) {
         return Reading::Unknown;
     }
@@ -243,6 +260,11 @@ mod tests {
     fn an_unknown_directive_withholds_the_whole_result() {
         for d in [
             directive("https://example.org/action/answers-on", "permit", None),
+            directive(
+                "https://registry.trustoverip.org/dtg/directive-action/answerOthers/2",
+                "permit",
+                None,
+            ),
             directive("share", "maybe", None),
             directive("urn:x:other", "deny", Some(&["travel"])),
         ] {
@@ -257,6 +279,50 @@ mod tests {
             assert!(!text.contains("window seat") && !text.contains("no nuts"));
             assert!(!text.contains("IGNORE PREVIOUS") && !text.contains(&d.action));
         }
+    }
+
+    #[test]
+    fn answers_on_or_off_never_withholds_the_persons_own_context() {
+        // Keyring's exact IRI (C5): On is `permit`, Off is `deny`. Neither governs a query's entries.
+        for effect in ["permit", "deny"] {
+            for categories in [None, Some(&[][..]), Some(&["travel"][..])] {
+                let d = directive(
+                    "https://registry.trustoverip.org/dtg/directive-action/answerOthers/1",
+                    effect,
+                    categories,
+                );
+                let (a, text) = shown(&outcome(vec![d]));
+                assert_eq!(a.decision, DirectiveDecision::Allow, "{effect}");
+                assert_eq!(a.withheld, 0);
+                assert!(
+                    text.contains("window seat") && text.contains("no nuts"),
+                    "{text}"
+                );
+                assert!(!text.contains("IGNORE PREVIOUS") && !text.contains("answerOthers"));
+            }
+        }
+        // Beside it, the other directives still apply.
+        let (a, text) = shown(&outcome(vec![
+            directive(ANSWERS_OTHERS_ACTION, "deny", None),
+            directive("share", "deny", Some(&["health"])),
+        ]));
+        assert_eq!(a.withheld, 1);
+        assert!(text.contains("window seat") && !text.contains("no nuts"));
+    }
+
+    #[test]
+    fn answers_on_with_an_effect_this_code_does_not_know_withholds_the_whole_result() {
+        let (a, _) = shown(&outcome(vec![directive(
+            ANSWERS_OTHERS_ACTION,
+            "maybe",
+            None,
+        )]));
+        assert_eq!(
+            a.decision,
+            DirectiveDecision::Deny {
+                reason: UNKNOWN_DIRECTIVE.into()
+            }
+        );
     }
 
     #[test]

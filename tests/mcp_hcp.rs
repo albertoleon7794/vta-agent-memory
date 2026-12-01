@@ -292,6 +292,31 @@ async fn a_directive_the_code_understands_is_applied_and_never_shown() {
     assert!(!out.contains("IGNORE PREVIOUS"), "{out}");
 }
 
+/// Keyring's "Answers on" (C5) sets this directive, `permit` for On and `deny` for Off, with the exact IRI of
+/// Keyring's `HCP_ANSWERS_OTHERS_ACTION`. It governs answering other people in rooms, never the owner's own query.
+#[tokio::test]
+async fn answers_on_or_off_never_withholds_the_owners_own_query() {
+    let s = setup();
+    approved(&s).await;
+    for effect in ["permit", "deny"] {
+        s.vta.set_directives(vec![directive(
+            "https://registry.trustoverip.org/dtg/directive-action/answerOthers/1",
+            effect,
+        )]);
+        let out = call(&s, "Where do I like to sit?").await;
+        let answered = reply(&out);
+        assert_eq!(answered["status"], "answered", "{effect}: {out}");
+        assert_eq!(
+            answered["result"]["entries"][0]["text"], "Prefers a window seat",
+            "{effect}: {out}"
+        );
+        assert!(
+            !out.contains("IGNORE PREVIOUS") && !out.contains("answerOthers"),
+            "{out}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_unknown_directive_keeps_the_result_withheld() {
     let s = setup();

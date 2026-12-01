@@ -42,6 +42,12 @@ pub fn base(type_uri: &str) -> &str {
     type_uri.split_once('#').map_or(type_uri, |(b, _)| b)
 }
 
+/// The URI without its fragment and its version: `…/hcp/grants/revoked/0.2#response` → `…/hcp/grants/revoked`.
+pub fn family(type_uri: &str) -> &str {
+    let b = base(type_uri);
+    b.rsplit_once('/').map_or(b, |(family, _version)| family)
+}
+
 /// Whether `type_uri` is an answer (`#response`) rather than a request or a push.
 pub fn is_response(type_uri: &str) -> bool {
     type_uri.ends_with("#response")

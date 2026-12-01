@@ -7,13 +7,28 @@
 //! [`super::query`], [`super::notice`].
 //!
 //! Something must run [`Agent::serve`] (or [`Agent::pump`]) while the agent exchanges documents: it reads the
-//! transport, hands each reply to the request waiting for it, and (`serve`) handles each notice.
+//! transport, hands each reply to the request waiting for it, and (`serve`) handles each notice. When the transport
+//! is gone, both close the [`Correlator`]: every request in flight fails at once as gone, and so does every later
+//! one. An agent is bound to its transport for life; after a transport failure the host builds a new agent.
+//!
+//! **A reply is the first document on the request's thread that passes every check** ([`ReplyChecker::check`]),
+//! not the first to arrive. A candidate that fails (a replay, a re-delivered earlier answer, a forgery) is logged
+//! and discarded, and the wait goes on until [`AgentConfig::reply_timeout`]. One exception: an **unsigned**
+//! pipeline `trust-task-error` passes the checks (the receiving pipeline sends those without a proof), but anyone
+//! could have sent it, claiming to be the provider. It must not pre-empt a signed answer, so it is kept and returned
+//! only if no signed reply arrives by the deadline. The cost: a genuine pipeline error surfaces after the reply
+//! timeout rather than at once.
+//!
+//! **Housekeeping is the host's.** [`Agent::purge_expired`] drops expired copies, ended grants, and old revocation
+//! tombstones and grant threads. [`Agent::query`] runs it before each query; a host that keeps an agent idle for long
+//! should call it on a timer too.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 use vta_sdk::trust_task_sign::HolderKey;
@@ -25,6 +40,14 @@ use super::notice::{MemNoticeLog, NoticeLog, OnConsentGranted, OnRevoked, SeenCo
 use super::reply::{DEFAULT_CLOCK_SKEW, ReplyChecker, ReplyError};
 use super::transport::{HcpTransport, TransportError};
 use super::wallet::{GrantView, Wallet};
+
+/// How many pushes [`Agent::serve`] holds while one is handled; past that, one more is dropped and logged (the VTA
+/// re-sends an unacknowledged revocation notice).
+pub const MAX_QUEUED_PUSHES: usize = 256;
+
+/// How long a grant request's thread (and the payload a resubmission sends again) is kept after it was opened: a
+/// temporary grant lasts at most 24 hours, so a day and an hour covers every resubmission that could get a token.
+pub const GRANT_THREAD_RETENTION: Duration = Duration::from_secs(25 * 3600);
 
 /// How long the agent waits, and how much clock difference it allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,11 +133,11 @@ pub struct Agent<T> {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) checker: ReplyChecker,
     pub(crate) config: AgentConfig,
-    /// Each grant request's payload, by thread: a resubmission sends it again, unchanged.
-    pub(crate) grant_threads: Mutex<HashMap<String, Value>>,
-    /// Every grant a revocation notice named, for the agent's life: an answer under one is refused here.
-    pub(crate) revoked_grants: Mutex<HashSet<String>>,
-    /// The grants held, their tokens and the copies disclosed under them. In memory only.
+    /// Each grant request's payload, by thread, with when it was opened: a resubmission sends it again, unchanged.
+    /// Kept [`GRANT_THREAD_RETENTION`].
+    pub(crate) grant_threads: Mutex<HashMap<String, (Value, DateTime<Utc>)>>,
+    /// The grants held, their tokens, the copies disclosed under them, and the grants a revocation notice named
+    /// (refused if answered later). In memory only.
     pub(crate) wallet: Mutex<Wallet>,
     /// The revocation notices processed (in memory unless [`Agent::with_notice_log`] gave another).
     pub(crate) notice_log: Arc<dyn NoticeLog>,
@@ -152,7 +175,6 @@ impl<T: HcpTransport> Agent<T> {
             checker,
             config,
             grant_threads: Mutex::default(),
-            revoked_grants: Mutex::default(),
             wallet: Mutex::default(),
             notice_log: Arc::new(MemNoticeLog::default()),
             on_revoked: None,
@@ -188,14 +210,21 @@ impl<T: HcpTransport> Agent<T> {
 
     /// Reads the transport until it is gone, as [`Agent::pump`], and handles each push with [`Agent::on_push`].
     ///
-    /// The pump's push handler cannot await, so pushes go through a channel to a loop beside it that handles them
-    /// in order of arrival. The pump keeps routing replies meanwhile, so a request in flight is answered while a
-    /// notice is handled. Once the transport is gone, the pushes already read are still handled before this
-    /// returns.
+    /// The pump's push handler cannot await, so pushes go through a channel (at most [`MAX_QUEUED_PUSHES`]; one
+    /// more is dropped and logged) to a loop beside it that handles them in order of arrival. The pump keeps routing
+    /// replies meanwhile, so a request in flight is answered while a notice is handled. Once the transport is gone,
+    /// the correlator is closed (requests in flight fail as gone), and the pushes already read are still handled
+    /// before this returns.
     pub async fn serve(&self, idle: Duration) -> TransportError {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Received>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Received>(MAX_QUEUED_PUSHES);
         let pumping = self.pump(idle, move |push| {
-            let _ = tx.send(push);
+            if let Err(e) = tx.try_send(push) {
+                let type_uri = match &e {
+                    tokio::sync::mpsc::error::TrySendError::Full(p)
+                    | tokio::sync::mpsc::error::TrySendError::Closed(p) => p.doc.type_uri.clone(),
+                };
+                tracing::warn!(type_uri, "HCP: dropped a push: too many wait to be handled");
+            }
         });
         let handling = async {
             while let Some(push) = rx.recv().await {
@@ -209,18 +238,25 @@ impl<T: HcpTransport> Agent<T> {
         gone
     }
 
-    /// Reads the transport until it is gone, handing replies to their requests and pushes to `on_push`. See
-    /// [`correlate::pump`].
+    /// Reads the transport until it is gone, handing replies to their requests and pushes to `on_push`
+    /// ([`correlate::pump`]). Then closes the correlator: every request in flight, and every later one, fails as
+    /// gone at once rather than at its reply timeout.
     pub async fn pump<F>(&self, idle: Duration, on_push: F) -> TransportError
     where
         F: FnMut(Received) + Send,
     {
-        correlate::pump(&*self.transport, &self.correlator, idle, on_push).await
+        let gone = correlate::pump(&*self.transport, &self.correlator, idle, on_push).await;
+        self.correlator.close(gone.message());
+        gone
     }
 
-    /// Sends a request of `type_uri` carrying `payload` on `thread` and returns its reply, once the reply has
-    /// passed every check ([`ReplyChecker::check`]). With no `thread`, the request starts its own: it carries no
-    /// `threadId`, and the reply must thread on its `id`.
+    /// Sends a request of `type_uri` carrying `payload` on `thread` and returns its reply: the first document on
+    /// the thread that passes every check ([`ReplyChecker::check`]); see the module docs, which also say when an
+    /// unsigned pipeline error is returned. With no `thread`, the request starts its own: it carries no `threadId`,
+    /// and the reply must thread on its `id`.
+    ///
+    /// With no reply by the deadline: the unsigned pipeline error if one came, else the last candidate's failed
+    /// check ([`AgentError::Reply`]) if any came, else [`ExchangeError::Timeout`].
     pub(crate) async fn exchange(
         &self,
         type_uri: &str,
@@ -238,17 +274,50 @@ impl<T: HcpTransport> Agent<T> {
         )?;
         let signed = document::sign(doc, &self.key).await?;
         let thread = signed.thread().to_string();
-        let reply = correlate::exchange(
-            &*self.transport,
-            &self.correlator,
-            &signed,
-            self.config.reply_timeout,
-        )
-        .await?;
-        self.checker
-            .check(&reply, &thread, Some(issued_at), self.clock.now())
-            .await?;
-        Ok(reply)
+        let mut pending = self.correlator.expect(&signed.doc)?;
+        self.transport
+            .send(signed.text.as_bytes())
+            .await
+            .map_err(ExchangeError::from)?;
+        let deadline = tokio::time::Instant::now() + self.config.reply_timeout;
+        let mut unsigned_error: Option<Received> = None;
+        let mut last_refused: Option<ReplyError> = None;
+        loop {
+            let candidate = match pending.next_until(deadline).await {
+                Ok(candidate) => candidate,
+                Err(ExchangeError::Timeout) => {
+                    return match (unsigned_error, last_refused) {
+                        (Some(error), _) => Ok(error),
+                        (None, Some(refused)) => Err(AgentError::Reply(refused)),
+                        (None, None) => Err(ExchangeError::Timeout.into()),
+                    };
+                }
+                Err(gone) => return Err(gone.into()),
+            };
+            match self
+                .checker
+                .check(&candidate, &thread, Some(issued_at), self.clock.now())
+                .await
+            {
+                Ok(()) if candidate.doc.proof.is_none() => {
+                    tracing::info!(
+                        thread_id = %thread,
+                        "HCP: an unsigned pipeline error on the thread; kept, and used only if no signed reply comes"
+                    );
+                    unsigned_error.get_or_insert(candidate);
+                }
+                Ok(()) => return Ok(candidate),
+                Err(refused) => {
+                    tracing::info!(
+                        error = %refused,
+                        thread_id = %thread,
+                        type_uri = %candidate.doc.type_uri,
+                        "HCP: discarded a document on the thread that failed its checks; still waiting"
+                    );
+                    last_refused = Some(refused);
+                }
+            }
+        }
     }
 }
 
@@ -288,9 +357,20 @@ impl<T> Agent<T> {
         Self::lock(&self.wallet).forget(grant_id)
     }
 
-    /// Drops copies whose `useUntil` has passed and grants that have ended. Returns how many copies were dropped.
+    /// Drops copies whose `useUntil` has passed, grants that have ended, revocation tombstones past
+    /// [`super::wallet::REVOKED_RETENTION`], and grant threads past [`GRANT_THREAD_RETENTION`]. Returns how many copies
+    /// were dropped. The host's job (see the module docs); [`Agent::query`] also runs it.
     pub fn purge_expired(&self) -> usize {
-        Self::lock(&self.wallet).purge_expired(self.clock.now())
+        let now = self.clock.now();
+        self.prune_grant_threads(now);
+        Self::lock(&self.wallet).purge_expired(now)
+    }
+
+    /// Forgets grant threads opened more than [`GRANT_THREAD_RETENTION`] before `now`.
+    pub(crate) fn prune_grant_threads(&self, now: DateTime<Utc>) {
+        let retention =
+            chrono::Duration::from_std(GRANT_THREAD_RETENTION).unwrap_or(chrono::Duration::MAX);
+        Self::lock(&self.grant_threads).retain(|_, (_, opened)| now - *opened < retention);
     }
 
     /// Whether `text` contains a token the agent holds, or one of the last it dropped. Every model-facing result

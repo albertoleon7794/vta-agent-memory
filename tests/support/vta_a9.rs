@@ -22,6 +22,13 @@
 //!   once), to the VID the grant was issued to. It is delivered only by an acknowledgement: a `#response` on the
 //!   notice's thread, from that VID, to the VTA. On delivery the fake records §17's `revocation.notified` event.
 //!
+//! Test modes, beyond the transcript:
+//! - [`FakeVta::set_token_seconds`]: tokens that expire before their grant (`tokenExpiresAt` = the lesser of now +
+//!   that and the grant's end); the fake then answers an expired token `hcp:invalidToken`.
+//! - [`FakeVta::inject`]: for each of the next requests, documents sent on its thread before the real answer (a
+//!   replay of the thread's last answer, an unsigned pipeline error claiming to be the VTA), or the answer dropped.
+//! - [`FakeVta::disconnect`]: the transport to an agent goes away.
+//!
 //! Another agent reaches the same fake over its own pair ([`FakeVta::connect`], or [`FakeVta::connect_for`] to
 //! push to a VID before it has sent anything).
 //!
@@ -30,7 +37,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -140,6 +147,19 @@ struct Hold {
     grant_id: Option<String>,
 }
 
+/// What the fake does around one request's answer ([`FakeVta::inject`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inject {
+    /// Before the answer, re-send the last answer sent on the request's thread, byte for byte (a mediator
+    /// re-delivering it, or a replay).
+    ReplayLast,
+    /// Before the answer, send an unsigned `trust-task-error` `proofInvalid` on the thread, claiming the VTA as its
+    /// issuer: anyone could send it.
+    UnsignedError,
+    /// Do not send the answer (it is still computed: an approved grant still mints its token).
+    Drop,
+}
+
 /// A grant as the fake keeps it.
 #[derive(Debug, Clone)]
 pub struct FakeGrant {
@@ -152,6 +172,8 @@ pub struct FakeGrant {
     pub revoked: bool,
     /// Every token minted under the grant, oldest first.
     pub tokens: Vec<String>,
+    /// Each token's `tokenExpiresAt`, in the same order.
+    pub token_expires: Vec<String>,
 }
 
 /// One request the fake answered.
@@ -185,6 +207,12 @@ struct State {
     audit: Vec<Value>,
     /// While set, the next query's answer is computed at once but sent only when this is notified.
     hold_next_query: Option<Arc<tokio::sync::Notify>>,
+    /// How long a token lasts, when shorter than its grant.
+    token_seconds: Option<i64>,
+    /// What to do around each of the next requests' answers, in order.
+    inject: VecDeque<Vec<Inject>>,
+    /// The last answer sent on each thread, as sent.
+    last_reply: HashMap<String, String>,
 }
 
 /// One revocation notice of the push engine: minted once per grant, attempted until acknowledged.
@@ -291,6 +319,29 @@ impl FakeVta {
     /// Replaces the next step's hint (the transcript's is `{"retryAfter": 5}`).
     pub fn set_hint(&self, hint: Value) {
         self.lock().hint = Some(hint);
+    }
+
+    /// Tokens minted from now on expire `seconds` after minting (or at the grant's end, if sooner).
+    pub fn set_token_seconds(&self, seconds: i64) {
+        self.lock().token_seconds = Some(seconds);
+    }
+
+    /// Around each of the next requests' answers (one list per request, in order), does what the list says.
+    pub fn inject(&self, per_request: &[&[Inject]]) {
+        self.lock()
+            .inject
+            .extend(per_request.iter().map(|i| i.to_vec()));
+    }
+
+    /// Closes the fake's end of the pair to the agent `vid`: its transport is gone.
+    pub fn disconnect(&self, vid: &str) {
+        let end = self
+            .lock()
+            .ends
+            .get(vid)
+            .cloned()
+            .expect("a pair to that VID");
+        end.close();
     }
 
     /// Keyring's revoke: every token under the grant stops working.
@@ -519,6 +570,35 @@ impl FakeVta {
                         self.lock().ends.insert(issuer.clone(), end.clone());
                     }
                     let reply = self.answer(&text).await;
+                    let thread = doc.thread_id.clone().unwrap_or_else(|| doc.id.clone());
+                    let (injected, last) = {
+                        let mut s = self.lock();
+                        let injected = s.inject.pop_front().unwrap_or_default();
+                        let last = s.last_reply.insert(thread.clone(), reply.clone());
+                        (injected, last)
+                    };
+                    for i in &injected {
+                        let extra = match i {
+                            Inject::ReplayLast => last.clone(),
+                            Inject::UnsignedError => Some(
+                                serde_json::to_string(&self.envelope(
+                                    &doc,
+                                    uris::TRUST_TASK_ERROR,
+                                    json!({ "code": "proofInvalid", "retryable": false, "message": "forged" }),
+                                ))
+                                .expect("JSON"),
+                            ),
+                            Inject::Drop => None,
+                        };
+                        if let Some(extra) = extra
+                            && end.send(extra.as_bytes()).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    if injected.contains(&Inject::Drop) {
+                        continue;
+                    }
                     let gate = if uris::base(&doc.type_uri) == uris::ENTRIES_QUERY {
                         self.lock().hold_next_query.take()
                     } else {
@@ -636,6 +716,7 @@ impl FakeVta {
                         .collect(),
                     revoked: false,
                     tokens: Vec::new(),
+                    token_expires: Vec::new(),
                 });
                 id
             }
@@ -652,18 +733,24 @@ impl FakeVta {
         }
         s.tokens_minted += 1;
         let token = format!("hcp_at_fake_{}", s.tokens_minted);
+        let token_seconds = s.token_seconds;
         let grant = s
             .grants
             .iter_mut()
             .find(|g| g.grant_id == grant_id)
             .expect("the grant");
-        grant.tokens.push(token.clone());
         let expires_at = grant.expires_at.clone();
+        let token_expires_at = match token_seconds {
+            Some(secs) => timestamp(now + chrono::Duration::seconds(secs)).min(expires_at.clone()),
+            None => expires_at.clone(),
+        };
+        grant.tokens.push(token.clone());
+        grant.token_expires.push(token_expires_at.clone());
         drop(s);
         let mut response = self.template(4, uris::GRANTS_REQUEST_RESPONSE, 0);
         let p = &mut response["payload"];
         p["accessToken"] = json!(token);
-        p["tokenExpiresAt"] = json!(expires_at);
+        p["tokenExpiresAt"] = json!(token_expires_at);
         p["grant"]["grantId"] = json!(grant_id);
         p["grant"]["expiresAt"] = json!(expires_at);
         p["grant"]["access"] = request.payload["access"].clone();
@@ -691,7 +778,12 @@ impl FakeVta {
         if request.issuer.as_deref() != Some(grant.client.as_str()) {
             return self.refuse(request, 6, None);
         }
-        if grant.revoked || grant.expires_at <= timestamp(now) {
+        let token_expired = grant
+            .tokens
+            .iter()
+            .zip(&grant.token_expires)
+            .any(|(t, e)| t == token && *e <= timestamp(now));
+        if grant.revoked || grant.expires_at <= timestamp(now) || token_expired {
             return self.refuse(request, 13, Some(0)); // the owner's dead token
         }
         if !grant

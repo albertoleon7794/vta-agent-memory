@@ -6,7 +6,15 @@
 //! a query, reads one ([`Wallet::token_for`], crate-private).
 //!
 //! A grant is not used at or after its `expiresAt` (agent-connect plan D42): [`Wallet::token_for`] has no token for
-//! it then, and [`Wallet::purge_expired`] forgets it.
+//! it then, and [`Wallet::purge_expired`] forgets it. A token is not presented at or after its own
+//! `tokenExpiresAt`, which may come before the grant's end: while the grant is live and every token under it has
+//! expired, [`Wallet::token_for`] says so ([`TokenFor::Expired`]), and the host resubmits the grant request on its
+//! thread for a fresh token. The grant is kept.
+//!
+//! **Revocation is atomic with the tokens.** A revocation notice marks its grant revoked and forgets it in one step
+//! ([`Wallet::revoke`]), and a grant answer is refused or stored in one step ([`Wallet::add_token`]), both under the
+//! one lock the agent holds the wallet in. So an answer racing a notice is either stored and then forgotten, or
+//! refused: never stored after the notice. A tombstone is kept [`REVOKED_RETENTION`].
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -17,6 +25,28 @@ use super::wire::{Directive, Grant};
 
 /// How many dropped tokens [`Wallet::contains_token`] still checks for (the oldest go first).
 pub const MAX_GUARDED_FORGOTTEN_TOKENS: usize = 1000;
+
+/// How long a revoked grant's tombstone is kept. A temporary grant lasts at most 24 hours, so a grant answer
+/// arriving more than a day after its revocation carries a grant that has ended anyway (and is never used).
+pub const REVOKED_RETENTION: std::time::Duration = std::time::Duration::from_secs(25 * 3600);
+
+/// At most this many revocation tombstones are kept (the oldest go first).
+pub const MAX_REVOKED_TOMBSTONES: usize = 10_000;
+
+/// What [`Wallet::token_for`] found.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum TokenFor {
+    /// The newest token whose `tokenExpiresAt` has not passed.
+    Token(String),
+    /// The grant is live, but every token under it has expired: resubmit on `thread_id` for a fresh one.
+    Expired { thread_id: String },
+    /// Not held, or ended.
+    None,
+}
+
+/// A grant answer refused because a revocation notice named the grant first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Revoked;
 
 /// A copy of one disclosed entry, as the agent keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,8 +80,8 @@ struct Held {
     thread_id: String,
     grant: Grant,
     token_expires_at: String,
-    /// Every token issued under the grant, oldest first. All stay valid until the grant ends.
-    tokens: Vec<String>,
+    /// Every token issued under the grant, oldest first, with its `tokenExpiresAt`.
+    tokens: Vec<(String, String)>,
     copies: Vec<Copy>,
     directives: Vec<Directive>,
 }
@@ -62,6 +92,8 @@ pub struct Wallet {
     held: HashMap<String, Held>,
     /// Tokens of grants the agent forgot, kept only so [`Wallet::contains_token`] still recognises one.
     forgotten: VecDeque<String>,
+    /// Grants a revocation notice named, with when: an answer under one is refused. Oldest first.
+    revoked: VecDeque<(String, DateTime<Utc>)>,
 }
 
 impl fmt::Debug for Wallet {
@@ -69,6 +101,7 @@ impl fmt::Debug for Wallet {
         f.debug_struct("Wallet")
             .field("grants", &self.held.keys().collect::<Vec<_>>())
             .field("tokens", &"<redacted>")
+            .field("revoked", &self.revoked.len())
             .finish()
     }
 }
@@ -86,14 +119,18 @@ fn ended(grant: &Grant, now: DateTime<Utc>) -> bool {
 
 impl Wallet {
     /// Records a token issued under `grant` (a first grant answer, or a resubmission's new token). Returns how
-    /// many tokens are now held under it.
+    /// many tokens are now held under it, or [`Revoked`] (and stores nothing) when a revocation notice named the
+    /// grant first.
     pub fn add_token(
         &mut self,
         thread_id: &str,
         grant: Grant,
         token: String,
         token_expires_at: String,
-    ) -> usize {
+    ) -> Result<usize, Revoked> {
+        if self.is_revoked(&grant.grant_id) {
+            return Err(Revoked);
+        }
         let held = self
             .held
             .entry(grant.grant_id.clone())
@@ -106,24 +143,61 @@ impl Wallet {
                 directives: Vec::new(),
             });
         held.grant = grant;
-        held.token_expires_at = token_expires_at;
-        if !held.tokens.contains(&token) {
-            held.tokens.push(token);
+        held.token_expires_at = token_expires_at.clone();
+        if !held.tokens.iter().any(|(t, _)| *t == token) {
+            held.tokens.push((token, token_expires_at));
         }
-        held.tokens.len()
+        Ok(held.tokens.len())
     }
 
     pub fn has(&self, grant_id: &str) -> bool {
         self.held.contains_key(grant_id)
     }
 
-    /// The token presented under `grant_id`: the newest. None when the grant is not held or has ended at `now`.
-    pub(crate) fn token_for(&self, grant_id: &str, now: DateTime<Utc>) -> Option<String> {
-        let held = self.held.get(grant_id)?;
-        if ended(&held.grant, now) {
-            return None;
+    /// Whether a revocation notice named `grant_id` (within [`REVOKED_RETENTION`]).
+    pub fn is_revoked(&self, grant_id: &str) -> bool {
+        self.revoked.iter().any(|(id, _)| id == grant_id)
+    }
+
+    /// A revocation notice named `grant_id`, at `now`: marks it revoked (a later answer under it is refused) and
+    /// forgets it, in one step. Returns whether the grant was held.
+    pub fn revoke(&mut self, grant_id: &str, now: DateTime<Utc>) -> bool {
+        if !self.is_revoked(grant_id) {
+            self.revoked.push_back((grant_id.to_string(), now));
         }
-        held.tokens.last().cloned()
+        self.prune_revoked(now);
+        self.forget(grant_id)
+    }
+
+    fn prune_revoked(&mut self, now: DateTime<Utc>) {
+        let retention =
+            chrono::Duration::from_std(REVOKED_RETENTION).unwrap_or(chrono::Duration::MAX);
+        self.revoked.retain(|(_, at)| now - *at < retention);
+        while self.revoked.len() > MAX_REVOKED_TOMBSTONES {
+            self.revoked.pop_front();
+        }
+    }
+
+    /// The token to present under `grant_id` at `now`: the newest whose `tokenExpiresAt` has not passed. See
+    /// [`TokenFor`]. A `tokenExpiresAt` that does not parse is treated as passed.
+    pub(crate) fn token_for(&self, grant_id: &str, now: DateTime<Utc>) -> TokenFor {
+        let Some(held) = self.held.get(grant_id) else {
+            return TokenFor::None;
+        };
+        if ended(&held.grant, now) {
+            return TokenFor::None;
+        }
+        match held
+            .tokens
+            .iter()
+            .rev()
+            .find(|(_, expires_at)| parse(expires_at).is_some_and(|e| now < e))
+        {
+            Some((token, _)) => TokenFor::Token(token.clone()),
+            None => TokenFor::Expired {
+                thread_id: held.thread_id.clone(),
+            },
+        }
     }
 
     /// Keeps `copies` disclosed under `grant_id`, and the `directives` the same answer carried. Nothing is kept
@@ -141,16 +215,18 @@ impl Wallet {
         let Some(held) = self.held.remove(grant_id) else {
             return false;
         };
-        self.forgotten.extend(held.tokens);
+        self.forgotten
+            .extend(held.tokens.into_iter().map(|(t, _)| t));
         while self.forgotten.len() > MAX_GUARDED_FORGOTTEN_TOKENS {
             self.forgotten.pop_front();
         }
         true
     }
 
-    /// Drops every copy whose `useUntil` has passed (HCP 7.6), and forgets every grant that has ended (D42).
-    /// Returns how many copies were dropped.
+    /// Drops every copy whose `useUntil` has passed (HCP 7.6), forgets every grant that has ended (D42), and drops
+    /// tombstones past [`REVOKED_RETENTION`]. Returns how many copies were dropped.
     pub fn purge_expired(&mut self, now: DateTime<Utc>) -> usize {
+        self.prune_revoked(now);
         let ended_grants: Vec<String> = self
             .held
             .iter()
@@ -178,7 +254,7 @@ impl Wallet {
     pub fn contains_token(&self, text: &str) -> bool {
         self.held
             .values()
-            .flat_map(|h| h.tokens.iter())
+            .flat_map(|h| h.tokens.iter().map(|(t, _)| t))
             .chain(self.forgotten.iter())
             .any(|t| !t.is_empty() && text.contains(t.as_str()))
     }
@@ -209,6 +285,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const END: &str = "2026-11-30T16:00:00Z";
+
     fn at(t: &str) -> DateTime<Utc> {
         parse(t).unwrap()
     }
@@ -238,16 +316,16 @@ mod tests {
         let mut w = Wallet::default();
         let g = grant("g1", "2026-11-30T16:00:00Z");
         assert_eq!(
-            w.add_token("th", g.clone(), "hcp_at_one".into(), "e".into()),
-            1
+            w.add_token("th", g.clone(), "hcp_at_one".into(), END.into()),
+            Ok(1)
         );
         assert_eq!(
-            w.add_token("th", g.clone(), "hcp_at_two".into(), "e".into()),
-            2
+            w.add_token("th", g.clone(), "hcp_at_two".into(), END.into()),
+            Ok(2)
         );
-        assert_eq!(w.add_token("th", g, "hcp_at_two".into(), "e".into()), 2);
+        assert_eq!(w.add_token("th", g, "hcp_at_two".into(), END.into()), Ok(2));
         let now = at("2026-11-30T12:00:00Z");
-        assert_eq!(w.token_for("g1", now).as_deref(), Some("hcp_at_two"));
+        assert!(w.token_for("g1", now) == TokenFor::Token("hcp_at_two".into()));
         let shown = format!("{w:?} {:?} {:?}", w.view("g1"), w.list());
         assert!(!shown.contains("hcp_at_"), "{shown}");
         assert_eq!(w.view("g1").unwrap().token_count, 2);
@@ -260,10 +338,14 @@ mod tests {
             "th",
             grant("g1", "2026-11-30T16:00:00Z"),
             "hcp_at_one".into(),
-            "e".into(),
-        );
-        assert!(w.token_for("g1", at("2026-11-30T15:59:59Z")).is_some());
-        assert!(w.token_for("g1", at("2026-11-30T16:00:00Z")).is_none());
+            END.into(),
+        )
+        .unwrap();
+        assert!(matches!(
+            w.token_for("g1", at("2026-11-30T15:59:59Z")),
+            TokenFor::Token(_)
+        ));
+        assert!(w.token_for("g1", at("2026-11-30T16:00:00Z")) == TokenFor::None);
         assert!(w.has("g1"), "still held until purged");
         w.purge_expired(at("2026-11-30T16:00:00Z"));
         assert!(!w.has("g1"));
@@ -277,8 +359,9 @@ mod tests {
             "th",
             grant("g1", "2026-11-30T16:00:00Z"),
             "hcp_at_one".into(),
-            "e".into(),
-        );
+            END.into(),
+        )
+        .unwrap();
         w.add_copies("g1", vec![copy("2026-11-30T13:00:00Z")], Vec::new());
         assert!(w.forget("g1"));
         assert!(!w.forget("g1"));
@@ -298,8 +381,9 @@ mod tests {
                 "th",
                 grant(&id, "2026-11-30T16:00:00Z"),
                 format!("hcp_at_[{i}]"),
-                "e".into(),
-            );
+                END.into(),
+            )
+            .unwrap();
             w.forget(&id);
         }
         assert!(!w.contains_token("hcp_at_[0]"));
@@ -314,8 +398,9 @@ mod tests {
             "th",
             grant("g1", "2026-11-30T16:00:00Z"),
             "hcp_at_one".into(),
-            "e".into(),
-        );
+            END.into(),
+        )
+        .unwrap();
         w.add_copies(
             "g1",
             vec![copy("2026-11-30T13:00:00Z"), copy("2026-11-30T14:00:00Z")],
@@ -323,5 +408,129 @@ mod tests {
         );
         assert_eq!(w.purge_expired(at("2026-11-30T13:00:00Z")), 1);
         assert_eq!(w.view("g1").unwrap().copies.len(), 1);
+    }
+
+    #[test]
+    fn a_token_is_not_presented_past_its_token_expires_at_while_the_grant_is_kept() {
+        let mut w = Wallet::default();
+        let g = grant("g1", END);
+        w.add_token(
+            "th",
+            g.clone(),
+            "hcp_at_one".into(),
+            "2026-11-30T12:10:00Z".into(),
+        )
+        .unwrap();
+        let t = |w: &Wallet, when: &str| w.token_for("g1", at(when));
+        assert!(t(&w, "2026-11-30T12:09:59Z") == TokenFor::Token("hcp_at_one".into()));
+        assert!(
+            t(&w, "2026-11-30T12:10:00Z")
+                == TokenFor::Expired {
+                    thread_id: "th".into()
+                }
+        );
+        w.purge_expired(at("2026-11-30T12:10:00Z"));
+        assert!(w.has("g1"), "the grant is live: kept for a resubmission");
+        // A resubmission's fresh token is presented; an older live one is not preferred over it.
+        w.add_token(
+            "th",
+            g.clone(),
+            "hcp_at_two".into(),
+            "2026-11-30T12:20:00Z".into(),
+        )
+        .unwrap();
+        assert!(t(&w, "2026-11-30T12:15:00Z") == TokenFor::Token("hcp_at_two".into()));
+        // A token expiry that does not parse is treated as passed.
+        w.add_token("th", g, "hcp_at_three".into(), "soon".into())
+            .unwrap();
+        assert!(t(&w, "2026-11-30T12:15:00Z") == TokenFor::Token("hcp_at_two".into()));
+        // At the grant's end there is nothing to resubmit for.
+        assert!(t(&w, END) == TokenFor::None);
+    }
+
+    #[test]
+    fn a_revoked_grant_is_forgotten_and_an_answer_under_it_refused_until_the_tombstone_is_pruned() {
+        let mut w = Wallet::default();
+        let now = at("2026-11-30T12:00:00Z");
+        w.add_token("th", grant("g1", END), "hcp_at_one".into(), END.into())
+            .unwrap();
+        assert!(w.revoke("g1", now));
+        assert!(!w.has("g1") && w.is_revoked("g1"));
+        assert!(w.contains_token("hcp_at_one"), "still guarded");
+        assert_eq!(
+            w.add_token("th", grant("g1", END), "hcp_at_two".into(), END.into()),
+            Err(Revoked)
+        );
+        assert!(!w.has("g1"));
+        assert!(
+            !w.contains_token("hcp_at_two"),
+            "the refused token was never stored"
+        );
+        // A notice for a grant never held still leaves a tombstone.
+        assert!(!w.revoke("g2", now));
+        assert!(w.is_revoked("g2"));
+        let later = now + chrono::Duration::from_std(REVOKED_RETENTION).unwrap();
+        w.purge_expired(later);
+        assert!(!w.is_revoked("g1") && !w.is_revoked("g2"));
+    }
+
+    #[test]
+    fn revocation_tombstones_are_capped_oldest_first() {
+        let mut w = Wallet::default();
+        let now = at("2026-11-30T12:00:00Z");
+        for i in 0..=MAX_REVOKED_TOMBSTONES {
+            w.revoke(&format!("g{i}"), now);
+        }
+        assert!(!w.is_revoked("g0"));
+        assert!(w.is_revoked("g1"));
+        assert!(w.is_revoked(&format!("g{MAX_REVOKED_TOMBSTONES}")));
+    }
+
+    /// The notice and the answer race on two threads, many times over. Whatever the order, a grant a notice named
+    /// is never held afterwards: the answer is either refused, or stored and then forgotten by the notice.
+    #[test]
+    fn a_grant_answer_racing_its_revocation_notice_is_never_held_after_both() {
+        use std::sync::{Arc, Barrier, Mutex};
+        let now = at("2026-11-30T12:00:00Z");
+        let (mut refused, mut forgotten) = (0, 0);
+        for i in 0..300 {
+            let wallet = Arc::new(Mutex::new(Wallet::default()));
+            let id = format!("g{i}");
+            let barrier = Arc::new(Barrier::new(2));
+            let answer = {
+                let (wallet, barrier, id) = (wallet.clone(), barrier.clone(), id.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    wallet.lock().unwrap().add_token(
+                        "th",
+                        grant(&id, END),
+                        format!("hcp_at_{id}"),
+                        END.into(),
+                    )
+                })
+            };
+            let notice = {
+                let (wallet, barrier, id) = (wallet.clone(), barrier.clone(), id.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    wallet.lock().unwrap().revoke(&id, now)
+                })
+            };
+            let stored = answer.join().unwrap();
+            let was_held = notice.join().unwrap();
+            let w = wallet.lock().unwrap();
+            assert!(!w.has(&id), "iteration {i}: a revoked grant is held");
+            match stored {
+                Err(Revoked) => refused += 1,
+                Ok(_) => {
+                    assert!(
+                        was_held,
+                        "iteration {i}: stored but the notice did not forget it"
+                    );
+                    forgotten += 1;
+                }
+            }
+        }
+        assert_eq!(refused + forgotten, 300);
     }
 }

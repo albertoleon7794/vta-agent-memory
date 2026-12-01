@@ -123,11 +123,21 @@ pub fn unsigned(
     })
 }
 
-/// A signed document: as sent ([`Signed::text`], the bytes the proof covers) and as read back.
-#[derive(Debug, Clone, PartialEq)]
+/// A signed document: as sent ([`Signed::text`], the bytes the proof covers) and as read back. Its `Debug` shows the
+/// envelope with any access token redacted, and only the text's length.
+#[derive(Clone, PartialEq)]
 pub struct Signed {
     pub doc: TrustTaskDoc,
     pub text: String,
+}
+
+impl std::fmt::Debug for Signed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Signed")
+            .field("doc", &self.doc)
+            .field("text_len", &self.text.len())
+            .finish()
+    }
 }
 
 impl Signed {

@@ -10,13 +10,17 @@
 //!   keeps every member it does not name in `extra`, so nothing a newer VTA adds is lost on a round trip.
 //! - A query answer's entry is a [`Disclosure`] or a whole [`Entry`], tried in that order (the schema's `anyOf`).
 //!
-//! An access token is a bearer credential: no `Debug` here prints one.
+//! An access token is a bearer credential: no `Debug` here prints one. A [`TrustTaskDoc`]'s `Debug` shows its payload
+//! with every `accessToken` member replaced by its digest ([`super::results::redact_tokens`]), and an error reading a
+//! payload never quotes a token it carries.
 
 use std::fmt;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use super::results::redact_tokens;
 
 /// Why a document or payload could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,8 +44,9 @@ impl fmt::Display for WireError {
 
 impl std::error::Error for WireError {}
 
-/// A Trust Task document: the envelope, with its payload as `P` (raw JSON until its type is known).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A Trust Task document: the envelope, with its payload as `P` (raw JSON until its type is known). Its `Debug`
+/// redacts tokens (see the module docs).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrustTaskDoc<P = Value> {
     pub id: String,
@@ -66,6 +71,54 @@ pub struct TrustTaskDoc<P = Value> {
     pub extra: Map<String, Value>,
 }
 
+impl<P: Serialize> fmt::Debug for TrustTaskDoc<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = |v: Result<Value, serde_json::Error>| {
+            v.map_or_else(
+                |_| Value::String("<not JSON>".to_string()),
+                |v| redact_tokens(&v),
+            )
+        };
+        f.debug_struct("TrustTaskDoc")
+            .field("id", &self.id)
+            .field("type_uri", &self.type_uri)
+            .field("issuer", &self.issuer)
+            .field("recipient", &self.recipient)
+            .field("issued_at", &self.issued_at)
+            .field("thread_id", &self.thread_id)
+            .field("parent_thread_id", &self.parent_thread_id)
+            .field("payload", &redacted(serde_json::to_value(&self.payload)))
+            .field("proof", &self.proof.is_some())
+            .field("extra", &redact_tokens(&Value::Object(self.extra.clone())))
+            .finish()
+    }
+}
+
+/// Every string `accessToken` member of `value`, at any depth.
+fn access_tokens(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Array(a) => a.iter().for_each(|v| access_tokens(v, out)),
+        Value::Object(o) => {
+            for (k, v) in o {
+                match v {
+                    Value::String(t) if k == "accessToken" && !t.is_empty() => out.push(t.clone()),
+                    _ => access_tokens(v, out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `why` with every token `value` carries replaced: serde's message can quote a value it could not read.
+fn without_tokens(why: String, value: &Value) -> String {
+    let mut tokens = Vec::new();
+    access_tokens(value, &mut tokens);
+    tokens
+        .iter()
+        .fold(why, |why, t| why.replace(t.as_str(), "<redacted>"))
+}
+
 impl TrustTaskDoc<Value> {
     /// Reads a document from its JSON text.
     pub fn from_json(text: &str) -> Result<Self, WireError> {
@@ -81,7 +134,7 @@ impl TrustTaskDoc<Value> {
             });
         }
         serde_json::from_value(self.payload.clone())
-            .map_err(|e| WireError::Malformed(e.to_string()))
+            .map_err(|e| WireError::Malformed(without_tokens(e.to_string(), &self.payload)))
     }
 }
 

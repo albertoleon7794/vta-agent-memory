@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vta_agent_memory::hcp::agent::{Agent, AgentConfig, AgentError};
 use vta_agent_memory::hcp::clock::{Clock, ManualClock};
-use vta_agent_memory::hcp::correlate::exchange;
+use vta_agent_memory::hcp::correlate::{ExchangeError, exchange};
 use vta_agent_memory::hcp::document::{self, sign};
 use vta_agent_memory::hcp::grant::{GRANT_REVOKED, GrantOutcome, Granted, Held};
 use vta_agent_memory::hcp::match_number::match_number;
@@ -32,7 +32,7 @@ use vta_sdk::did_key::generate_did_key;
 use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 use vta_sdk::trust_task_sign::HolderKey;
 
-use vta_a9::{FakeVta, HOLD_SECONDS, OTHER_PURPOSE, PURPOSE, a9_ask, read_a9};
+use vta_a9::{FakeVta, HOLD_SECONDS, Inject, OTHER_PURPOSE, PURPOSE, a9_ask, read_a9};
 
 const REVOKED: &str = uris::GRANTS_REVOKED;
 
@@ -469,11 +469,24 @@ async fn an_invalid_retry_after_hint_is_waited_as_the_default() {
 async fn a_grant_answer_after_its_revocation_notice_is_refused_and_its_token_not_used() {
     let s = setup();
     let (g, _) = granted(&s).await;
-    s.agent.grant_was_revoked(&g.grant_id);
+    assert!(s.agent.grant_was_revoked(&g.grant_id));
     let outcome = s.agent.resubmit(&g.thread_id).await.unwrap();
     assert!(
         matches!(&outcome, GrantOutcome::Refused { code, .. } if code == GRANT_REVOKED),
         "{outcome:?}"
+    );
+    // The fake minted a second token for the resubmission; the wallet never took it.
+    let minted = s.vta.grants()[0].tokens.clone();
+    assert_eq!(minted.len(), 2);
+    assert!(s.agent.grant(&g.grant_id).is_none());
+    assert!(s.agent.grants().is_empty());
+    assert!(
+        s.agent.contains_token(&minted[0]),
+        "the forgotten token is still guarded"
+    );
+    assert!(
+        !s.agent.contains_token(&minted[1]),
+        "the refused token was never stored"
     );
 }
 
@@ -599,9 +612,10 @@ async fn query_the_default_cap_is_5_max_entries_above_20_is_cut_to_20_never_padd
     s.clock.advance(Duration::from_secs(4 * 3600 - 600));
     let late = entries_of(s.agent.query(&g.grant_id, &input()).await.unwrap());
     assert_eq!(late.entries[0].use_until, s.vta.grants()[0].expires_at);
-    // Every copy is kept with its capped useUntil, the purpose and the retrieval.
+    // Every copy is kept with its capped useUntil, the purpose and the retrieval, until its useUntil passes: the
+    // late query purged the earlier answers' copies, an hour or less long, before it was sent.
     let view = s.agent.grant(&g.grant_id).unwrap();
-    assert_eq!(view.copies.len(), 5 + 20 + 2 + 2);
+    assert_eq!(view.copies.len(), 2);
     assert_eq!(
         view.copies.last().unwrap().use_until,
         late.entries[1].use_until
@@ -1259,4 +1273,179 @@ async fn a_consent_notice_is_reported_once_per_digest_never_answered_and_changes
     assert_eq!(*s.consents.lock().unwrap(), vec![digest.to_string()]);
     assert!(s.agent.grant(&g.grant_id).is_some());
     assert!(s.revoked.lock().unwrap().is_empty());
+}
+
+// ---- Review fixes (l1-06) -------------------------------------------------------------------------------------------
+
+/// The seconds from the start at which each grant request reached the fake.
+fn sent_at(s: &Setup) -> Vec<i64> {
+    s.vta
+        .received()
+        .iter()
+        .filter(|x| x.request.type_uri == uris::GRANTS_REQUEST)
+        .map(|x| (parse_time(x.request.issued_at.as_deref().unwrap()) - start()).num_seconds())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_replayed_answer_and_an_unsigned_pipeline_error_on_the_thread_during_a_hold_do_not_end_it_the_real_reply_does()
+ {
+    let s = setup();
+    let (outcome, holds) = request(&s, |h, vta, _| {
+        match h.attempt {
+            // Before the second submission's next step: the first next step again, and a forged error.
+            1 => vta.inject(&[&[Inject::ReplayLast, Inject::UnsignedError]]),
+            // Before the grant: the same again.
+            2 => {
+                vta.approve(&h.thread_id);
+                vta.inject(&[&[Inject::ReplayLast, Inject::UnsignedError]]);
+            }
+            _ => {}
+        }
+    })
+    .await;
+    match outcome {
+        Ok(GrantOutcome::Granted(g)) => assert_eq!(g.token_count, 1),
+        other => panic!("expected the grant, got {other:?}"),
+    }
+    // The replay did not count as the second hold's answer: the second hold is the fake's own next step.
+    assert_eq!(holds.lock().unwrap().len(), 2);
+    assert_eq!(sent_at(&s), [0, 5, 10]);
+}
+
+#[tokio::test]
+async fn an_unsigned_pipeline_error_alone_is_the_answer_only_once_no_signed_reply_came_by_the_deadline()
+ {
+    let reply_timeout = Duration::from_millis(300);
+    let s = setup_with(AgentConfig {
+        reply_timeout,
+        ..AgentConfig::default()
+    });
+    s.vta.inject(&[&[Inject::UnsignedError, Inject::Drop]]);
+    let began = std::time::Instant::now();
+    let (outcome, _) = request(&s, |_, _, _| {}).await;
+    assert!(
+        matches!(&outcome, Ok(GrantOutcome::Refused { code, .. }) if code == "proofInvalid"),
+        "{outcome:?}"
+    );
+    assert!(
+        began.elapsed() >= reply_timeout,
+        "it waited for a signed reply"
+    );
+}
+
+#[tokio::test]
+async fn a_submission_that_times_out_is_sent_again_after_the_last_retry_after() {
+    let s = setup_with(AgentConfig {
+        reply_timeout: Duration::from_millis(200),
+        ..AgentConfig::default()
+    });
+    let (outcome, _) = request(&s, |h, vta, _| {
+        if h.attempt == 1 {
+            vta.approve(&h.thread_id);
+            vta.inject(&[&[Inject::Drop]]);
+        }
+    })
+    .await;
+    match outcome {
+        Ok(GrantOutcome::Granted(g)) => assert_eq!(g.token_count, 1),
+        other => panic!("expected the grant, got {other:?}"),
+    }
+    // 0: held; 5: answered with the grant, but the answer was lost; 10: sent again, granted.
+    assert_eq!(sent_at(&s), [0, 5, 10]);
+}
+
+#[tokio::test]
+async fn a_hold_whose_every_submission_times_out_ends_at_the_hold_limit_with_the_timeout() {
+    let s = setup_with(AgentConfig {
+        reply_timeout: Duration::from_millis(100),
+        max_hold: Duration::from_secs(20),
+        ..AgentConfig::default()
+    });
+    let drop_one: &[Inject] = &[Inject::Drop];
+    s.vta.inject(&[drop_one; 10]);
+    let (outcome, holds) = request(&s, |_, _, _| {}).await;
+    assert_eq!(
+        outcome,
+        Err(AgentError::Exchange(ExchangeError::Timeout)),
+        "{outcome:?}"
+    );
+    assert!(holds.lock().unwrap().is_empty());
+    assert_eq!(sent_at(&s), [0, 5, 10, 15]);
+    assert_eq!(s.clock.now() - start(), chrono::Duration::seconds(20));
+}
+
+#[tokio::test]
+async fn a_token_past_its_token_expires_at_is_not_presented_the_host_resubmits_for_a_fresh_one() {
+    let s = setup();
+    s.vta.set_token_seconds(600);
+    let (g, _) = granted(&s).await;
+    assert_eq!(
+        parse_time(&g.token_expires_at) - s.clock.now(),
+        chrono::Duration::seconds(600)
+    );
+    entries_of(s.agent.query(&g.grant_id, &input()).await.unwrap());
+    s.clock.advance(Duration::from_secs(600));
+    let queries = |s: &Setup| {
+        s.vta
+            .received()
+            .iter()
+            .filter(|x| x.request.type_uri == uris::ENTRIES_QUERY)
+            .count()
+    };
+    let before = queries(&s);
+    let outcome = s.agent.query(&g.grant_id, &input()).await.unwrap();
+    assert_eq!(
+        outcome,
+        QueryOutcome::TokenExpired {
+            grant_id: g.grant_id.clone(),
+            thread_id: g.thread_id.clone(),
+        }
+    );
+    assert_eq!(queries(&s), before, "the expired token was not sent");
+    assert!(s.agent.grant(&g.grant_id).is_some(), "the grant is kept");
+    let fresh = match s.agent.resubmit(&outcome_thread(&outcome)).await.unwrap() {
+        GrantOutcome::Granted(fresh) => fresh,
+        other => panic!("expected a fresh token, got {other:?}"),
+    };
+    assert_eq!(fresh.token_count, 2);
+    entries_of(s.agent.query(&g.grant_id, &input()).await.unwrap());
+}
+
+fn outcome_thread(outcome: &QueryOutcome) -> String {
+    match outcome {
+        QueryOutcome::TokenExpired { thread_id, .. } => thread_id.clone(),
+        other => panic!("expected TokenExpired, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_request_in_flight_fails_as_gone_at_once_when_the_transport_goes() {
+    let s = setup();
+    let (g, _) = granted(&s).await;
+    s.vta.inject(&[&[Inject::Drop]]);
+    let before = s.vta.received().len();
+    let resubmitting = {
+        let agent = s.agent.clone();
+        let thread = g.thread_id.clone();
+        tokio::spawn(async move { agent.resubmit(&thread).await })
+    };
+    while s.vta.received().len() == before {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    s.vta.disconnect(s.agent.vid());
+    // Far sooner than the 30 s reply timeout.
+    let outcome = tokio::time::timeout(Duration::from_secs(5), resubmitting)
+        .await
+        .expect("the request failed at once")
+        .unwrap();
+    assert!(
+        matches!(outcome, Err(AgentError::Exchange(ExchangeError::Gone(_)))),
+        "{outcome:?}"
+    );
+    assert_eq!(s.agent.correlator().waiting(), 0);
+    assert!(matches!(
+        s.agent.query(&g.grant_id, &input()).await,
+        Err(AgentError::Exchange(ExchangeError::Gone(_)))
+    ));
 }

@@ -13,6 +13,7 @@
 use std::time::Duration;
 
 use super::agent::{Agent, AgentError};
+use super::correlate::ExchangeError;
 use super::document;
 use super::match_number::match_number;
 use super::transport::HcpTransport;
@@ -85,7 +86,9 @@ impl<T: HcpTransport> Agent<T> {
         let payload = serde_json::to_value(ask)
             .map_err(|e| AgentError::Protocol(format!("the grant request: {e}")))?;
         let thread_id = document::new_id()?;
-        Self::lock(&self.grant_threads).insert(thread_id.clone(), payload);
+        let now = self.clock.now();
+        self.prune_grant_threads(now);
+        Self::lock(&self.grant_threads).insert(thread_id.clone(), (payload, now));
         Ok(GrantThread {
             match_number: match_number(&thread_id, self.vid()),
             thread_id,
@@ -96,6 +99,11 @@ impl<T: HcpTransport> Agent<T> {
     /// `retryAfter` (counted from its arrival), and never past [`max_hold`](super::agent::AgentConfig::max_hold)
     /// from the start, it resubmits. `on_held` is told of each hold before the wait.
     ///
+    /// A submission that gets no reply in time ([`ExchangeError::Timeout`]), or finds another request of the host's
+    /// already waiting on the thread ([`ExchangeError::Busy`], a concurrent [`Agent::resubmit`]), does not end the
+    /// hold: it is tried again after the last hold's `retryAfter` (or [`DEFAULT_RETRY_AFTER`]) while the hold limit
+    /// has not passed. At the limit, the last hold is returned, or the error if there was none.
+    ///
     /// Ends with the grant, a refusal, or [`GrantOutcome::Held`] once the hold limit has passed.
     pub async fn hold_through(
         &self,
@@ -105,7 +113,10 @@ impl<T: HcpTransport> Agent<T> {
         let started = self.clock.now();
         let limit =
             chrono::Duration::from_std(self.config.max_hold).unwrap_or(chrono::Duration::MAX);
-        let mut outcome = self.resubmit(thread_id).await?;
+        let mut last_held: Option<GrantOutcome> = None;
+        let mut outcome = self
+            .submit_within(thread_id, started, limit, &mut last_held)
+            .await?;
         let mut attempt = 1;
         while let GrantOutcome::Held { retry_after, .. } = outcome {
             let held_at = self.clock.now();
@@ -127,10 +138,48 @@ impl<T: HcpTransport> Agent<T> {
             if self.clock.now() - started >= limit {
                 return Ok(outcome);
             }
-            outcome = self.resubmit(thread_id).await?;
+            last_held = Some(outcome);
+            outcome = self
+                .submit_within(thread_id, started, limit, &mut last_held)
+                .await?;
             attempt += 1;
         }
         Ok(outcome)
+    }
+
+    /// One submission of a hold, tried again after a timeout or a busy thread while the hold limit has not passed
+    /// (see [`Agent::hold_through`]).
+    async fn submit_within(
+        &self,
+        thread_id: &str,
+        started: chrono::DateTime<chrono::Utc>,
+        limit: chrono::Duration,
+        last_held: &mut Option<GrantOutcome>,
+    ) -> Result<GrantOutcome, AgentError> {
+        loop {
+            let err = match self.resubmit(thread_id).await {
+                Err(AgentError::Exchange(
+                    e @ (ExchangeError::Timeout | ExchangeError::Busy { .. }),
+                )) => e,
+                other => return other,
+            };
+            let retry_after = match last_held {
+                Some(GrantOutcome::Held { retry_after, .. }) => *retry_after,
+                _ => DEFAULT_RETRY_AFTER,
+            };
+            let now = self.clock.now();
+            let until = (now + chrono::Duration::seconds(retry_after.into())).min(started + limit);
+            if now - started >= limit || until <= now {
+                return last_held.take().ok_or(AgentError::Exchange(err));
+            }
+            tracing::info!(error = %err, thread_id, "HCP: a grant submission got no answer; trying again");
+            if let Ok(wait) = (until - now).to_std() {
+                self.clock.sleep(wait).await;
+            }
+            if self.clock.now() - started >= limit {
+                return last_held.take().ok_or(AgentError::Exchange(err));
+            }
+        }
     }
 
     /// Sends the request on `thread_id` once more: a new document, on the thread, with the payload first sent.
@@ -139,7 +188,7 @@ impl<T: HcpTransport> Agent<T> {
     pub async fn resubmit(&self, thread_id: &str) -> Result<GrantOutcome, AgentError> {
         let payload = Self::lock(&self.grant_threads)
             .get(thread_id)
-            .cloned()
+            .map(|(payload, _)| payload.clone())
             .ok_or_else(|| AgentError::UnknownThread(thread_id.to_string()))?;
         let reply = self
             .exchange(uris::GRANTS_REQUEST, payload, Some(thread_id))
@@ -147,10 +196,11 @@ impl<T: HcpTransport> Agent<T> {
         self.grant_outcome(thread_id, &reply.doc)
     }
 
-    /// Records that a revocation notice named `grant_id`: an answer granting it, arriving later, is refused here
-    /// with [`GRANT_REVOKED`] and its token never used. The notice handler calls this.
-    pub fn grant_was_revoked(&self, grant_id: &str) {
-        Self::lock(&self.revoked_grants).insert(grant_id.to_string());
+    /// Records that a revocation notice named `grant_id`, and forgets the grant, in one step under the wallet's
+    /// lock: an answer granting it, arriving later, is refused here with [`GRANT_REVOKED`] and its token never
+    /// stored. The notice handler calls this. Returns whether the grant was held.
+    pub fn grant_was_revoked(&self, grant_id: &str) -> bool {
+        Self::lock(&self.wallet).revoke(grant_id, self.clock.now())
     }
 
     /// What a checked reply to a grant request means.
@@ -197,24 +247,25 @@ impl<T: HcpTransport> Agent<T> {
                         "the grant names another client".to_string(),
                     ));
                 }
-                if Self::lock(&self.revoked_grants).contains(&response.grant.grant_id) {
-                    return Ok(GrantOutcome::Refused {
-                        thread_id,
-                        code: GRANT_REVOKED.to_string(),
-                        message: "The grant was revoked before its answer arrived.".to_string(),
-                    });
-                }
                 let GrantResponse {
                     access_token,
                     token_expires_at,
                     grant,
                 } = response;
-                let token_count = Self::lock(&self.wallet).add_token(
+                // Refused or stored in one step: a notice handled meanwhile cannot slip between the two.
+                let stored = Self::lock(&self.wallet).add_token(
                     &thread_id,
                     grant.clone(),
                     access_token,
                     token_expires_at.clone(),
                 );
+                let Ok(token_count) = stored else {
+                    return Ok(GrantOutcome::Refused {
+                        thread_id,
+                        code: GRANT_REVOKED.to_string(),
+                        message: "The grant was revoked before its answer arrived.".to_string(),
+                    });
+                };
                 Ok(GrantOutcome::Granted(Box::new(Granted {
                     thread_id,
                     grant_id: grant.grant_id.clone(),
@@ -322,11 +373,13 @@ mod tests {
             a.grant_outcome("t", &answer),
             Ok(GrantOutcome::Granted(_))
         ));
-        a.grant_was_revoked("urn:uuid:g1");
+        assert!(a.grant_was_revoked("urn:uuid:g1"));
+        assert!(a.grant("urn:uuid:g1").is_none());
         assert!(matches!(
             a.grant_outcome("t", &answer),
             Ok(GrantOutcome::Refused { code, .. }) if code == GRANT_REVOKED
         ));
+        assert!(a.grant("urn:uuid:g1").is_none(), "its token was not stored");
     }
 
     #[test]

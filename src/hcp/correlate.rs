@@ -4,16 +4,22 @@
 //! previous run never collected. So "the first document that arrives is the reply" is wrong, and the matching is
 //! ours, not the transport's:
 //!
-//! - A request waits on its **thread**: its `threadId`, else its own `id` (a thread's first document). A reply
-//!   matches when its `threadId` is a thread something waits on. The thread is kept across resubmissions and
-//!   across a rebuilt transport, so a request in flight survives both. VTI's demo agent sends its first grant
-//!   request with a `threadId` other than its `id`; the reply threads on the `threadId`.
+//! - A request waits on its **thread**: its `threadId`, else its own `id` (a thread's first document). A document
+//!   is a **candidate** reply when its `threadId` is a thread something waits on. The thread is kept across
+//!   resubmissions. VTI's demo agent sends its first grant request with a `threadId` other than its `id`; the reply
+//!   threads on the `threadId`.
+//! - A waiting request receives **every** candidate on its thread until it stops waiting, not only the first: a
+//!   re-delivered or replayed document, or a forged one, can arrive on the thread before the real reply, and must
+//!   not use up the wait. The caller checks each candidate and keeps waiting past one that fails
+//!   ([`super::agent`] does). At most [`MAX_QUEUED_CANDIDATES`] wait unread; beyond that one is dropped and logged.
 //! - A document no request waits for is dropped, with a log line. That is a stale reply flushed on connect, a
 //!   late one whose request gave up, or one with no thread.
-//! - A push (`hcp/grants/revoked`, `task-consent/granted`) is never a reply: it goes to the push handler, whatever
-//!   its thread.
-//! - The transport failing means it is gone: [`pump`] returns, and the owner rebuilds the transport, or closes the
-//!   [`Correlator`] so every waiter learns it is gone.
+//! - A push (`hcp/grants/revoked`, `task-consent/granted`, any version) is never a reply: it goes to the push
+//!   handler, whatever its thread.
+//! - The transport failing means it is gone: [`pump`] returns. [`super::agent::Agent`] then closes its
+//!   [`Correlator`], so every waiting request fails at once as gone; a request in flight does **not** survive the
+//!   transport, and a new agent (with a new transport) asks again. (L1 keeps no state across agents: a grant
+//!   request's thread and payload live in the agent, so a new agent opens a new request.)
 //!
 //! Nothing here checks a document's proof, sender, freshness or schema; the caller checks a reply before using it.
 
@@ -22,24 +28,40 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 use super::document::{Signed, thread_of};
 use super::transport::{HcpTransport, TransportError};
 use super::uris;
 use super::wire::TrustTaskDoc;
 
+/// How many candidate replies may wait unread for one request; past that, one more is dropped and logged.
+pub const MAX_QUEUED_CANDIDATES: usize = 16;
+
 /// A document as it arrived: its text (what a proof is verified over) and its parsed envelope.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Its `Debug` shows the envelope with any access token redacted, and only the text's length: the text may carry a
+/// token.
+#[derive(Clone, PartialEq)]
 pub struct Received {
     pub doc: TrustTaskDoc,
     pub text: String,
 }
 
+impl fmt::Debug for Received {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Received")
+            .field("doc", &self.doc)
+            .field("text_len", &self.text.len())
+            .finish()
+    }
+}
+
 /// What [`Correlator::route`] did with a document.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Routed {
-    /// It was the reply on `thread`, and went to the request waiting there.
+    /// A candidate reply on `thread`, handed to the request waiting there (which checks it).
     Delivered { thread: String },
     /// A push, for the push handler.
     Push(Box<Received>),
@@ -90,18 +112,19 @@ impl From<TransportError> for ExchangeError {
     }
 }
 
-/// Whether a document of `type_uri` is a push the VTA sends unasked, never a reply.
+/// Whether a document of `type_uri` is a push the VTA sends unasked, never a reply. Matched on the type's family,
+/// whatever its version: a push of another version than the agent handles is still never taken as a reply (the
+/// push handler drops it as unsupported).
 pub fn is_push(type_uri: &str) -> bool {
     !uris::is_response(type_uri)
-        && matches!(
-            uris::base(type_uri),
-            uris::GRANTS_REVOKED | uris::TASK_CONSENT_GRANTED
-        )
+        && [uris::GRANTS_REVOKED, uris::TASK_CONSENT_GRANTED]
+            .iter()
+            .any(|push| uris::family(push) == uris::family(type_uri))
 }
 
 #[derive(Default)]
 struct Waiters {
-    by_thread: HashMap<String, (u64, oneshot::Sender<Received>)>,
+    by_thread: HashMap<String, (u64, mpsc::Sender<Received>)>,
     next_ticket: u64,
     closed: Option<String>,
 }
@@ -131,7 +154,7 @@ impl Correlator {
         self.waiters.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Waits for the reply to `request`, on its thread. Call it **before** sending, or a fast reply could arrive
+    /// Waits for replies to `request`, on its thread. Call it **before** sending, or a fast reply could arrive
     /// first and be dropped.
     pub fn expect(&self, request: &TrustTaskDoc) -> Result<Pending, ExchangeError> {
         let thread = thread_of(request).to_string();
@@ -144,7 +167,7 @@ impl Correlator {
         }
         let ticket = w.next_ticket;
         w.next_ticket += 1;
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = mpsc::channel(MAX_QUEUED_CANDIDATES);
         w.by_thread.insert(thread.clone(), (ticket, tx));
         Ok(Pending {
             thread,
@@ -154,7 +177,8 @@ impl Correlator {
         })
     }
 
-    /// Routes one document that arrived: to the request waiting on its thread, to the push handler, or nowhere.
+    /// Routes one document that arrived: to the request waiting on its thread (as a candidate reply; the request
+    /// keeps waiting for more), to the push handler, or nowhere.
     pub fn route(&self, text: String) -> Routed {
         let doc = match TrustTaskDoc::from_json(&text) {
             Ok(doc) => doc,
@@ -169,18 +193,25 @@ impl Correlator {
         let waiter = doc
             .thread_id
             .as_ref()
-            .and_then(|t| self.lock().by_thread.remove(t));
-        if let Some((_, tx)) = waiter {
+            .and_then(|t| self.lock().by_thread.get(t).map(|(_, tx)| tx.clone()));
+        if let Some(tx) = waiter {
             let thread = doc.thread_id.clone().unwrap_or_default();
             let unmatched = Dropped::Unmatched {
                 type_uri: doc.type_uri.clone(),
                 thread_id: doc.thread_id.clone(),
             };
-            if tx.send(Received { doc, text }).is_ok() {
-                return Routed::Delivered { thread };
+            match tx.try_send(Received { doc, text }) {
+                Ok(()) => return Routed::Delivered { thread },
+                Err(TrySendError::Full(_)) => {
+                    tracing::warn!(
+                        thread_id = %thread,
+                        type_uri = %unmatched_type(&unmatched),
+                        "HCP: dropped a candidate reply: too many wait unread on its thread"
+                    );
+                }
+                // The request gave up between our lookup and the send.
+                Err(TrySendError::Closed(_)) => log_unmatched(&unmatched),
             }
-            // The request gave up between our lookup and the send.
-            log_unmatched(&unmatched);
             return Routed::Dropped(unmatched);
         }
         let unmatched = Dropped::Unmatched {
@@ -204,6 +235,13 @@ impl Correlator {
     }
 }
 
+fn unmatched_type(d: &Dropped) -> &str {
+    match d {
+        Dropped::Unmatched { type_uri, .. } => type_uri,
+        Dropped::Malformed(_) => "",
+    }
+}
+
 fn log_unmatched(d: &Dropped) {
     if let Dropped::Unmatched {
         type_uri,
@@ -222,7 +260,7 @@ fn log_unmatched(d: &Dropped) {
 pub struct Pending {
     thread: String,
     ticket: u64,
-    rx: oneshot::Receiver<Received>,
+    rx: mpsc::Receiver<Received>,
     waiters: Arc<Mutex<Waiters>>,
 }
 
@@ -240,12 +278,22 @@ impl Pending {
         &self.thread
     }
 
-    /// The reply, waiting at most `timeout`.
+    /// The first candidate reply, waiting at most `timeout`. Unchecked: see [`Pending::next_until`] to keep
+    /// waiting past a candidate that fails its checks.
     pub async fn reply(mut self, timeout: Duration) -> Result<Received, ExchangeError> {
-        match tokio::time::timeout(timeout, &mut self.rx).await {
+        self.next_until(tokio::time::Instant::now() + timeout).await
+    }
+
+    /// The next candidate reply on the thread, waiting until `deadline`. The request keeps waiting after it: call
+    /// again for the one after.
+    pub async fn next_until(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Received, ExchangeError> {
+        match tokio::time::timeout_at(deadline, self.rx.recv()).await {
             Err(_elapsed) => Err(ExchangeError::Timeout),
-            Ok(Ok(received)) => Ok(received),
-            Ok(Err(_closed)) => {
+            Ok(Some(received)) => Ok(received),
+            Ok(None) => {
                 let why = self
                     .waiters
                     .lock()
@@ -269,8 +317,9 @@ impl Drop for Pending {
     }
 }
 
-/// Sends a signed request and waits at most `timeout` for its reply. Something must be running [`pump`] on the
-/// same transport and correlator meanwhile.
+/// Sends a signed request and waits at most `timeout` for the first document on its thread, **unchecked**.
+/// Something must be running [`pump`] on the same transport and correlator meanwhile. An agent does not use this:
+/// it keeps waiting past a candidate that fails its checks ([`super::agent`]).
 pub async fn exchange<T: HcpTransport + ?Sized>(
     transport: &T,
     correlator: &Correlator,
@@ -285,9 +334,9 @@ pub async fn exchange<T: HcpTransport + ?Sized>(
 /// Reads the transport until it is gone, routing each document: replies to their waiters, pushes to `on_push`,
 /// the rest dropped. `idle` is how long each read waits before polling again.
 ///
-/// Returns only when the transport fails, with that failure: the transport is gone. Waiting requests keep waiting
-/// (on their own timeouts), so the owner can rebuild the transport and pump again with the same correlator; or
-/// [`Correlator::close`] it, which fails them as gone.
+/// Returns only when the transport fails, with that failure: the transport is gone. Waiting requests are left
+/// waiting (on their own timeouts) until the owner [`Correlator::close`]s the correlator, which fails them at once
+/// as gone; [`super::agent::Agent::pump`] and [`super::agent::Agent::serve`] do that.
 pub async fn pump<T, F>(
     transport: &T,
     correlator: &Correlator,
@@ -538,5 +587,118 @@ mod tests {
         drop(vta_side.await.unwrap());
         let gone = tokio::time::timeout(LONG, pumping).await.unwrap().unwrap();
         assert!(gone.to_string().contains("gone"));
+    }
+
+    #[tokio::test]
+    async fn every_candidate_on_a_waiting_thread_is_handed_over_until_the_wait_ends() {
+        let c = Correlator::new();
+        let mut pending = c
+            .expect(&doc("urn:uuid:q", uris::ENTRIES_QUERY, None))
+            .unwrap();
+        let deadline = || tokio::time::Instant::now() + SHORT;
+        for id in ["urn:uuid:replayed", "urn:uuid:forged", "urn:uuid:real"] {
+            let d = doc(id, uris::ENTRIES_QUERY_RESPONSE, Some("urn:uuid:q"));
+            assert!(matches!(c.route(text(&d)), Routed::Delivered { .. }));
+        }
+        // The first did not end the wait: the request still waits, and reads each in order.
+        assert_eq!(c.waiting(), 1);
+        for id in ["urn:uuid:replayed", "urn:uuid:forged", "urn:uuid:real"] {
+            assert_eq!(pending.next_until(deadline()).await.unwrap().doc.id, id);
+        }
+        assert_eq!(
+            pending.next_until(deadline()).await,
+            Err(ExchangeError::Timeout)
+        );
+        drop(pending);
+        assert_eq!(c.waiting(), 0);
+    }
+
+    #[tokio::test]
+    async fn candidates_past_the_queue_bound_are_dropped_not_held() {
+        let c = Correlator::new();
+        let mut pending = c
+            .expect(&doc("urn:uuid:q", uris::ENTRIES_QUERY, None))
+            .unwrap();
+        let d = doc(
+            "urn:uuid:r",
+            uris::ENTRIES_QUERY_RESPONSE,
+            Some("urn:uuid:q"),
+        );
+        for _ in 0..MAX_QUEUED_CANDIDATES {
+            assert!(matches!(c.route(text(&d)), Routed::Delivered { .. }));
+        }
+        assert!(matches!(c.route(text(&d)), Routed::Dropped(_)));
+        // Reading one makes room for one.
+        pending
+            .next_until(tokio::time::Instant::now() + SHORT)
+            .await
+            .unwrap();
+        assert!(matches!(c.route(text(&d)), Routed::Delivered { .. }));
+    }
+
+    #[test]
+    fn a_push_of_another_version_is_still_a_push_never_a_reply() {
+        let c = Correlator::new();
+        let _pending = c
+            .expect(&doc("urn:uuid:n-1", uris::GRANTS_REQUEST, None))
+            .unwrap();
+        for type_uri in [
+            "https://trusttasks.org/spec/hcp/grants/revoked/0.2",
+            "https://trusttasks.org/spec/task-consent/granted/1.0",
+        ] {
+            assert!(is_push(type_uri), "{type_uri}");
+            let d = doc("urn:uuid:p", type_uri, Some("urn:uuid:n-1"));
+            assert!(matches!(c.route(text(&d)), Routed::Push(_)));
+        }
+        assert!(!is_push(
+            "https://trusttasks.org/spec/hcp/grants/revoked/0.2#response"
+        ));
+        assert!(!is_push(
+            "https://trusttasks.org/spec/hcp/grants/revokedish/0.1"
+        ));
+        assert_eq!(c.waiting(), 1);
+    }
+
+    #[test]
+    fn no_debug_output_carries_a_token() {
+        const TOKEN: &str = "hcp_at_never_shown";
+        let mut d = doc("urn:uuid:q", uris::ENTRIES_QUERY, None);
+        d.payload =
+            json!({ "accessToken": TOKEN, "query": "seat", "nested": [{ "accessToken": TOKEN }] });
+        d.extra
+            .insert("ext".into(), json!({ "accessToken": TOKEN }));
+        let received = Received {
+            text: text(&d),
+            doc: d.clone(),
+        };
+        assert!(received.text.contains(TOKEN), "the test carries a token");
+        let shown = [
+            format!("{d:?}"),
+            format!("{d:#?}"),
+            format!("{:?}", signed(d.clone())),
+            format!("{received:?}"),
+            format!("{:?}", Routed::Push(Box::new(received.clone()))),
+            format!("{:?}", c_route_push(&d)),
+        ];
+        for s in &shown {
+            assert!(!s.contains(TOKEN), "{s}");
+            assert!(!s.contains("hcp_at_"), "{s}");
+        }
+        assert!(shown[0].contains("accessTokenDigest"), "{}", shown[0]);
+        // A payload that cannot be read is reported without quoting its token.
+        let mut bad = doc("urn:uuid:r", uris::GRANTS_REQUEST_RESPONSE, None);
+        bad.payload = json!({ "accessToken": TOKEN, "tokenExpiresAt": TOKEN, "grant": TOKEN });
+        let e = bad
+            .payload_as::<crate::hcp::wire::GrantResponse>(uris::GRANTS_REQUEST_RESPONSE)
+            .unwrap_err();
+        assert!(!e.to_string().contains(TOKEN), "{e}");
+        assert!(!format!("{e:?}").contains(TOKEN), "{e:?}");
+    }
+
+    /// A push routed by a correlator, as the pump hands it on.
+    fn c_route_push(d: &TrustTaskDoc) -> Routed {
+        let mut push = d.clone();
+        push.type_uri = uris::GRANTS_REVOKED.to_string();
+        Correlator::new().route(text(&push))
     }
 }

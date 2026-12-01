@@ -9,6 +9,12 @@
 //! the earlier of the provider's `respondedAt` and the agent's clock. On `hcp:invalidToken` the agent forgets the
 //! grant at once (hcp/grants/revoked "Independence"). An answer that arrives after the grant was forgotten (a
 //! revocation notice came in while the query was in flight) is dropped: [`QueryOutcome::NoGrant`] (HCP 6.2.2).
+//!
+//! A token is never presented at or after its `tokenExpiresAt`. When every token under a live grant has expired,
+//! nothing is sent and the outcome is [`QueryOutcome::TokenExpired`]: the host resubmits the grant request on its
+//! thread ([`Agent::resubmit`]) for a fresh token, and queries again. The grant is kept.
+//!
+//! Each query first runs [`Agent::purge_expired`].
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -17,7 +23,7 @@ use super::agent::{Agent, AgentError};
 use super::document::timestamp;
 use super::transport::HcpTransport;
 use super::uris;
-use super::wallet::Copy;
+use super::wallet::{Copy, TokenFor};
 use super::wire::{Directive, EntriesQuery, EntriesQueryResponse, QueryEntry, TrustTaskError};
 
 /// The longest a disclosed copy may be used, from the answer that disclosed it (V0 `maxUseSeconds`).
@@ -73,6 +79,12 @@ pub enum QueryOutcome {
         /// Whether the refusal made the agent forget the grant (on [`INVALID_TOKEN`]).
         grant_forgotten: bool,
     },
+    /// The grant is live but every token under it has expired, so nothing was sent: resubmit on `thread_id`
+    /// ([`Agent::resubmit`]) for a fresh token, then query again.
+    TokenExpired {
+        grant_id: String,
+        thread_id: String,
+    },
     /// The agent holds no usable grant of that id (never had it, forgot it, or it has ended), so nothing was
     /// sent; or the grant was forgotten while the query was in flight, so its answer was dropped.
     NoGrant {
@@ -96,9 +108,16 @@ impl<T: HcpTransport> Agent<T> {
         let no_grant = || QueryOutcome::NoGrant {
             grant_id: grant_id.to_string(),
         };
-        let Some(access_token) = Self::lock(&self.wallet).token_for(grant_id, self.clock.now())
-        else {
-            return Ok(no_grant());
+        self.purge_expired();
+        let access_token = match Self::lock(&self.wallet).token_for(grant_id, self.clock.now()) {
+            TokenFor::Token(token) => token,
+            TokenFor::Expired { thread_id } => {
+                return Ok(QueryOutcome::TokenExpired {
+                    grant_id: grant_id.to_string(),
+                    thread_id,
+                });
+            }
+            TokenFor::None => return Ok(no_grant()),
         };
         let payload = EntriesQuery {
             query: input.query.clone(),

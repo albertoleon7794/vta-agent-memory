@@ -11,8 +11,8 @@
 //! 4. a closed `GrantsRevoked` payload whose `noticeId` is the document's `threadId` (the transcript's §11).
 //!
 //! The first time a `noticeId` is seen it is recorded in the [`NoticeLog`], the grant is marked revoked (a grant
-//! answer under it is then refused, [`super::grant::GRANT_REVOKED`]), the grant and its copies are forgotten, and
-//! the `on_revoked` callback runs. Every time, first or repeat, the agent acknowledges: `…/grants/revoked/0.1#response`,
+//! answer under it is then refused, [`super::grant::GRANT_REVOKED`]) and, in the same step under the wallet's lock,
+//! the grant and its copies are forgotten; then the `on_revoked` callback runs. Every time, first or repeat, the agent acknowledges: `…/grants/revoked/0.1#response`,
 //! payload `{}`, from its VID to the provider, on the notice's thread (= `noticeId`), signed for `authentication`,
 //! and sent without waiting for anything back (an answer is not answered, §12). The VTA re-sends a notice, as a fresh
 //! document, until an acknowledgement reaches it, so a repeat is normal: a lost acknowledgement, or a mediator
@@ -323,8 +323,8 @@ impl<T: HcpTransport> Agent<T> {
             if let Err(e) = log.record(&notice) {
                 tracing::warn!(error = %e, "HCP: recording a processed notice");
             }
+            // Marked revoked and forgotten in one step: a grant answer racing this notice is refused or forgotten.
             self.grant_was_revoked(&notice.grant_id);
-            self.forget_grant(&notice.grant_id);
             if let Some(on_revoked) = &self.on_revoked {
                 on_revoked(&notice);
             }

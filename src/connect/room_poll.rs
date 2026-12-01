@@ -169,7 +169,7 @@ pub async fn poll_rooms_once(
                     // Plan §3.13: with "Answers other people" on, the mention goes to the room session as a third
                     // party's request; off (the default), it reaches no session and gets the fixed reply.
                     let mut delivered = false;
-                    if settings.answers_others {
+                    if super::settings::answers_others(&paths.settings) {
                         if let Err(e) = super::inbox::keep_other_room_mention(
                             config_path,
                             &room.room_id,

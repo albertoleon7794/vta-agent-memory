@@ -88,6 +88,20 @@ impl Settings {
     }
 }
 
+/// Whether the agent answers other people now (plan §3.13): the base switch in the settings at `path` (RM5), and, with
+/// the `hcp` feature, the "Answers on" directive once one has been seen (B8, [`super::hcp::answers`]). Every place
+/// that holds Off reads this.
+pub fn answers_others(path: &Path) -> bool {
+    let base = Settings::load(path).answers_others;
+    #[cfg(feature = "hcp")]
+    let base = super::hcp::answers::decide_at(
+        &super::hcp::answers::path_beside(path),
+        base,
+        chrono::Utc::now(),
+    );
+    base
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

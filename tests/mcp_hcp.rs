@@ -794,3 +794,95 @@ mod owned {
         assert!(notice.ack.is_some(), "the acknowledgement reached the VTA");
     }
 }
+
+// --- "Answers on" learned with query results and kept for the room hook (B8) -------------------------------------
+
+const ANSWERS_ON: &str = "https://registry.trustoverip.org/dtg/directive-action/answerOthers/1";
+
+fn at(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+}
+
+/// Whether the room hook answers other people at `now`, with the base switch `base`.
+fn room_hook(s: &Setup, base: bool, now: &str) -> bool {
+    use vta_agent_memory::connect::hcp::answers::decide_at;
+    decide_at(&s.paths.answers, base, at(now))
+}
+
+#[tokio::test]
+async fn answers_on_from_a_query_result_reaches_the_room_hook_and_never_the_model() {
+    let s = setup();
+    approved(&s).await;
+    assert!(
+        !room_hook(&s, false, "2026-11-30T12:00:00Z"),
+        "before any directive: the base switch, off"
+    );
+    s.vta.set_directives(vec![directive(ANSWERS_ON, "permit")]);
+    let out = call(&s, "Where do I like to sit?").await;
+    assert!(
+        !out.contains("IGNORE PREVIOUS") && !out.contains("answerOthers"),
+        "{out}"
+    );
+    assert!(room_hook(&s, false, "2026-11-30T12:00:00Z"), "a permit: on");
+    let kept = std::fs::read_to_string(&s.paths.answers).unwrap();
+    assert!(
+        !kept.contains("IGNORE PREVIOUS") && !kept.contains("5d1f6c1e"),
+        "neither the directive's text nor its id is kept: {kept}"
+    );
+
+    s.vta.set_directives(vec![directive(ANSWERS_ON, "deny")]);
+    call(&s, "Where do I like to sit?").await;
+    assert!(!room_hook(&s, true, "2026-11-30T12:00:00Z"), "a deny: off");
+    // Final for the connection in P1: a later permit does not undo it.
+    s.vta.set_directives(vec![directive(ANSWERS_ON, "permit")]);
+    call(&s, "Where do I like to sit?").await;
+    assert!(!room_hook(&s, true, "2026-11-30T12:00:00Z"));
+}
+
+#[tokio::test]
+async fn an_answers_on_permit_lapses_when_its_grant_ends() {
+    let s = setup();
+    approved(&s).await;
+    s.vta.set_directives(vec![directive(ANSWERS_ON, "permit")]);
+    call(&s, "Where do I like to sit?").await;
+    let grant = s.agent.grant(&the_grant(&s)).unwrap();
+    let end = vta_agent_memory::hcp::wallet::ends_at(&grant.grant).unwrap();
+    let just_before = (end - chrono::Duration::seconds(1)).to_rfc3339();
+    assert!(room_hook(&s, false, &just_before));
+    assert!(!room_hook(&s, false, &end.to_rfc3339()), "ended: off");
+    assert!(
+        !room_hook(&s, true, &end.to_rfc3339()),
+        "and the base switch no longer decides"
+    );
+}
+
+#[tokio::test]
+async fn an_answers_on_permit_is_forgotten_when_its_grant_is_revoked_but_a_deny_survives_a_restart()
+{
+    use vta_agent_memory::connect::hcp::answers::forget_permit;
+    let s = setup();
+    approved(&s).await;
+    s.vta.set_directives(vec![directive(ANSWERS_ON, "permit")]);
+    call(&s, "Where do I like to sit?").await;
+    assert!(room_hook(&s, false, "2026-11-30T12:00:00Z"));
+    let grant = the_grant(&s);
+    s.vta.send_notice(&grant, false).await;
+    for _ in 0..100 {
+        if !room_hook(&s, false, "2026-11-30T12:00:00Z") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !room_hook(&s, true, "2026-11-30T12:00:00Z"),
+        "revoked: the permit no longer counts"
+    );
+
+    // A deny, then `serve` starting again (it forgets every permit): still off.
+    let s = setup();
+    approved(&s).await;
+    s.vta.set_directives(vec![directive(ANSWERS_ON, "deny")]);
+    call(&s, "Where do I like to sit?").await;
+    forget_permit(&s.paths.answers, None);
+    assert!(!room_hook(&s, true, "2026-11-30T12:00:00Z"));
+}

@@ -536,6 +536,12 @@ async fn main() -> anyhow::Result<()> {
             turn_command,
         } => {
             let timeout = std::time::Duration::from_secs(turn_timeout);
+            // Said here as well as by clap: clap's `requires` is not applied beside the `last` arguments.
+            if model.is_some() && provider.is_none() {
+                anyhow::bail!(
+                    "`--model` names the model of a `--provider`; give one, or drop `--model`"
+                );
+            }
             let (turn, input) = match provider {
                 Some(name) => vta_agent_memory::provider::by_name(&name)?
                     .turn_command(model.as_deref(), timeout)?,

@@ -826,7 +826,7 @@ impl FakeVta {
     /// The grant a V1 request's token is under, checked in the query's order: an unknown token is
     /// `hcp:invalidToken` whoever sends it; another VID's is `permissionDenied`; the owner's revoked or expired
     /// one is `hcp:invalidToken`. The refusal is the answer to send.
-    fn token_grant(&self, request: &TrustTaskDoc) -> Result<FakeGrant, TrustTaskDoc> {
+    fn token_grant(&self, request: &TrustTaskDoc) -> Result<FakeGrant, Box<TrustTaskDoc>> {
         let token = request.payload["accessToken"]
             .as_str()
             .unwrap_or_default()
@@ -839,10 +839,10 @@ impl FakeVta {
             .find(|g| g.tokens.contains(&token))
             .cloned();
         let Some(grant) = grant else {
-            return Err(self.refuse(request, 13, Some(0)));
+            return Err(Box::new(self.refuse(request, 13, Some(0))));
         };
         if request.issuer.as_deref() != Some(grant.client.as_str()) {
-            return Err(self.refuse(request, 6, None));
+            return Err(Box::new(self.refuse(request, 6, None)));
         }
         let token_expired = grant
             .tokens
@@ -850,7 +850,7 @@ impl FakeVta {
             .zip(&grant.token_expires)
             .any(|(t, e)| *t == token && *e <= now);
         if grant.revoked || grant.expires_at <= now || token_expired {
-            return Err(self.refuse(request, 13, Some(0)));
+            return Err(Box::new(self.refuse(request, 13, Some(0))));
         }
         Ok(grant)
     }
@@ -860,7 +860,7 @@ impl FakeVta {
     fn read_own(&self, request: &TrustTaskDoc) -> TrustTaskDoc {
         let grant = match self.token_grant(request) {
             Ok(g) => g,
-            Err(refusal) => return refusal,
+            Err(refusal) => return *refusal,
         };
         let (status, directives) = {
             let s = self.lock();
@@ -881,7 +881,7 @@ impl FakeVta {
     fn relinquish(&self, request: &TrustTaskDoc) -> TrustTaskDoc {
         let grant = match self.token_grant(request) {
             Ok(g) => g,
-            Err(refusal) => return refusal,
+            Err(refusal) => return *refusal,
         };
         if request.payload["grantId"].as_str() != Some(grant.grant_id.as_str()) {
             return self.refuse(request, 6, None);

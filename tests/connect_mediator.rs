@@ -611,6 +611,7 @@ fn a_refused_delivery_is_told_in_the_plugins_own_words_and_held() {
         "{line}"
     );
     assert!(line.contains("current build"), "{line}");
+    assert!(line.contains("has no account there"), "{line}");
     assert!(line.contains("try again later"), "{line}");
     assert!(!line.contains("administrator"), "{line}");
     assert!(!line.contains("reason this plugin doesn't know"), "{line}");

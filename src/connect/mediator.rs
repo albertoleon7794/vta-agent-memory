@@ -135,10 +135,10 @@ pub enum SendRefusal {
     SendNotAllowed,
     /// `limits.queue.*`: wait and try again; the send was not taken.
     QueueFull(QueueScope),
-    /// `delivery.refused` (`e.p.delivery.refused`, HTTP 403): the mediator would not carry a send to the next hop. The
-    /// wallet mailbox's own table (keyring-wallet `deploy/keyring-messaging/mailbox/README.md`, row B) says this code
-    /// means the next hop has no account on that mediator, so it is **likely** that Keyring does not accept relayed
-    /// messages yet; that is not measured on a live run here. Held like a full queue: nothing changes on this side.
+    /// `delivery.refused` (`e.p.delivery.refused`, HTTP 403): the mediator would not carry a send to the next hop. On
+    /// the wallet mailbox this is measured (production probe, 2026-12-02: reproduced): the forward's next hop has no
+    /// account on that mediator. On another mediator that is the likely cause, not a measured one. Held like a full
+    /// queue: nothing changes on this side.
     DeliveryRefused,
     /// Any other problem report from the mediator, with its code (empty when it had none): held like a full queue,
     /// because whether it refused a send of ours is not known.
@@ -154,9 +154,10 @@ impl SendRefusal {
                 "Your phone has too many of this agent's messages waiting. The next one goes when it has caught up."
             }
             Self::DeliveryRefused => {
-                "Keyring isn't accepting relayed messages yet (the mediator refused delivery, which most likely means \
-                 the phone's side has no account there). Update the Keyring app on the phone to the current build, \
-                 then try again later. The next message waits a moment before it goes."
+                "Keyring isn't accepting relayed messages yet: the mediator refused delivery because the next hop (on \
+                 Keyring's own mailbox, Keyring's chat key) has no account there, or on another mediator most likely \
+                 for that reason. Update the Keyring app on the phone to the current build, then try again later. The \
+                 next message waits a moment before it goes."
             }
             Self::Unclassified(_) => {
                 "Your mediator turned down something this agent sent, for a reason this plugin doesn't know. The next \

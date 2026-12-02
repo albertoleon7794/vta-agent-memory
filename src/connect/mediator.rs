@@ -228,11 +228,11 @@ pub fn send_refusal(message: &Value, mediator_did: &str) -> Option<SendRefusal> 
             tracing::warn!(detail = %report_detail(message), "the mediator refused delivery of a send");
             SendRefusal::DeliveryRefused
         }
-        "websocket.duplicate-channel" => {
+        "duplicate-channel" => {
             tracing::warn!(detail = %report_detail(message), "another connection for this agent replaced this session's mediator socket");
             SendRefusal::SocketReplaced
         }
-        "websocket.duplicate-channel-refused" => {
+        "duplicate-channel-refused" => {
             tracing::warn!(detail = %report_detail(message), "the mediator refused this session's socket: another one for this agent is live");
             SendRefusal::SocketRefused
         }

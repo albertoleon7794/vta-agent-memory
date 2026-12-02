@@ -168,7 +168,8 @@ async fn a_grant_already_ended_at_the_vta_ends_the_session_and_with_none_held_it
 }
 
 #[tokio::test]
-async fn an_unavailable_relinquish_is_retryable_keeps_the_grant_and_the_session_and_can_be_sent_again() {
+async fn an_unavailable_relinquish_is_retryable_keeps_the_grant_and_the_session_and_can_be_sent_again()
+ {
     let s = setup();
     let grant = paired(&s).await;
     s.vta.set_relinquish_unavailable(true);

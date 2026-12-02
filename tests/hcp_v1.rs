@@ -353,8 +353,16 @@ async fn a_task_the_vta_does_not_list_is_refused_locally_and_nothing_is_sent() {
         .iter()
         .map(|x| x.request.type_uri.clone())
         .collect();
-    assert_eq!(sent, [uris::GRANTS_REQUEST], "nothing of the refused tasks went out: {sent:?}");
-    assert_eq!(s2.vta.discovery_requests().len(), 1, "asked once, then remembered");
+    assert_eq!(
+        sent,
+        [uris::GRANTS_REQUEST],
+        "nothing of the refused tasks went out: {sent:?}"
+    );
+    assert_eq!(
+        s2.vta.discovery_requests().len(),
+        1,
+        "asked once, then remembered"
+    );
 }
 
 #[tokio::test]
@@ -384,7 +392,10 @@ async fn a_vta_that_denies_discovery_does_not_block_the_request() {
     s.vta.deny_discovery();
     let g = granted(&s).await;
     let outcome = s.agent.read_own_grant(&g.grant_id).await.unwrap();
-    assert!(matches!(outcome, ReadOwnOutcome::Grant { .. }), "{outcome:?}");
+    assert!(
+        matches!(outcome, ReadOwnOutcome::Grant { .. }),
+        "{outcome:?}"
+    );
     assert!(
         s.vta.discovery_requests().len() >= 2,
         "not remembered, so asked again"
@@ -404,5 +415,8 @@ async fn an_unavailable_relinquish_is_retryable_not_a_refusal_and_keeps_the_gran
     assert!(s.agent.grant(&g.grant_id).is_some());
     s.vta.set_relinquish_unavailable(false);
     let again = s.agent.relinquish(&g.grant_id).await.unwrap();
-    assert!(matches!(again, RelinquishOutcome::Relinquished { .. }), "{again:?}");
+    assert!(
+        matches!(again, RelinquishOutcome::Relinquished { .. }),
+        "{again:?}"
+    );
 }

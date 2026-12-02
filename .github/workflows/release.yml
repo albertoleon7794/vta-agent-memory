@@ -1,7 +1,7 @@
 # Build the prebuilt binaries a person without Rust installs with `scripts/install.sh`.
 #
 # Triggers:
-# - A tag `v*` builds all four targets, checks the tag against the version in Cargo.toml, and publishes a GitHub
+# - A tag `v*` builds all four targets, checks the tag against the version in Cargo.toml (`v0.8.3` or `v0.8.3-<suffix>`, the latter published as a pre-release), and publishes a GitHub
 #   release carrying one `.tar.gz` per target and a `SHA256SUMS` file. Pushing the tag is the publish decision.
 # - `workflow_dispatch` (and a pull request touching this file, linux x86_64 only) builds the same binaries and uploads them as workflow artifacts only. It never creates a
 #   release, so it is the dry run. Pick the targets with the `targets` input (default: linux x86_64 only, because the
@@ -91,8 +91,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-          [ "${GITHUB_REF_NAME}" = "v${version}" ] \
-            || { echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"; exit 1; }
+          # `v<version>` is a release; `v<version>-<suffix>` (e.g. v0.8.3-rc.1) is a pre-release of that version.
+          case "${GITHUB_REF_NAME}" in
+            "v${version}"|"v${version}"-*) ;;
+            *) echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"; exit 1 ;;
+          esac
 
       - name: Install Rust
         run: |
@@ -171,5 +174,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # A tag with a `-suffix` is a pre-release, which the installer's "latest" lookup skips.
+          flags=()
+          case "${GITHUB_REF_NAME}" in *-*) flags+=(--prerelease) ;; esac
           gh release create "${GITHUB_REF_NAME}" dist/* \
-            --repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --generate-notes
+            --repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --generate-notes "${flags[@]}"

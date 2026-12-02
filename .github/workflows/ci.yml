@@ -36,6 +36,10 @@ on:
   merge_group:
   release:
     types: [published]
+  # macOS `test` runs nightly as well (see the job), so a platform-specific bug is found within a day even when no
+  # branch was pushed.
+  schedule:
+    - cron: '17 4 * * *'
 
 permissions:
   contents: read
@@ -62,6 +66,10 @@ jobs:
     # `pnm` stores its config under `dirs::config_dir()`, which is
     # `~/Library/Application Support` here and `~/.config` on Linux — and a
     # Linux-only matrix would have been green through both.
+    # Not on pull requests: `test (linux)` is the pull request check, and macOS arm64 runners are often unavailable for
+    # hours. It runs on pushes to `main` and `integration/agent-connect`, on `merge_group`, on tags and releases, and
+    # nightly.
+    if: github.event_name != 'pull_request'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,10 +129,10 @@ jobs:
 
   test-linux:
     name: test (linux)
-    # The same steps as `test`, on Linux. `test` stays on macOS on purpose (see above) and is still the check that
-    # catches platform-specific paths. macOS arm64 runners are sometimes not available for hours ("not acquired by
-    # Runner of type hosted"), and a pull request has then no result at all; this job gives one that does not wait for
-    # them. It does not replace `test`.
+    # The same steps as `test`, on Linux, and the check a pull request is judged on. `test` stays on macOS on purpose
+    # (see above) and still catches platform-specific paths, but only after merge and nightly: macOS arm64 runners are
+    # sometimes not available for hours ("not acquired by Runner of type hosted"), and a pull request had then no
+    # result at all.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

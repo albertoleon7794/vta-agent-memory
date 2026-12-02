@@ -306,7 +306,7 @@ mod tests {
             std::fs::write(
                 &path,
                 format!(
-                    r#"{{"contextId":"{context}","identity":{{"serviceName":"s","sessionKey":"connect:v","sessionsDir":"/tmp","vtaDid":"did:key:zV"}}}}"#
+                    r#"{{"version":1,"contextId":"{context}","identity":{{"serviceName":"s","sessionKey":"connect:v","sessionsDir":"/tmp","vtaDid":"did:key:zV"}}}}"#
                 ),
             )
             .unwrap();

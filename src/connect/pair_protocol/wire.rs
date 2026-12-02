@@ -182,7 +182,7 @@ fn check_members(o: &Opened, required: &[&str], optional: &[&str]) -> Result<(),
             return Err(Dropped::Schema(format!("lacks {m}")));
         }
     }
-    if o.minor <= OWN_MINOR {
+    if o.minor == OWN_MINOR {
         for m in o.payload.keys() {
             if m != "version" && !required.contains(&m.as_str()) && !optional.contains(&m.as_str())
             {

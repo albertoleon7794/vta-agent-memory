@@ -79,9 +79,20 @@ mod tests {
             assert_eq!(n.len(), 6);
             assert!(n.bytes().all(|b| b.is_ascii_digit()), "{n}");
         }
-        assert_eq!(draw_from(|b| Ok(*b = [0, 0, 0, 7])).unwrap(), "000007");
         assert_eq!(
-            draw_from(|b| Ok(*b = 4217u32.to_be_bytes())).unwrap(),
+            draw_from(|b| {
+                *b = [0, 0, 0, 7];
+                Ok(())
+            })
+            .unwrap(),
+            "000007"
+        );
+        assert_eq!(
+            draw_from(|b| {
+                *b = 4217u32.to_be_bytes();
+                Ok(())
+            })
+            .unwrap(),
             "004217"
         );
     }
@@ -99,7 +110,13 @@ mod tests {
         assert_eq!(calls, 3);
         assert_eq!(n, format!("{:06}", (limit - 1) % SPACE));
         // A source that only ever gives unusable values fails, never gives a number.
-        assert!(draw_from(|b| Ok(*b = u32::MAX.to_be_bytes())).is_err());
+        assert!(
+            draw_from(|b| {
+                *b = u32::MAX.to_be_bytes();
+                Ok(())
+            })
+            .is_err()
+        );
         assert!(draw_from(|_| anyhow::bail!("no source")).is_err());
     }
 

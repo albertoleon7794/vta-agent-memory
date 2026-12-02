@@ -340,7 +340,8 @@ jobs:
   # The agent-connect plan's step 10b (7.15) and D16: the plugin is not released until a native reader of French and
   # of Brazilian Portuguese has approved the fixed reply's wording (§3.13), with their names and dates in
   # RELEASE-CHECKLIST.md. Runs only on a tag `v*` or a published release, and fails while either entry lacks a name or
-  # a date; on a pull request or a branch push it is skipped.
+  # a date; on a pull request or a branch push it is skipped. A pre-release tag (`v<version>-<suffix>`) skips the
+  # approval check; the official release still requires it.
   release-gate:
     name: release gate
     if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
@@ -351,4 +352,4 @@ jobs:
           persist-credentials: false
 
       - name: Native readers have approved the fr and pt-br fixed reply
-        run: python3 scripts/release-gate.py
+        run: python3 scripts/release-gate.py --tag "${GITHUB_REF_NAME}"

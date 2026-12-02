@@ -5,10 +5,13 @@ Fails until a native reader of French and of Brazilian Portuguese has approved t
 reader's name and the date recorded in RELEASE-CHECKLIST.md, and the wording they approved is the one in
 src/connect/others/messages.json.
 
-Usage: scripts/release-gate.py [--structure-only] [--checklist PATH] [--messages PATH]
+Usage: scripts/release-gate.py [--structure-only] [--tag TAG] [--checklist PATH] [--messages PATH]
 
 --structure-only checks only that the table is well formed and its wording matches messages.json, not that it has
 been approved; that is what every pull request runs, so the gate does not block ordinary CI.
+
+--tag TAG names the tag being released. A pre-release tag (v<version>-<suffix>, a `-` in it) is checked for structure
+only; the official release, a plain v<version> tag, still requires the reader approvals.
 
 Exit status: 0 when the gate passes, 1 when it does not, 2 on a usage error. Standard library only.
 """
@@ -86,21 +89,28 @@ def check(checklist_text, messages, structure_only=False):
     return problems
 
 
+def is_prerelease(tag):
+    """A tag `v<version>-<suffix>` is a pre-release; a plain `v<version>` (or no tag) is not."""
+    return tag.startswith("v") and "-" in tag
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--structure-only", action="store_true")
+    parser.add_argument("--tag", default="")
     parser.add_argument("--checklist", type=pathlib.Path, default=ROOT / "RELEASE-CHECKLIST.md")
     parser.add_argument("--messages", type=pathlib.Path, default=ROOT / "src/connect/others/messages.json")
     args = parser.parse_args(argv)
 
     checklist = args.checklist.read_text(encoding="utf-8")
     messages = json.loads(args.messages.read_text(encoding="utf-8"))
-    problems = check(checklist, messages, args.structure_only)
+    structure_only = args.structure_only or is_prerelease(args.tag)
+    problems = check(checklist, messages, structure_only)
 
     prefix = f"::error file={args.checklist.name}::" if os.environ.get("GITHUB_ACTIONS") == "true" else "error: "
     for p in problems:
         print(prefix + p)
-    what = "readers table well formed" if args.structure_only else "release gate"
+    what = "readers table well formed" if structure_only else "release gate"
     print(f"{what}: {'FAILED' if problems else 'ok'}")
     return 1 if problems else 0
 

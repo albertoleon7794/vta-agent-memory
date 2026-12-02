@@ -150,6 +150,13 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
           rustc --version
 
+      # The keyring dependency builds libdbus-sys on Linux, which needs the D-Bus development files and pkg-config
+      # (present on a macOS runner by default, absent on this image).
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+
       # The `[patch.crates-io]` git dependency on the VTI workspace is a large
       # fetch and a long build; caching it is the difference between a usable
       # CI and one people learn to ignore. Only pushes to `main` and

@@ -96,6 +96,14 @@ class Cli(unittest.TestCase):
         self.assertEqual(self.run_cli(checklist()), 1)
         self.assertEqual(self.run_cli(checklist(), "--structure-only"), 0)
 
+    def test_a_plain_tag_still_needs_the_approvals_and_a_pre_release_tag_does_not(self):
+        self.assertEqual(self.run_cli(checklist(), "--tag", "v0.8.3"), 1)
+        self.assertEqual(self.run_cli(APPROVED, "--tag", "v0.8.3"), 0)
+        self.assertEqual(self.run_cli(checklist(), "--tag", "v0.8.3-rc.1"), 0)
+
+    def test_a_pre_release_tag_still_fails_on_a_bad_structure(self):
+        self.assertEqual(self.run_cli(checklist(fr_wording=FR + "!"), "--tag", "v0.8.3-rc.1"), 1)
+
     def test_the_committed_checklist_matches_messages_json(self):
         # The repository's own files, as every pull request checks them. Whether the rows are filled in is the
         # release's question, not this test's.

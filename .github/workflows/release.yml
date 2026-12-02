@@ -153,8 +153,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # A pre-release tag (`v<version>-<suffix>`) skips the reader-approval check; the official release (`v<version>`)
+      # still requires it.
       - name: Release gate
-        run: python3 scripts/release-gate.py
+        run: python3 scripts/release-gate.py --tag "${GITHUB_REF_NAME}"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

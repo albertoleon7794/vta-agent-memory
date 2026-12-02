@@ -3,7 +3,7 @@
 # Triggers:
 # - A tag `v*` builds all four targets, checks the tag against the version in Cargo.toml, and publishes a GitHub
 #   release carrying one `.tar.gz` per target and a `SHA256SUMS` file. Pushing the tag is the publish decision.
-# - `workflow_dispatch` builds the same binaries and uploads them as workflow artifacts only. It never creates a
+# - `workflow_dispatch` (and a pull request touching this file, linux x86_64 only) builds the same binaries and uploads them as workflow artifacts only. It never creates a
 #   release, so it is the dry run. Pick the targets with the `targets` input (default: linux x86_64 only, because the
 #   macOS runners are scarce).
 #
@@ -19,6 +19,10 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A pull request that touches this file builds linux x86_64 as a check that the workflow still works, and uploads
+  # artifacts only. Nothing is published except from a tag.
+  pull_request:
+    paths: [".github/workflows/release.yml"]
   workflow_dispatch:
     inputs:
       targets:
@@ -61,7 +65,7 @@ jobs:
           if os.environ["EVENT"] == "push":
               chosen = all_targets
           else:
-              want = [t.strip() for t in os.environ["TARGETS"].split(",") if t.strip()]
+              want = [t.strip() for t in (os.environ["TARGETS"] or "x86_64-unknown-linux-gnu").split(",") if t.strip()]
               chosen = all_targets if want == ["all"] else [t for t in all_targets if t["target"] in want]
               unknown = set(want) - {t["target"] for t in all_targets} - {"all"}
               if unknown or not chosen:

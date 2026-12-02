@@ -5579,6 +5579,7 @@ version = "0.8.3"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-sdk",
+ "affinidi-tdk",
  "anyhow",
  "base64 0.23.1",
  "chrono",

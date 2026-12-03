@@ -84,7 +84,7 @@ fn offer(config: &Path, chat_did: &str, host_did: &str, handle: Option<&str>, n:
         config,
         offer.as_object().unwrap(),
         chat_did,
-        now() + chrono::chrono::Duration::seconds(n as i64),
+        now() + chrono::Duration::seconds(n as i64),
         &format!("urn:uuid:00000000-0000-4000-8000-{n:012}"),
         Some(&[] as &[String]),
     )

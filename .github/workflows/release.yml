@@ -140,11 +140,13 @@ jobs:
           retention-days: 14
 
   # Tag only. The one job with a write token; it runs the release gate (the same check ci.yml makes) so a tag cannot
-  # publish without the native-reader approvals, and publishes only when every target built.
+  # publish without the native-reader approvals, and publishes the archives that built (all four for a plain tag; a pre-release tag may miss targets).
   publish:
     name: publish release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    # `!cancelled()` so a pre-release tag can publish when some targets did not build; scripts/release-archives.py then
+    # decides what is allowed (a plain v<version> tag still needs all four).
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.plan.result == 'success' }}
+    needs: [plan, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -164,13 +166,7 @@ jobs:
           merge-multiple: true
 
       - name: Combine checksums
-        run: |
-          cd dist
-          [ "$(ls -1 ./*.tar.gz | wc -l)" -eq 4 ] || { echo "::error::expected 4 archives"; ls; exit 1; }
-          cat ./*.tar.gz.sha256 | sort -k2 > SHA256SUMS
-          rm ./*.tar.gz.sha256
-          sha256sum --check SHA256SUMS
-          cat SHA256SUMS
+        run: python3 scripts/release-archives.py --tag "${GITHUB_REF_NAME}" --dist dist
 
       - name: Create the release
         env:
@@ -179,5 +175,5 @@ jobs:
           # A tag with a `-suffix` is a pre-release, which the installer's "latest" lookup skips.
           flags=()
           case "${GITHUB_REF_NAME}" in *-*) flags+=(--prerelease) ;; esac
-          gh release create "${GITHUB_REF_NAME}" dist/* \
-            --repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --generate-notes "${flags[@]}"
+          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --notes-file dist/RELEASE-NOTES.md --generate-notes "${flags[@]}"

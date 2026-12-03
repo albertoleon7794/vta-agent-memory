@@ -86,7 +86,10 @@ fn ping_pong(mark: bool, dir: &std::path::Path) -> (Agent, Agent, usize) {
             let mut event = on_record(&record, &reader(me));
             let by_reply = matches!(
                 &event,
-                RoomEvent::OtherMention { how: MentionMatch::Reply, .. }
+                RoomEvent::OtherMention {
+                    how: MentionMatch::Reply,
+                    ..
+                }
             );
             if by_reply && !admit(&me.config, ROOM, &record.key, at(t)) {
                 event = RoomEvent::NotForMe;
@@ -119,8 +122,16 @@ fn without_the_marker_the_breaker_ends_the_ping_pong_within_its_bound() {
     let dir = tempfile::tempdir().unwrap();
     let (a, b, steps) = ping_pong(false, dir.path());
     // Each agent's breaker lets MAX_REPLY_ACTIVATIONS reply triggers through, then refuses, so the chain ends.
-    assert!(a.activations <= MAX_REPLY_ACTIVATIONS + 1, "{}", a.activations);
-    assert!(b.activations <= MAX_REPLY_ACTIVATIONS + 1, "{}", b.activations);
+    assert!(
+        a.activations <= MAX_REPLY_ACTIVATIONS + 1,
+        "{}",
+        a.activations
+    );
+    assert!(
+        b.activations <= MAX_REPLY_ACTIVATIONS + 1,
+        "{}",
+        b.activations
+    );
     assert!(steps <= 2 * MAX_REPLY_ACTIVATIONS + 3, "{steps}");
 }
 
@@ -130,16 +141,27 @@ fn a_persons_reply_to_the_agents_reply_still_triggers() {
     a.own.insert(fixed_reply_key(ROOM, "m1"));
     // The agent's own fixed reply is in its own keys; a person replies to it.
     let own_key = fixed_reply_key(ROOM, "m1");
-    let r = rec("person-reply-1", PERSON, "thanks, and the second part?", Some(&own_key));
+    let r = rec(
+        "person-reply-1",
+        PERSON,
+        "thanks, and the second part?",
+        Some(&own_key),
+    );
     assert!(matches!(
         on_record(&r, &reader(&a)),
-        RoomEvent::OtherMention { how: MentionMatch::Reply, .. }
+        RoomEvent::OtherMention {
+            how: MentionMatch::Reply,
+            ..
+        }
     ));
     // The owner's too.
     let r = rec("owner-reply-1", OWNER, "and more?", Some(&own_key));
     assert!(matches!(
         on_record(&r, &reader(&a)),
-        RoomEvent::OwnerMention { how: MentionMatch::Reply, .. }
+        RoomEvent::OwnerMention {
+            how: MentionMatch::Reply,
+            ..
+        }
     ));
 }
 
@@ -156,12 +178,18 @@ fn a_marked_fixed_reply_is_not_a_trigger_but_a_mention_by_name_in_it_still_is() 
     );
     // The same record under another key is a reply trigger (the marker is the key).
     let r = rec("plain", "did:key:B", "fixed", Some("mine"));
-    assert!(matches!(on_record(&r, &reader(&a)), RoomEvent::OtherMention { .. }));
+    assert!(matches!(
+        on_record(&r, &reader(&a)),
+        RoomEvent::OtherMention { .. }
+    ));
     // A mention by name is not governed by the marker.
     let r = rec(&marked, "did:key:B", "@agent-a look", Some("mine"));
     assert!(matches!(
         on_record(&r, &reader(&a)),
-        RoomEvent::OtherMention { how: MentionMatch::Handle, .. }
+        RoomEvent::OtherMention {
+            how: MentionMatch::Handle,
+            ..
+        }
     ));
 }
 
@@ -170,7 +198,10 @@ fn the_agent_never_answers_itself() {
     let mut a = agent("did:key:A", std::path::Path::new("."));
     a.own.insert("mine".into());
     let r = rec("mine-2", a.did, "@agent-a x", Some("mine"));
-    assert_eq!(on_record(&r, &reader(&a)), RoomEvent::Dropped(DropReason::ByThisAgent));
+    assert_eq!(
+        on_record(&r, &reader(&a)),
+        RoomEvent::Dropped(DropReason::ByThisAgent)
+    );
 }
 
 #[test]
@@ -183,7 +214,10 @@ fn the_breaker_trips_cools_down_and_resets() {
     assert_eq!(b.judge("k0", 10), Verdict::Allowed);
     assert_eq!(b.judge("over", 10), Verdict::Tripped);
     assert_eq!(b.judge("later", 11), Verdict::Suspended);
-    assert_eq!(b.judge("later", 10 + COOL_DOWN_SECS - 1), Verdict::Suspended);
+    assert_eq!(
+        b.judge("later", 10 + COOL_DOWN_SECS - 1),
+        Verdict::Suspended
+    );
     // After the cool-down it starts clean and allows the full count again.
     let t = 10 + COOL_DOWN_SECS;
     for i in 0..MAX_REPLY_ACTIVATIONS {
@@ -197,7 +231,10 @@ fn slow_replies_never_trip_the_breaker() {
     let mut b = RoomBreaker::default();
     // One reply per window, for a long while: the rolling count never reaches the bound.
     for i in 0..50 {
-        assert_eq!(b.judge(&format!("k{i}"), i * WINDOW_SECS / 2), Verdict::Allowed);
+        assert_eq!(
+            b.judge(&format!("k{i}"), i * WINDOW_SECS / 2),
+            Verdict::Allowed
+        );
     }
 }
 

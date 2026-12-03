@@ -938,3 +938,67 @@ fn with_no_answers_on_directive_seen_the_base_switch_decides_as_before() {
         "nothing kept without a directive"
     );
 }
+
+// --- timing: a queued reply is written at once, on the one connection ------------------------------------------------
+
+#[tokio::test]
+async fn a_reply_queued_between_passes_is_written_within_a_second_not_at_the_next_pass() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use vta_agent_memory::connect::room_poll::{Linked, run_rooms};
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did);
+    let line = mention(&config, "m1", CHAT);
+    let links = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let (key, did) = (agent.key.clone(), agent.did.clone());
+    tokio::join!(
+        run_rooms(
+            &config,
+            &h,
+            &stop,
+            // An hour between passes: only the first pass happens in this test.
+            std::time::Duration::from_secs(3600),
+            || {
+                links.fetch_add(1, Ordering::SeqCst);
+                let (key, did) = (key.clone(), did.clone());
+                async move {
+                    Ok(Linked {
+                        vta: FakeVta,
+                        key,
+                        agent_did: did,
+                    })
+                }
+            }
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(h.posts.borrow().is_empty(), "nothing queued yet");
+            queue_reply(&config, &line, "Done.", now())
+                .unwrap()
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            stop.store(true, Ordering::SeqCst);
+        }
+    );
+    let posts = h.posts.borrow().clone();
+    assert_eq!(posts.len(), 1, "written without waiting for a pass");
+    assert_eq!(posts[0].1["payload"]["cleartext"]["body"], "Done.");
+    // The first pass, then one connection for the drain: not one per second.
+    assert_eq!(links.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_reply_is_new_only_above_the_cursor_and_what_was_already_tried() {
+    use vta_agent_memory::connect::room_outbox::queued_since;
+    let (_dir, config) = offered_room("did:key:z6MkHost");
+    assert_eq!(queued_since(&config, 0), None, "nothing queued");
+    let line = mention(&config, "m1", CHAT);
+    queue_reply(&config, &line, "one", now()).unwrap().unwrap();
+    assert_eq!(queued_since(&config, 0), Some(1));
+    // Control: already tried (a host that was unreachable) is not new again.
+    assert_eq!(queued_since(&config, 1), None);
+    let line2 = mention(&config, "m2", CHAT);
+    queue_reply(&config, &line2, "two", now()).unwrap().unwrap();
+    assert_eq!(queued_since(&config, 1), Some(2));
+}

@@ -40,3 +40,4 @@ pub mod room_write;
 pub mod seen;
 pub mod settings;
 pub mod vdc;
+pub mod wake;

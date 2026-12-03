@@ -58,6 +58,11 @@ def notes(names):
     lines += [f"- {archive_name(t)}" for t in present]
     if missing:
         lines += ["", "Not built for this release: " + ", ".join(missing) + "."]
+    if "aarch64-apple-darwin" in present:
+        lines += [
+            "",
+            "The aarch64-apple-darwin archive is cross-compiled on an Intel macOS runner; CI does not run it on arm hardware.",
+        ]
     return "\n".join(lines) + "\n"
 
 

@@ -143,6 +143,8 @@ class ReleaseArchivesTest(unittest.TestCase):
         self.assertNotIn(f"- {ARMM}", text)
         self.assertIn("Not built for this release: aarch64-apple-darwin.", text)
         self.assertNotIn("Not built", archives.notes(ALL))
+        self.assertIn("cross-compiled", archives.notes(ALL))
+        self.assertNotIn("cross-compiled", archives.notes(ALL - {ARMM}))
 
     def test_main_writes_sums_for_exactly_the_present_archives(self):
         import hashlib

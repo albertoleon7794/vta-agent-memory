@@ -14,6 +14,10 @@ _spec = importlib.util.spec_from_file_location("release_gate", HERE / "release-g
 gate = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gate)
 
+_spec2 = importlib.util.spec_from_file_location("release_archives", HERE / "release-archives.py")
+archives = importlib.util.module_from_spec(_spec2)
+_spec2.loader.exec_module(archives)
+
 FR = "Je suis un agent IA et je ne peux répondre qu'à la personne pour qui je travaille."
 PT = "Sou um agente de IA e só posso responder à pessoa para quem trabalho."
 MESSAGES = {"en": "I'm an AI agent and I can't respond to anyone but the person I work for.", "fr": FR, "pt-br": PT}
@@ -109,6 +113,53 @@ class Cli(unittest.TestCase):
         # release's question, not this test's.
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(gate.main(["--structure-only"]), 0)
+
+
+ALL = {archives.archive_name(t) for t in archives.TARGETS}
+X86L, ARML, ARMM, X86M = (archives.archive_name(t) for t in archives.TARGETS)
+
+
+class ReleaseArchivesTest(unittest.TestCase):
+    def test_official_tag_needs_all_four(self):
+        self.assertEqual(archives.check("v0.8.3", ALL), [])
+        problems = archives.check("v0.8.3", ALL - {ARMM})
+        self.assertEqual(len(problems), 1)
+        self.assertIn("aarch64-apple-darwin", problems[0])
+
+    def test_pre_release_tag_may_miss_targets(self):
+        self.assertEqual(archives.check("v0.8.3-fork.3", ALL - {ARMM}), [])
+        self.assertEqual(archives.check("v0.8.3-fork.3", {X86L}), [])
+        self.assertEqual(archives.check("v0.8.3-fork.3", {ARML, ARMM}), [])
+
+    def test_nothing_built_or_no_linux_fails(self):
+        self.assertTrue(archives.check("v0.8.3-fork.3", set()))
+        self.assertTrue(archives.check("v0.8.3", set()))
+        self.assertTrue(archives.check("v0.8.3-fork.3", {ARMM, X86M}))
+
+    def test_notes_name_what_is_present_and_missing(self):
+        text = archives.notes(ALL - {ARMM})
+        self.assertIn("3 of 4", text)
+        self.assertIn(f"- {X86L}", text)
+        self.assertNotIn(f"- {ARMM}", text)
+        self.assertIn("Not built for this release: aarch64-apple-darwin.", text)
+        self.assertNotIn("Not built", archives.notes(ALL))
+
+    def test_main_writes_sums_for_exactly_the_present_archives(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as d:
+            dist = pathlib.Path(d)
+            for name in (X86L, ARML, X86M):
+                (dist / name).write_bytes(name.encode())
+                (dist / (name + ".sha256")).write_text(hashlib.sha256(name.encode()).hexdigest() + "  " + name + "\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(archives.main(["--tag", "v0.8.3-fork.3", "--dist", d]), 0)
+            sums = (dist / "SHA256SUMS").read_text().splitlines()
+            self.assertEqual(sorted(l.split()[1] for l in sums), sorted([X86L, ARML, X86M]))
+            self.assertEqual(list(dist.glob("*.sha256")), [])
+            self.assertIn("3 of 4", (dist / "RELEASE-NOTES.md").read_text())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(archives.main(["--tag", "v0.8.3", "--dist", d]), 1)
 
 
 if __name__ == "__main__":

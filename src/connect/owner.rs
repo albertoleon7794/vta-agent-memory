@@ -766,6 +766,13 @@ impl InboundSink for Owner {
                         "inbox: kept a VDC grant, and did not accept it"
                     )
                 }
+                // The mediator's answer to a wake request: always `{}`, and said nothing (see `wake`).
+                Ok(Handled::Dropped(_)) if super::wake::is_answer(&raw) => {
+                    tracing::debug!(
+                        stage = "wake-answer",
+                        "the mediator answered a wake request"
+                    )
+                }
                 Ok(Handled::Dropped(d)) => tracing::warn!(dropped = ?d, "inbox: dropped"),
                 Ok(Handled::RoomOfferNotRecorded(e, why)) => {
                     tracing::warn!(seq = e.seq, %why, "inbox: kept a room offer, not yet recorded; it is applied again at the next start")

@@ -535,12 +535,7 @@ impl Owner {
                     if super::envelope::base_type(&event.kind) == "keyring/agent/room-withdraw" =>
                 {
                     match self.apply_room_withdraw(&event) {
-                        Ok(outcome) => {
-                            if let Ok(o) = &outcome {
-                                log_withdrawal(o);
-                            }
-                            Handled::RoomWithdraw(event, outcome)
-                        }
+                        Ok(outcome) => Handled::RoomWithdraw(event, outcome),
                         Err(e) => Handled::RoomWithdrawNotRecorded(event, e.to_string()),
                     }
                 }
@@ -767,6 +762,20 @@ impl InboundSink for Owner {
                         ?refusal,
                         "inbox: kept a room offer, and did not take it"
                     )
+                }
+                Ok(Handled::RoomWithdraw(e, Ok(outcome))) => {
+                    tracing::info!(seq = e.seq, "inbox: kept a room withdrawal");
+                    log_withdrawal(&outcome)
+                }
+                Ok(Handled::RoomWithdraw(e, Err(refusal))) => {
+                    tracing::warn!(
+                        seq = e.seq,
+                        refused = refusal.code(),
+                        "inbox: kept a room withdrawal, and did not take it"
+                    )
+                }
+                Ok(Handled::RoomWithdrawNotRecorded(e, why)) => {
+                    tracing::warn!(seq = e.seq, %why, "inbox: kept a room withdrawal, not yet recorded; it is applied again at the next start")
                 }
                 Ok(Handled::Vdc(e, outcome)) => {
                     tracing::warn!(

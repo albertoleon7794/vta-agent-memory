@@ -127,12 +127,50 @@ pub(crate) fn note(paths: &HcpPaths, kind: &str, detail: Value) {
     }
 }
 
-/// Ask for `request`: open the grant request, show its link, QR code and match number on `out`, then wait through
+/// Ask for `request`: open the grant request, show its link, QR code and match number (last) on `out`, then wait through
 /// the hold (`on_held` is told of each hold too). Every step goes to the events file.
 pub async fn pair<T: HcpTransport>(
     agent: &Agent<T>,
     request: &GrantRequest,
     qr: Qr,
+    out: &mut (dyn Write + Send),
+    paths: &HcpPaths,
+    on_held: &mut (dyn FnMut(&Held) + Send),
+) -> anyhow::Result<Paired> {
+    pair_styled(agent, request, qr, false, out, paths, on_held).await
+}
+
+/// Whether the match number is drawn big (bold and spaced out): `out` is a terminal and `NO_COLOR` is unset.
+pub fn fancy_number(out_is_terminal: bool) -> bool {
+    out_is_terminal && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// The match number, last in the block and on its own line, for the person to type on the phone. `fancy` bolds it
+/// and spaces the digits ("4 8 2 1"); otherwise it is plain and contiguous, so a script can read it.
+pub fn write_number(
+    out: &mut (dyn Write + Send),
+    number: &str,
+    fancy: bool,
+) -> std::io::Result<()> {
+    writeln!(out, "\nType this number on your phone:\n")?;
+    if fancy {
+        let spaced = number
+            .chars()
+            .map(String::from)
+            .collect::<Vec<_>>()
+            .join(" ");
+        writeln!(out, "    \x1b[1m{spaced}\x1b[0m\n")
+    } else {
+        writeln!(out, "    {number}\n")
+    }
+}
+
+/// `pair`, with `fancy` choosing how the match number is drawn (see `write_number`).
+pub async fn pair_styled<T: HcpTransport>(
+    agent: &Agent<T>,
+    request: &GrantRequest,
+    qr: Qr,
+    fancy: bool,
     out: &mut (dyn Write + Send),
     paths: &HcpPaths,
     on_held: &mut (dyn FnMut(&Held) + Send),
@@ -156,12 +194,8 @@ pub async fn pair<T: HcpTransport>(
         }
     }
     writeln!(out, "  link          {link}")?;
-    writeln!(out, "  match number  {}", thread.match_number)?;
     writeln!(out, "  agent         {}", agent.vid())?;
-    writeln!(
-        out,
-        "\nCheck that your phone shows the same match number before you approve."
-    )?;
+    write_number(out, &thread.match_number, fancy)?;
     out.flush()?;
 
     let mut held = |h: &Held| {

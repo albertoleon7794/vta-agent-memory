@@ -83,8 +83,8 @@ impl ContextReply {
 /// The words of each reply. Our own; nothing the provider sent.
 pub mod words {
     pub const APPROVAL_NEEDED: &str = "The person must approve this on their phone before you can read their \
-        context. Show them the link (they open it, or scan it, in Keyring) and ask them to check that their phone \
-        shows the same match number before they approve. Then call context_query again.";
+        context. Show them the link (they open it, or scan it, in Keyring) and ask them to type the match number \
+        on their phone when it asks. Then call context_query again.";
     pub const WAITING: &str = "Still waiting for the person to approve on their phone. Remind them of the link and \
         the match number, then call context_query again.";
     pub const REVOKED: &str = "The person revoked this assistant's access to their context. Do not ask again unless \

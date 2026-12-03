@@ -161,6 +161,18 @@ fn qr_block(shown: &str) -> String {
         .join("\n")
 }
 
+/// The line after "Type this number on your phone:" (blank between), and that it is the last of the pairing block.
+fn number_line(shown: &str) -> String {
+    let lines: Vec<&str> = shown.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| *l == "Type this number on your phone:")
+        .unwrap_or_else(|| panic!("no number prompt in {shown}"));
+    assert_eq!(lines[at + 1], "", "blank line before the number");
+    assert_eq!(lines[at + 3], "", "blank line after the number");
+    lines[at + 2].trim().to_string()
+}
+
 fn shown_value(shown: &str, label: &str) -> String {
     shown
         .lines()
@@ -186,9 +198,11 @@ async fn pairing_shows_a_link_the_phone_reads_and_a_code_that_reads_back_as_it()
         );
         assert!(link.len() <= 251);
         assert_eq!(
-            shown_value(&shown, "match number"),
-            match_number(thread_id, s.agent.vid())
+            number_line(&shown),
+            match_number(thread_id, s.agent.vid()),
+            "plain output carries the number contiguously, on its own line"
         );
+        assert!(!shown.contains('\x1b'), "no styling without a terminal");
         assert_eq!(
             decode_printed(&qr_block(&shown), dark).as_deref(),
             Some(link.as_str()),
@@ -199,6 +213,60 @@ async fn pairing_shows_a_link_the_phone_reads_and_a_code_that_reads_back_as_it()
             vec![kinds::LINK_SHOWN, kinds::HELD, kinds::GRANTED]
         );
     }
+}
+
+#[tokio::test]
+async fn on_a_terminal_the_number_is_bold_and_spaced_out_and_last() {
+    let s = setup();
+    let mut out: Vec<u8> = Vec::new();
+    let vta = s.vta.clone();
+    let paired = cli_hcp::pair_styled(
+        &s.agent,
+        &ask(),
+        Qr::None,
+        true,
+        &mut out,
+        &s.paths,
+        &mut |h| {
+            if h.attempt == 1 {
+                vta.approve(&h.thread_id)
+            }
+        },
+    )
+    .await
+    .unwrap();
+    let Paired::Granted { thread_id, .. } = paired else {
+        panic!("{paired:?}");
+    };
+    let shown = String::from_utf8(out).unwrap();
+    let number = match_number(&thread_id, s.agent.vid());
+    let spaced = number
+        .chars()
+        .map(String::from)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        shown.contains(&format!("\n    \x1b[1m{spaced}\x1b[0m\n\n")),
+        "{shown:?}"
+    );
+    let at_agent = shown.find("  agent ").unwrap();
+    let at_number = shown.find("\x1b[1m").unwrap();
+    assert!(
+        at_agent < at_number,
+        "the number comes after the link and agent"
+    );
+}
+
+#[test]
+fn the_number_is_drawn_big_only_on_a_terminal_without_no_color() {
+    // NO_COLOR is process-wide; this is the only test here that touches it.
+    // SAFETY: set before any other thread in this test reads it, and restored.
+    unsafe { std::env::remove_var("NO_COLOR") };
+    assert!(cli_hcp::fancy_number(true));
+    assert!(!cli_hcp::fancy_number(false));
+    unsafe { std::env::set_var("NO_COLOR", "1") };
+    assert!(!cli_hcp::fancy_number(true));
+    unsafe { std::env::remove_var("NO_COLOR") };
 }
 
 #[tokio::test]

@@ -460,8 +460,5 @@ fn the_agent_never_answers_its_own_record_or_its_own_reply_to_itself() {
         .as_mut()
         .unwrap()
         .insert("mentions".into(), json!([AGENT]));
-    assert!(matches!(
-        on_record(&own_mention, &r),
-        RoomEvent::Dropped(_)
-    ));
+    assert!(matches!(on_record(&own_mention, &r), RoomEvent::Dropped(_)));
 }

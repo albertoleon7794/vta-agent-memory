@@ -667,10 +667,15 @@ async fn hcp_owner(
         (false, true) => Qr::Light,
         (false, false) => Qr::Dark,
     };
-    let paired = cli_hcp::pair(
+    let fancy = {
+        use std::io::IsTerminal;
+        cli_hcp::fancy_number(std::io::stderr().is_terminal())
+    };
+    let paired = cli_hcp::pair_styled(
         &owner.agent,
         &ask.request(),
         qr,
+        fancy,
         &mut talk,
         &owner.paths,
         &mut |_| {},

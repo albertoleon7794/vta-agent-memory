@@ -38,7 +38,7 @@ hcp = ["dep:affinidi-messaging-sdk"]
 # already drive `vta/memory/*` through the generic Trust-Task dispatcher, which
 # picks TSP > DIDComm > REST from what both DID documents advertise. Nothing
 # here is transport-aware.
-vta-sdk = { version = "0.98", features = [
+vta-sdk = { version = "0.102", features = [
   "client",
   "session",
   "didcomm",
@@ -58,7 +58,7 @@ vta-sdk = { version = "0.98", features = [
 # The ephemeral did:key -> ACL grant -> auto-rotate-on-first-connect flow that
 # the mediator, PNM and did-hosting already share. `onboarding` pulls only
 # vta-sdk's session machinery, which is already here.
-vti-secrets = { version = "0.47", default-features = false, features = ["onboarding"] }
+vti-secrets = { version = "0.51", default-features = false, features = ["onboarding"] }
 
 rmcp = { version = "3", features = ["server", "transport-io", "macros", "schemars"] }
 schemars = "1"
@@ -95,13 +95,13 @@ base64 = "0.23"
 url = "2"
 # The room writer keeps the DID client its host port starts with, so it names the type. Already in the graph
 # (vta-sdk's, at this version); its features come from there.
-affinidi-did-resolver-cache-sdk = { version = "0.9", default-features = false }
+affinidi-did-resolver-cache-sdk = { version = "0.10", default-features = false }
 # The HCP transport tells a lost connection from a refused plain send (an acknowledgement; a request's errors come
 # back from vta-sdk as text) by the messaging SDK's error kind (`connect/hcp/tsp.rs`). Feature `hcp` only. Already in the graph (vta-sdk's, at this version); its features come
 # from there.
-affinidi-messaging-sdk = { version = "0.52", default-features = false, optional = true }
+affinidi-messaging-sdk = { version = "0.54", default-features = false, optional = true }
 # Used by the inbox prefetch (`connect/prefetch.rs`): the messaging client. Already in the graph (vta-sdk's), at this version.
-affinidi-tdk = { version = "0.51", default-features = false, features = ["messaging"] }
+affinidi-tdk = { version = "0.53", default-features = false, features = ["messaging"] }
 # A mention is matched by Keyring's own pattern (`\p{L}`, `\p{M}`, `\p{N}`, Unicode simple case folding), so the
 # plugin and the app agree on every text. Already in the graph, at this version.
 regex = "1"
@@ -116,7 +116,7 @@ rqrr = "0.9"
 # `test-loopback` answers the Trust-Task surface in-process, so the integration
 # tests exercise the real payloads `memory_{put,list,delete}` build without a
 # VTA, a mediator, or a socket. Additive and zero-cost outside tests.
-vta-sdk = { version = "0.98", features = ["test-loopback"] }
+vta-sdk = { version = "0.102", features = ["test-loopback"] }
 # Property tests for the fence sanitizer (`fence.rs`): "no output ever contains
 # a delimiter shape" is easier to state as a property than to enumerate.
 proptest = { version = "1", default-features = false, features = ["std"] }
@@ -126,3 +126,9 @@ multibase = "0.9"
 # Validates the vendored HCP golden documents against their Trust Task bundles (`tests/hcp_golden.rs`). Already in
 # the graph, at this version; no default features, so no network or file resolver: every bundle is self-contained.
 jsonschema = { version = "0.63", default-features = false }
+
+# BRANCH ONLY, WAITS FOR vta-sdk 0.103.0: `ConnectOptions::keep_inbox` (VTI #3015, merged, not yet on crates.io). The patch
+# also moves vti-secrets' own vta-sdk, so the graph has one. When 0.103.0 is published: delete this section, set the
+# two `vta-sdk` requirements above to "0.103", update the lock. Never merge this section into integration/agent-connect.
+[patch.crates-io]
+vta-sdk = { git = "https://github.com/OpenVTC/verifiable-trust-infrastructure", rev = "837dd4c61f9692125e4ca6bef7189d9988c53bfa" }

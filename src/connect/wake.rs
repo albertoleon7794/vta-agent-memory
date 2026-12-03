@@ -67,6 +67,19 @@ pub fn enabled() -> bool {
     enabled_from(std::env::var(WAKE_ENV).ok().as_deref())
 }
 
+/// The type of the mediator's answer to a request.
+pub const ANSWER_TYPE: &str = "https://trusttasks.org/spec/messaging/wake/request/0.1#response";
+
+/// Whether `raw` (an unpacked inbound message) is the mediator's answer to a wake request, so it is dropped quietly: its
+/// document, or the DIDComm message carrying it, has the answer's type.
+pub fn is_answer(raw: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let is = |v: &Value| v.get("type").and_then(Value::as_str) == Some(ANSWER_TYPE);
+    is(&v) || v.get("body").is_some_and(is)
+}
+
 /// The id a mediator stores a message under: the lower-case hex sha256 of the exact bytes the forward attached.
 pub fn stored_id(packed: &str) -> String {
     let digest = Sha256::digest(packed.as_bytes());
@@ -498,6 +511,17 @@ mod tests {
                 .is_err()
         );
         assert!(w.wire.wakes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_mediators_answer_is_recognised_by_its_type() {
+        let doc = serde_json::json!({ "type": ANSWER_TYPE, "payload": {} });
+        assert!(is_answer(&doc.to_string()));
+        let carried =
+            serde_json::json!({ "type": "https://didcomm.org/trust-task/1.0", "body": doc });
+        assert!(is_answer(&carried.to_string()));
+        assert!(!is_answer(r#"{"type":"keyring/agent/chat/1.0"}"#));
+        assert!(!is_answer("not json"));
     }
 
     #[test]

@@ -994,6 +994,22 @@ pub async fn run_reconnecting<S: SessionSource>(
     }
 }
 
+/// What a withdrawal did, for the log: the stage and a short tag of the room, never its id or any content.
+fn log_withdrawal(outcome: &super::room_offer::WithdrawOutcome) {
+    use super::room_offer::{WithdrawOutcome, room_tag};
+    match outcome {
+        WithdrawOutcome::Removed { room_id } => {
+            tracing::info!(room = %room_tag(room_id), "a room was withdrawn: the agent no longer reads or answers there")
+        }
+        WithdrawOutcome::Unknown { room_id } => {
+            tracing::info!(room = %room_tag(room_id), "a room withdrawal named a room that is not recorded: nothing changed")
+        }
+        WithdrawOutcome::Ignored { room_id } => {
+            tracing::info!(room = %room_tag(room_id), "a room withdrawal is older than the room's offer: nothing changed")
+        }
+    }
+}
+
 #[cfg(test)]
 mod pairing_fingerprint_tests {
     use super::*;
@@ -1020,21 +1036,5 @@ mod pairing_fingerprint_tests {
         );
         std::fs::write(granter_path(&cfg), "{}").unwrap();
         assert_ne!(first, pairing_fingerprint(&cfg));
-    }
-}
-
-/// What a withdrawal did, for the log: the stage and a short tag of the room, never its id or any content.
-fn log_withdrawal(outcome: &super::room_offer::WithdrawOutcome) {
-    use super::room_offer::{WithdrawOutcome, room_tag};
-    match outcome {
-        WithdrawOutcome::Removed { room_id } => {
-            tracing::info!(room = %room_tag(room_id), "a room was withdrawn: the agent no longer reads or answers there")
-        }
-        WithdrawOutcome::Unknown { room_id } => {
-            tracing::info!(room = %room_tag(room_id), "a room withdrawal named a room that is not recorded: nothing changed")
-        }
-        WithdrawOutcome::Ignored { room_id } => {
-            tracing::info!(room = %room_tag(room_id), "a room withdrawal is older than the room's offer: nothing changed")
-        }
     }
 }

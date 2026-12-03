@@ -127,3 +127,9 @@ multibase = "0.9"
 # Validates the vendored HCP golden documents against their Trust Task bundles (`tests/hcp_golden.rs`). Already in
 # the graph, at this version; no default features, so no network or file resolver: every bundle is self-contained.
 jsonschema = { version = "0.63", default-features = false }
+
+# BRANCH ONLY, WAITS FOR vta-sdk 0.103.0: `ConnectOptions::keep_inbox` (VTI #3015, merged, not yet on crates.io). The patch
+# also moves vti-secrets' own vta-sdk, so the graph has one. When 0.103.0 is published: delete this section, set the
+# two `vta-sdk` requirements above to "0.103", update the lock. Never merge this section into integration/agent-connect.
+[patch.crates-io]
+vta-sdk = { git = "https://github.com/OpenVTC/verifiable-trust-infrastructure", rev = "837dd4c61f9692125e4ca6bef7189d9988c53bfa" }

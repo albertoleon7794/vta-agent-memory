@@ -5583,8 +5583,7 @@ dependencies = [
 [[package]]
 name = "vta-sdk"
 version = "0.102.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a279d4384aff3d701f55ef7c9595563cc8a2b7ee8ed8eb21682c9e6e630d5045"
+source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -5636,8 +5635,7 @@ dependencies = [
 [[package]]
 name = "vta-signing"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97cb0d61ce4e3c329660514335c2d50277e94f8d616ef36e6b7c2be560868096"
+source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -5718,8 +5716,7 @@ dependencies = [
 [[package]]
 name = "vti-specs"
 version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f9c6ee3b4e1049f95e2bfcad844ddc39c8506db184413969b08eb92511d11b6"
+source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
 dependencies = [
  "trust-tasks-rs",
  "vti-specs-core",
@@ -5733,8 +5730,7 @@ dependencies = [
 [[package]]
 name = "vti-specs-core"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "811946699a2a28aa35cdc7473db9c8fc6a0ec87cc422951d213fc6c77bd3408a"
+source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5743,8 +5739,7 @@ dependencies = [
 [[package]]
 name = "vti-specs-hcp"
 version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe3bf3529e7d98775e1dfed2ed8e8134e9febf25b7d7ec683c7bcb320b19b5be"
+source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5753,8 +5748,7 @@ dependencies = [
 [[package]]
 name = "vti-specs-rooms"
 version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c7aed2ad1c03e821887ad16bbfcbf4c25fd23deab7a6b1e03a6f980b882a0f0"
+source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5763,8 +5757,7 @@ dependencies = [
 [[package]]
 name = "vti-specs-vta"
 version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b86adcc333ca92e587266a4be6d214a9985ad77a90164c54d480a713cd149876"
+source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5773,8 +5766,7 @@ dependencies = [
 [[package]]
 name = "vti-specs-vtc"
 version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c98bd6f3f4de5fa76c1127b9f20e143495d31d6dfd63d523be42d3bdf5fd3dfa"
+source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5783,8 +5775,7 @@ dependencies = [
 [[package]]
 name = "vti-specs-vtn"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6454b41b184434d7d690e47349b07df21f328e304f6da5aff2d6915d64fabad7"
+source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",

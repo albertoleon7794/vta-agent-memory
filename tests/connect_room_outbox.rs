@@ -973,7 +973,6 @@ async fn a_reply_queued_between_passes_is_written_within_a_second_not_at_the_nex
         ),
         async {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            assert!(h.posts.borrow().is_empty(), "nothing queued yet");
             queue_reply(&config, &line, "Done.", now())
                 .unwrap()
                 .unwrap();
@@ -981,9 +980,15 @@ async fn a_reply_queued_between_passes_is_written_within_a_second_not_at_the_nex
             stop.store(true, Ordering::SeqCst);
         }
     );
-    let posts = h.posts.borrow().clone();
-    assert_eq!(posts.len(), 1, "written without waiting for a pass");
-    assert_eq!(posts[0].1["payload"]["cleartext"]["body"], "Done.");
+    // The first pass's own read requests are posts too: count the reply's record.
+    let written: Vec<_> = h
+        .posts
+        .borrow()
+        .iter()
+        .filter(|p| p.1["payload"]["cleartext"]["body"] == "Done.")
+        .cloned()
+        .collect();
+    assert_eq!(written.len(), 1, "written without waiting for a pass");
     // The first pass, then one connection for the drain: not one per second.
     assert_eq!(links.load(Ordering::SeqCst), 2);
 }

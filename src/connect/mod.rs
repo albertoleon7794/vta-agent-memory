@@ -27,6 +27,7 @@ pub mod pair_mailbox;
 pub mod pair_protocol;
 pub mod pairing;
 pub mod persona;
+pub mod prefetch;
 pub mod profile;
 pub mod room_events;
 pub mod room_offer;

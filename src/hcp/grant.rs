@@ -35,7 +35,7 @@ pub const DEFAULT_RETRY_AFTER: u32 = 5;
 pub struct GrantThread {
     /// The thread every submission of this request carries.
     pub thread_id: String,
-    /// The four digits Keyring shows with the request ([`match_number`]).
+    /// The four digits the person types in Keyring for the request ([`match_number`]).
     pub match_number: String,
 }
 

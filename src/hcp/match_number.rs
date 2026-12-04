@@ -1,5 +1,5 @@
-//! The match number: four digits the agent shows next to the QR, and Keyring shows on the consent screen, so the
-//! person can tell the request on the phone is the one this agent made.
+//! The match number: four digits the agent shows next to the QR. The person types them on the phone after scanning
+//! (Keyring asks for them, with one try), so the request they approve is the one this agent made.
 //!
 //! Keyring's `matchNumber.ts` is the authority: the first four bytes of `SHA-256(threadId ‖ 0x00 ‖ vid)`, read
 //! big-endian, mod 10000, written as four digits with leading zeros. The vectors are the TS client's

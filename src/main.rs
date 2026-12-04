@@ -316,6 +316,22 @@ enum Command {
     /// Check the configured connection and context access.
     Doctor,
 
+    /// Print the instructions the MCP server gives its host, for a host that ignores server instructions: append
+    /// them to its own `AGENTS.md`. Connects to nothing. Plain memory by default; name how a paired agent's messages
+    /// reach the host to add that part.
+    Instructions {
+        /// The paired agent's messages are listed by the `inbox` tool, which the host polls (`serve --no-channel`).
+        #[arg(long, conflicts_with = "channel")]
+        inbox: bool,
+        /// The paired agent's messages are pushed as channel notifications (Claude Code's `serve`).
+        #[arg(long)]
+        channel: bool,
+        /// Add the `context_query` tool's part (a build with feature `hcp`).
+        #[cfg(feature = "hcp")]
+        #[arg(long)]
+        hcp: bool,
+    },
+
     /// Print the events from your Keyring app not yet shown, one JSON line each, and mark them shown. Never connects:
     /// `serve` owns the agent's mediator session; this reads the inbox it keeps.
     Inbox {
@@ -598,7 +614,7 @@ async fn main() -> anyhow::Result<()> {
                         // The turn gets the memory tools through the daemon's own session, never a second one.
                         let exe = std::env::current_exe()?;
                         let mcp =
-                            vta_agent_memory::turn_memory::write_mcp_config(&exe, &config_path)?;
+                            vta_agent_memory::turn_memory::TurnMemory::write(&exe, &config_path)?;
                         memory = true;
                         p.turn_command_with_memory(model.as_deref(), timeout, &mcp)?
                     } else {
@@ -651,6 +667,23 @@ async fn main() -> anyhow::Result<()> {
         } => import(&config_path, &file, replace, dry_run, &filter).await,
         Command::Rooms { action } => rooms(&config_path, action),
         Command::Doctor => doctor(&config_path).await,
+        Command::Instructions {
+            inbox,
+            channel,
+            #[cfg(feature = "hcp")]
+            hcp,
+        } => {
+            use vta_agent_memory::server::{Delivery, instructions_text};
+            let delivery = match (inbox, channel) {
+                (true, _) => Some(Delivery::Inbox),
+                (_, true) => Some(Delivery::Channel),
+                _ => None,
+            };
+            #[cfg(not(feature = "hcp"))]
+            let hcp = false;
+            println!("{}", instructions_text(delivery, hcp));
+            Ok(())
+        }
         Command::Inbox { follow } => {
             let paths = vta_agent_memory::connect::inbox::Paths::beside(&config_path);
             let mut out = std::io::stdout().lock();

@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 
 use crate::connect::hcp::events::{self, HcpPaths, kinds};
 use crate::connect::hcp::identity::{self, OwnerLock, session_key_for_hcp};
-use crate::connect::hcp::link::hcp_connect_link;
+use crate::connect::hcp::link::{LinkOrigin, hcp_connect_link_for};
 use crate::hcp::agent::{Agent, AgentError};
 use crate::hcp::correlate::ExchangeError;
 use crate::hcp::document::timestamp;
@@ -175,8 +175,33 @@ pub async fn pair_styled<T: HcpTransport>(
     paths: &HcpPaths,
     on_held: &mut (dyn FnMut(&Held) + Send),
 ) -> anyhow::Result<Paired> {
+    pair_for(
+        agent,
+        request,
+        qr,
+        fancy,
+        LinkOrigin::Terminal,
+        out,
+        paths,
+        on_held,
+    )
+    .await
+}
+
+/// [`pair_styled`] for a link of `origin`: a website's link carries the site marker (`link::ORIGIN_MEMBER`).
+#[allow(clippy::too_many_arguments)]
+pub async fn pair_for<T: HcpTransport>(
+    agent: &Agent<T>,
+    request: &GrantRequest,
+    qr: Qr,
+    fancy: bool,
+    origin: LinkOrigin,
+    out: &mut (dyn Write + Send),
+    paths: &HcpPaths,
+    on_held: &mut (dyn FnMut(&Held) + Send),
+) -> anyhow::Result<Paired> {
     let thread = agent.open_grant(request)?;
-    let link = hcp_connect_link(agent.vid(), &thread.thread_id)?;
+    let link = hcp_connect_link_for(agent.vid(), &thread.thread_id, origin)?;
     note(
         paths,
         kinds::LINK_SHOWN,

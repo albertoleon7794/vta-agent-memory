@@ -24,7 +24,7 @@ use vta_agent_memory::hcp::grant::{GRANT_REVOKED, GrantOutcome, Granted, Held};
 use vta_agent_memory::hcp::match_number::match_number;
 use vta_agent_memory::hcp::notice::{MemNoticeLog, NoticeLog};
 use vta_agent_memory::hcp::query::{DisclosedEntry, QueryEntries, QueryInput, QueryOutcome};
-use vta_agent_memory::hcp::results::{NO_ACCESS, WITHHELD};
+use vta_agent_memory::hcp::results::{NO_GRANT, WITHHELD};
 use vta_agent_memory::hcp::transport::MemTransport;
 use vta_agent_memory::hcp::uris;
 use vta_agent_memory::hcp::wire::{GrantRequest, GrantType, TrustTaskDoc};
@@ -925,7 +925,7 @@ async fn no_model_result_contains_a_held_or_recently_forgotten_token() {
     s.agent.query(&g.grant_id, &input()).await.unwrap();
     assert!(s.agent.grants().is_empty());
     let after = s.agent.query(&g.grant_id, &input()).await.unwrap();
-    assert_eq!(check("no grant", &after, &s.agent).text, NO_ACCESS);
+    assert_eq!(check("no grant", &after, &s.agent).text, NO_GRANT);
     for t in &tokens {
         let leaked = QueryOutcome::Entries(QueryEntries {
             grant_id: g.grant_id.clone(),

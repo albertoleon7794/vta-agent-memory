@@ -53,6 +53,9 @@ pub mod kinds {
     pub const RECONNECTED: &str = "reconnected";
     /// The socket could not be rebuilt (`why`).
     pub const OFFLINE: &str = "offline";
+    /// The agent stopped holding a grant because the VTA refused a query made under it (`grantId`, `source`:
+    /// `refused`, `code`). No revocation notice was involved.
+    pub const GRANT_ENDED: &str = "grant-ended";
     /// The agent gave its grant up (hcp/grants/relinquish, HCP V1) (`grantId`, `outcome`: `relinquished`, or
     /// `already-ended` when the VTA had ended it first).
     pub const RELINQUISHED: &str = "relinquished";

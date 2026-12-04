@@ -116,7 +116,7 @@ jobs:
         run: rustup target add "${{ matrix.target }}"
 
       - name: Build
-        run: cargo build --release --locked --target "${{ matrix.target }}"
+        run: cargo build --release --locked --features hcp --target "${{ matrix.target }}"
 
       # A cross-compiled binary cannot run here, so check its architecture instead of running it.
       - name: Check the architecture

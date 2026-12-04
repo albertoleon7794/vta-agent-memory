@@ -42,6 +42,9 @@ pub mod kinds {
     pub const REFUSED: &str = "refused";
     /// A revocation notice was processed (`noticeId`, `grantId`, `revokedAt`, `processedAt`). Also the notice log.
     pub const REVOKED: &str = "revoked";
+    /// A notice was not acted on (`typeUri`, `reason`, and `code` when `reason` is `refused`): names only, nothing
+    /// from the notice. Nothing is acknowledged or changed because of it.
+    pub const NOTICE_DROPPED: &str = "notice-dropped";
     /// The advisory consent notice arrived (`taskType`, `payloadDigest`).
     pub const CONSENT_GRANTED: &str = "consent-granted";
     /// A query was answered (`grantId`, `outcome`, `entries`): the count only, never the text.

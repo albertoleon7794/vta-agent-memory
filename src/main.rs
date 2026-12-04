@@ -683,9 +683,9 @@ async fn hcp_owner(
     .await?;
     let grant_id = match paired {
         Paired::Granted { grant_id, .. } => grant_id,
-        Paired::NotGranted { code, message } => {
+        Paired::NotGranted { message, .. } => {
             owner.close().await;
-            anyhow::bail!("not approved ({code}): {message}");
+            anyhow::bail!("{message}");
         }
     };
     let mut out = std::io::stdout();

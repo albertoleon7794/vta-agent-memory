@@ -142,6 +142,21 @@ pub type OnRevoked = Box<dyn Fn(&ProcessedNotice) + Send + Sync>;
 /// Called once per consent digest. Advisory.
 pub type OnConsentGranted = Box<dyn Fn(&ConsentGrantedNotice) + Send + Sync>;
 
+/// A notice the agent did not act on, by name only: its type and why. Never its content, its ids or any token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedNotice {
+    /// The notice's type URI, without its fragment.
+    pub type_uri: String,
+    /// Why: one of [`NoticeError::reason`]'s names, `refused` (then `code` says which answer was sent back), or
+    /// `queue-full`.
+    pub reason: &'static str,
+    /// The `trust-task-error` code answered, for `refused`.
+    pub code: Option<String>,
+}
+
+/// Called once for each notice the agent drops (see [`DroppedNotice`]). Advisory: nothing waits on it.
+pub type OnDropped = Box<dyn Fn(&DroppedNotice) + Send + Sync>;
+
 /// What the agent did with a push.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoticeHandled {
@@ -207,6 +222,22 @@ impl fmt::Display for NoticeError {
     }
 }
 
+impl NoticeError {
+    /// A short name for why the push was dropped, safe to keep: it carries nothing from the notice. `None` for an
+    /// error that is not a drop (the notice was handled, and only our answer failed).
+    pub fn reason(&self) -> Option<&'static str> {
+        Some(match self {
+            NoticeError::Unsupported { .. } => return None,
+            NoticeError::NotForThisAgent { .. } => "recipient-mismatch",
+            NoticeError::NotFromTheProvider { .. } => "issuer-mismatch",
+            NoticeError::NoIssuedAt => "no-issued-at",
+            NoticeError::FromTheFuture => "issued-in-future",
+            NoticeError::Payload(_) => "payload-invalid",
+            NoticeError::Document(_) => return None,
+        })
+    }
+}
+
 impl std::error::Error for NoticeError {}
 
 /// The consent digests already reported, oldest first.
@@ -233,6 +264,30 @@ impl SeenConsents {
 }
 
 impl<T: HcpTransport> Agent<T> {
+    /// Tells `on_dropped` of a notice `outcome` shows was not acted on: refused, or dropped with nothing sent back.
+    pub(crate) fn report_dropped(
+        &self,
+        type_uri: &str,
+        outcome: &Result<NoticeHandled, NoticeError>,
+    ) {
+        let Some(on_dropped) = &self.on_dropped else {
+            return;
+        };
+        let (reason, code) = match outcome {
+            Ok(NoticeHandled::Refused { code }) => ("refused", Some(code.clone())),
+            Err(e) => match e.reason() {
+                Some(reason) => (reason, None),
+                None => return,
+            },
+            Ok(_) => return,
+        };
+        on_dropped(&DroppedNotice {
+            type_uri: uris::base(type_uri).to_string(),
+            reason,
+            code,
+        });
+    }
+
     /// Handles one push (as [`Agent::pump`] routes it). [`Agent::serve`] calls it for each.
     pub async fn on_push(&self, push: Received) -> Result<NoticeHandled, NoticeError> {
         let doc = &push.doc;

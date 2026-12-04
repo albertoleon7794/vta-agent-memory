@@ -44,7 +44,9 @@ use vta_sdk::trust_task_sign::HolderKey;
 use super::clock::Clock;
 use super::correlate::{self, ExchangeError, Received};
 use super::document::{self, DocumentError};
-use super::notice::{MemNoticeLog, NoticeLog, OnConsentGranted, OnRevoked, SeenConsents};
+use super::notice::{
+    MemNoticeLog, NoticeLog, OnConsentGranted, OnDropped, OnRevoked, SeenConsents,
+};
 use super::reply::{DEFAULT_CLOCK_SKEW, ReplyChecker, ReplyError};
 use super::transport::{HcpTransport, TransportError};
 use super::wallet::{GrantView, Wallet};
@@ -163,6 +165,7 @@ pub struct Agent<T> {
     pub(crate) notice_log: Arc<dyn NoticeLog>,
     pub(crate) on_revoked: Option<OnRevoked>,
     pub(crate) on_consent_granted: Option<OnConsentGranted>,
+    pub(crate) on_dropped: Option<OnDropped>,
     pub(crate) seen_consents: Mutex<SeenConsents>,
     /// How many pushes [`Agent::serve`] has read and not yet finished handling (a notice's acknowledgement included).
     pub(crate) pushes_pending: tokio::sync::watch::Sender<usize>,
@@ -205,6 +208,7 @@ impl<T: HcpTransport> Agent<T> {
             notice_log: Arc::new(MemNoticeLog::default()),
             on_revoked: None,
             on_consent_granted: None,
+            on_dropped: None,
             seen_consents: Mutex::default(),
             pushes_pending: tokio::sync::watch::Sender::new(0),
             discovery_gate: true,
@@ -238,6 +242,17 @@ impl<T: HcpTransport> Agent<T> {
         self
     }
 
+    /// Calls `f` once for each notice the agent drops: not for it, not from the provider, dated ahead of the clock,
+    /// malformed, refused, or shed for want of room. It is told the type and the reason, never the content.
+    /// Advisory: nothing waits on it, and what is acknowledged is the same with or without it.
+    pub fn on_dropped(
+        mut self,
+        f: impl Fn(&super::notice::DroppedNotice) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_dropped = Some(Box::new(f));
+        self
+    }
+
     /// Waits, at most `limit`, until every push [`Agent::serve`] has read is handled: a revocation notice's
     /// acknowledgement sent (or failed). A host calls it before it stops the receive loop and shuts the transport, so
     /// an acknowledgement in flight is not cut off (the VTA re-sends a notice only while the agent is online). Answers
@@ -267,14 +282,23 @@ impl<T: HcpTransport> Agent<T> {
                     | tokio::sync::mpsc::error::TrySendError::Closed(p) => p.doc.type_uri.clone(),
                 };
                 tracing::warn!(type_uri, "HCP: dropped a push: too many wait to be handled");
+                if let Some(on_dropped) = &self.on_dropped {
+                    on_dropped(&super::notice::DroppedNotice {
+                        type_uri: super::uris::base(&type_uri).to_string(),
+                        reason: "queue-full",
+                        code: None,
+                    });
+                }
             }
         });
         let handling = async {
             while let Some(push) = rx.recv().await {
                 let type_uri = push.doc.type_uri.clone();
-                if let Err(e) = self.on_push(push).await {
+                let outcome = self.on_push(push).await;
+                if let Err(e) = &outcome {
                     tracing::warn!(error = %e, type_uri, "HCP: a push was dropped");
                 }
+                self.report_dropped(&type_uri, &outcome);
                 pending.send_modify(|n| *n = n.saturating_sub(1));
             }
         };
@@ -336,9 +360,11 @@ impl<T: HcpTransport> Agent<T> {
                 "HCP: a push came on a request's thread; handled as a push, not taken as the reply"
             );
             let type_uri = reply.doc.type_uri.clone();
-            if let Err(e) = self.on_push(reply).await {
+            let outcome = self.on_push(reply).await;
+            if let Err(e) = &outcome {
                 tracing::warn!(error = %e, type_uri, "HCP: a push was dropped");
             }
+            self.report_dropped(&type_uri, &outcome);
             return Err(AgentError::Protocol(
                 "a push came on the request's thread instead of a reply".to_string(),
             ));

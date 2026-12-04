@@ -44,6 +44,8 @@ tools (a read-only shell, web search) are not removed. The daemon only ever runs
 neither sees a stranger's text. The `exec` argv is pinned by a unit test; whether a real Codex turn lists and calls
 the tool is the live cell below, NOT RUN.
 
+Codex 0.174.0 probes a stdio MCP server with `server/discover` first and drops that process, then starts a second one that sends `initialize`; each turn therefore starts the tools server twice.
+
 `daemon -- <turn command>` still runs any other program, with the JSON line as input (step 7.19).
 
 **Assumption (plan §11 Q6 (f), still open):** the daemon drives a model through a CLI and has no SDK dependency, as

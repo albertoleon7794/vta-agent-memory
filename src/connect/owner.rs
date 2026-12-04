@@ -325,6 +325,30 @@ struct Heartbeat {
     wanted: Option<HeartbeatReason>,
 }
 
+/// The HCP binding's part of the owner: the HCP identity's key and what was already queued (`hcp` builds only).
+#[cfg(feature = "hcp")]
+struct HcpBindingState {
+    key: vta_sdk::trust_task_sign::HolderKey,
+    /// The pairing and HCP identity a binding was last queued for; `None` before the first, and after Keyring sends an
+    /// introduction again.
+    queued_for: Option<BindingQueued>,
+}
+
+/// Kept in `connect-hcp-binding.json`: a binding is queued once per chat identity and HCP identity.
+#[cfg(feature = "hcp")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BindingQueued {
+    chat_did: String,
+    hcp_client: String,
+}
+
+/// Where the binding's place is kept, beside the configuration.
+#[cfg(feature = "hcp")]
+pub fn hcp_binding_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("connect-hcp-binding.json")
+}
+
 /// The owner's inbound side.
 pub struct Owner {
     config_path: PathBuf,
@@ -343,6 +367,9 @@ pub struct Owner {
     queue_file_unusable: bool,
     /// The heartbeat, for an owner that runs the session ([`Self::with_heartbeat`]); `None` sends none.
     heartbeat: Option<Heartbeat>,
+    /// The HCP binding, for an owner given the HCP identity's key ([`Self::with_hcp_binding`]); `None` sends none.
+    #[cfg(feature = "hcp")]
+    hcp_binding: Option<HcpBindingState>,
 }
 
 impl Owner {
@@ -365,6 +392,8 @@ impl Owner {
             unconfirmed: Vec::new(),
             queue_file_unusable: false,
             heartbeat: None,
+            #[cfg(feature = "hcp")]
+            hcp_binding: None,
         };
         let mut owner = owner;
         owner.reload_outgoing(now);
@@ -542,6 +571,79 @@ impl Owner {
         self
     }
 
+    /// Tell Keyring which HCP identity belongs to this agent: one `keyring/agent/hcp-binding/1.0` message per
+    /// pairing ([`super::hcp::binding`]), signed by `K_a` and countersigned by `hcp_key`. Only the owner that runs the
+    /// agent's session is given the key, as with [`Self::with_heartbeat`].
+    #[cfg(feature = "hcp")]
+    pub fn with_hcp_binding(mut self, hcp_key: vta_sdk::trust_task_sign::HolderKey) -> Self {
+        let queued_for = load(&hcp_binding_path(&self.config_path));
+        self.hcp_binding = Some(HcpBindingState {
+            key: hcp_key,
+            queued_for,
+        });
+        self
+    }
+
+    /// Queue the binding when this pairing has none queued for the current HCP identity. Nothing before an
+    /// introduction, without `K_a`'s key, or without an HCP key. The place is kept after the message is queued, so a
+    /// failed write sends the binding again (at least once, never none).
+    #[cfg(feature = "hcp")]
+    pub async fn queue_hcp_binding_if_due(&mut self, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        let (Some(introduced), Some(agent_key), Some(state)) = (
+            self.introduced.clone(),
+            self.agent_key.clone(),
+            self.hcp_binding.as_ref(),
+        ) else {
+            return Ok(false);
+        };
+        let here = BindingQueued {
+            chat_did: introduced.chat_did.clone(),
+            hcp_client: state.key.holder_did().to_string(),
+        };
+        if state.queued_for.as_ref() == Some(&here) {
+            return Ok(false);
+        }
+        let id = super::envelope::new_envelope_id()?;
+        let body = super::hcp::binding::sign(
+            &agent_key,
+            &state.key,
+            &self.vta_did,
+            &introduced.chat_did,
+            &id,
+            now,
+        )
+        .await?;
+        let kind = super::hcp::binding::HCP_BINDING;
+        self.outgoing.retain(|o| o.msg_type != kind);
+        self.unconfirmed.retain(|o| o.msg_type != kind);
+        let queued = super::mediator::Outgoing {
+            recipient: introduced.chat_did,
+            msg_type: kind.to_string(),
+            body,
+        };
+        self.outgoing.push_back(queued.clone());
+        self.unconfirmed.push(queued);
+        self.persist_outgoing();
+        if let Err(e) = save(&hcp_binding_path(&self.config_path), &here) {
+            tracing::warn!(error = %e, "the HCP binding's place could not be kept; it is queued again at the next start");
+        }
+        if let Some(state) = self.hcp_binding.as_mut() {
+            state.queued_for = Some(here);
+        }
+        tracing::debug!("an HCP binding to the owner is queued");
+        Ok(true)
+    }
+
+    /// Keyring sent an introduction the agent already has, which it does only while it has not heard from the agent:
+    /// a binding sent in that time may not have been kept, so the next refill queues one again.
+    #[cfg(feature = "hcp")]
+    fn forget_hcp_binding_queued(&mut self) {
+        if let Some(state) = self.hcp_binding.as_mut() {
+            state.queued_for = None;
+        }
+        let _ = std::fs::remove_file(hcp_binding_path(&self.config_path));
+    }
+
     /// Send heartbeats to the introduced `chatDid` ([`HeartbeatReason`]): only the owner that runs the agent's session
     /// (`serve` holding the chat, or `daemon`) is built with this, so no other process speaks for the agent.
     pub fn with_heartbeat(mut self) -> Self {
@@ -641,7 +743,9 @@ impl Owner {
         match outcome {
             Ok(Handled::Introduced(_)) => self.want_heartbeat(HeartbeatReason::Introduced),
             Ok(Handled::IntroductionRefused(why)) if why == "repeated" => {
-                self.want_heartbeat(HeartbeatReason::IntroductionRepeated)
+                self.want_heartbeat(HeartbeatReason::IntroductionRepeated);
+                #[cfg(feature = "hcp")]
+                self.forget_hcp_binding_queued();
             }
             _ => {}
         }
@@ -985,6 +1089,10 @@ impl InboundSink for Owner {
     async fn refill(&mut self) {
         if let Err(e) = self.queue_heartbeat_if_due(Utc::now()).await {
             tracing::warn!(error = %e, "a heartbeat to the owner could not be signed; it is tried again");
+        }
+        #[cfg(feature = "hcp")]
+        if let Err(e) = self.queue_hcp_binding_if_due(Utc::now()).await {
+            tracing::warn!(error = %e, "the HCP binding could not be signed; it is tried again");
         }
         let (Some(introduced), Some(key)) = (self.introduced.clone(), self.agent_key.clone())
         else {

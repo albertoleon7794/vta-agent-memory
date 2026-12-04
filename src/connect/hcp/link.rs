@@ -25,6 +25,23 @@ pub const HCP_CONNECT_TYPE_ABSOLUTE: &str = "https://link.trustoverip.org/vti/fl
 
 const MEMBERS: [&str; 3] = ["_from", "_id", "_type"];
 
+/// The member that says where a link came from, and the one value it takes: `_c=site`, the example the plan's W3 gives
+/// (agent-connect plan companion 2026-12-03-bam-2, section 1.4). Written only for a link a website asked for; a link
+/// without it is a terminal agent's. Keyring's reader takes exactly `_from`, `_id` and `_type` until it learns this
+/// member, so a phone that has not refuses a site link: use it only with a Keyring that reads it.
+pub const ORIGIN_MEMBER: &str = "_c";
+pub const ORIGIN_SITE: &str = "site";
+
+/// Where a connect link is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinkOrigin {
+    /// A person's own terminal: the three members, as always.
+    #[default]
+    Terminal,
+    /// A website: the same three members and `_c=site`, for the phone to show website wording.
+    Site,
+}
+
 /// A connect link's parts, as the reader returns them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HcpConnectLink {
@@ -116,13 +133,26 @@ fn decode_uri_component(s: &str) -> Option<String> {
 
 /// The link's parts, or `None` when `text` is not exactly an HCP connect link: Keyring's `readHcpConnectLink`.
 pub fn read_hcp_connect_link(text: &str) -> Option<HcpConnectLink> {
+    read_members(text, false).map(|(link, _)| link)
+}
+
+/// [`read_hcp_connect_link`], also taking the origin member (`allow_origin`), with the origin it names.
+fn read_members(text: &str, allow_origin: bool) -> Option<(HcpConnectLink, LinkOrigin)> {
     if text.len() > MAX_LINK_BYTES {
         return None;
     }
     let fragment = text.strip_prefix(prefix().as_str())?;
     let mut values: [Option<String>; 3] = [None, None, None];
+    let mut origin: Option<LinkOrigin> = None;
     for part in fragment.split('&') {
         let (name, value) = part.split_once('=')?;
+        if allow_origin && name == ORIGIN_MEMBER {
+            if origin.is_some() || value != ORIGIN_SITE {
+                return None;
+            }
+            origin = Some(LinkOrigin::Site);
+            continue;
+        }
         let at = MEMBERS.iter().position(|m| *m == name)?;
         if values[at].is_some() {
             return None;
@@ -138,30 +168,49 @@ pub fn read_hcp_connect_link(text: &str) -> Option<HcpConnectLink> {
     if type_ != HCP_CONNECT_TYPE && type_ != HCP_CONNECT_TYPE_ABSOLUTE {
         return None;
     }
-    Some(HcpConnectLink {
-        thread_id: format!("urn:uuid:{uuid}"),
-        client_vid,
-        uuid,
-    })
+    Some((
+        HcpConnectLink {
+            thread_id: format!("urn:uuid:{uuid}"),
+            client_vid,
+            uuid,
+        },
+        origin.unwrap_or_default(),
+    ))
 }
 
 /// The connect link for the grant request on `thread_id` from `client_vid`. Refused when the reader would refuse it,
 /// so it never writes a link the phone cannot read back.
 pub fn hcp_connect_link(client_vid: &str, thread_id: &str) -> Result<String, HcpLinkError> {
+    hcp_connect_link_for(client_vid, thread_id, LinkOrigin::Terminal)
+}
+
+/// [`hcp_connect_link`] for `origin`: a [`LinkOrigin::Site`] link carries `_c=site` after the three members.
+pub fn hcp_connect_link_for(
+    client_vid: &str,
+    thread_id: &str,
+    origin: LinkOrigin,
+) -> Result<String, HcpLinkError> {
     let uuid = thread_id
         .strip_prefix("urn:uuid:")
         .filter(|u| is_lower_v4_uuid(u))
         .ok_or_else(|| HcpLinkError::BadThread(thread_id.to_string()))?;
-    let link = format!(
+    let mut link = format!(
         "{}_from={}&_id={uuid}&_type={HCP_CONNECT_TYPE}",
         prefix(),
         encode_from(client_vid)
     );
+    if origin == LinkOrigin::Site {
+        link.push_str(&format!("&{ORIGIN_MEMBER}={ORIGIN_SITE}"));
+    }
     if link.len() > MAX_LINK_BYTES {
         return Err(HcpLinkError::TooLong(link.len()));
     }
-    match read_hcp_connect_link(&link) {
-        Some(read) if read.client_vid == client_vid && read.thread_id == thread_id => Ok(link),
+    match read_members(&link, true) {
+        Some((read, got))
+            if read.client_vid == client_vid && read.thread_id == thread_id && got == origin =>
+        {
+            Ok(link)
+        }
         _ => Err(HcpLinkError::VidNotAccepted(client_vid.to_string())),
     }
 }
@@ -187,6 +236,25 @@ mod tests {
         assert_eq!(read.client_vid, VID);
         assert_eq!(read.uuid, UUID);
         assert_eq!(read.thread_id, format!("urn:uuid:{UUID}"));
+    }
+
+    #[test]
+    fn a_site_link_adds_the_marker_and_a_terminal_link_never_has_it() {
+        let thread = format!("urn:uuid:{UUID}");
+        let site = hcp_connect_link_for(VID, &thread, LinkOrigin::Site).unwrap();
+        assert_eq!(site, format!("{}&_c=site", link()));
+        assert!(site.len() <= MAX_LINK_BYTES);
+        let terminal = hcp_connect_link_for(VID, &thread, LinkOrigin::Terminal).unwrap();
+        assert_eq!(terminal, link());
+        assert!(!hcp_connect_link(VID, &thread).unwrap().contains("_c="));
+        // The strict reader (Keyring's, rule for rule) still takes exactly three members.
+        assert!(read_hcp_connect_link(&site).is_none());
+        assert!(read_hcp_connect_link(&terminal).is_some());
+        // The marker reads back, and only as `site`, once.
+        let (read, origin) = read_members(&site, true).unwrap();
+        assert_eq!((read.uuid.as_str(), origin), (UUID, LinkOrigin::Site));
+        assert!(read_members(&format!("{}&_c=other", link()), true).is_none());
+        assert!(read_members(&format!("{site}&_c=site"), true).is_none());
     }
 
     #[test]

@@ -371,6 +371,10 @@ struct HcpConnectArgs {
     /// Print the link without a QR code.
     #[arg(long)]
     no_qr: bool,
+    /// The link is for a website's page, not your own terminal: add the site marker (`_c=site`) so the phone can
+    /// show website wording. Use it only with a Keyring that reads the marker.
+    #[arg(long)]
+    from_site: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -671,11 +675,17 @@ async fn hcp_owner(
         use std::io::IsTerminal;
         cli_hcp::fancy_number(std::io::stderr().is_terminal())
     };
-    let paired = cli_hcp::pair_styled(
+    let origin = if args.from_site {
+        vta_agent_memory::connect::hcp::link::LinkOrigin::Site
+    } else {
+        Default::default()
+    };
+    let paired = cli_hcp::pair_for(
         &owner.agent,
         &ask.request(),
         qr,
         fancy,
+        origin,
         &mut talk,
         &owner.paths,
         &mut |_| {},

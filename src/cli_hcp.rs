@@ -346,6 +346,18 @@ pub async fn ask<T: HcpTransport>(
                 }
             }
             Ok(outcome) => {
+                if let QueryOutcome::Refused {
+                    code,
+                    grant_forgotten: true,
+                    ..
+                } = &outcome
+                {
+                    note(
+                        paths,
+                        kinds::GRANT_ENDED,
+                        json!({ "grantId": grant_id, "source": "refused", "code": code }),
+                    );
+                }
                 // "Answers on" (B8): kept for the room hook, in code; never part of the model's view.
                 let until = agent
                     .grant(grant_id)

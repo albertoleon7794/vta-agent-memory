@@ -1,7 +1,7 @@
 //! The `hcp` command line: the HCP Context Client's owner CLI (v2 plan §6 P6). Behind the `hcp` feature.
 //!
 //! - **`hcp connect`** connects as the HCP identity, shows the connect link (a QR code, the link, and the four-digit
-//!   match number the phone shows too), waits through the hold until the person approves on the phone, then answers
+//!   match number the person types on the phone), waits through the hold until the person approves on the phone, then answers
 //!   questions read one per line on stdin, each answer one JSON line on stdout, until end of input, `quit`, or the
 //!   person revokes the grant. Revocation notices are handled the whole time.
 //! - **`hcp ask <question>…`** does the same with the questions given, then stops.

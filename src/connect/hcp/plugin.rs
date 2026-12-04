@@ -5,7 +5,7 @@
 //!   applied in code ([`super::directives`]). Every reply passes the token guard once more as a whole
 //!   ([`ContextQuery::contains_token`]).
 //! - **Approval.** With no grant, the first call asks for one and answers with the connect link and the match number
-//!   for the person to approve on their phone; the hold runs in the background. A later call answers the question as
+//!   for the person to type on their phone, where they then approve; the hold runs in the background. A later call answers the question as
 //!   soon as the grant arrives (waiting a little for it), or says it is still waiting, or that it was not approved.
 //! - **Revocation** (working assumption A3, option c: `HostContract` unchanged). The notice is handled by L1 and
 //!   recorded in `hcp-events.jsonl` by the file notice log; the next `context_query` answers that the person revoked
@@ -83,8 +83,8 @@ impl ContextReply {
 /// The words of each reply. Our own; nothing the provider sent.
 pub mod words {
     pub const APPROVAL_NEEDED: &str = "The person must approve this on their phone before you can read their \
-        context. Show them the link (they open it, or scan it, in Keyring) and ask them to type the match number \
-        on their phone when it asks. Then call context_query again.";
+        context. Show them the link and the four-digit match number: they open the link (or scan it) in Keyring, type \
+        the number there when it asks (one try), then approve. Then call context_query again.";
     pub const WAITING: &str = "Still waiting for the person to approve on their phone. Remind them of the link and \
         the match number, then call context_query again.";
     pub const REVOKED: &str = "The person revoked this assistant's access to their context. Do not ask again unless \
@@ -548,6 +548,29 @@ impl<T: HcpTransport + 'static> ContextQuery for OwnedHcp<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The person types the four digits in Keyring after opening the link; the phone does not show them.
+    #[test]
+    fn the_words_say_the_person_types_the_number() {
+        assert!(words::APPROVAL_NEEDED.contains("type"));
+        assert!(words::APPROVAL_NEEDED.contains("one try"));
+        let skill = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/agent-memory/SKILL.md"),
+        )
+        .unwrap();
+        let hcp = &skill[skill.find("## The person's own context").unwrap()..];
+        assert!(hcp.contains("type the number there"));
+        for text in [words::APPROVAL_NEEDED, words::WAITING, hcp] {
+            for wrong in [
+                "same number",
+                "same match number",
+                "shows the number",
+                "compare the number",
+            ] {
+                assert!(!text.contains(wrong), "{wrong}");
+            }
+        }
+    }
 
     #[test]
     fn only_known_refusal_codes_reach_the_model() {

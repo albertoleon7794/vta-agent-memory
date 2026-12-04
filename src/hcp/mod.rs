@@ -23,7 +23,7 @@
 //! - [`reply`]: the checks a reply passes before it is used (sender, thread, freshness, replay, proof, shape).
 //! - [`agent`]: one HCP identity and its provider, over one transport.
 //! - [`grant`]: asking for a grant and waiting through the hold.
-//! - [`match_number`]: the four digits the person compares on the phone.
+//! - [`match_number`]: the four digits the person types on the phone.
 //! - [`wallet`]: the grants and tokens held, in memory only; views without tokens.
 //! - [`query`]: querying the person's context under a grant, each copy's `useUntil` capped.
 //! - [`own_grant`]: HCP V1's reads of the agent's own grant (hcp/grants/read-own) and its relinquishment

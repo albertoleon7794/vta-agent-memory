@@ -893,6 +893,7 @@ pub mod owner {
     ) -> (Arc<Agent<T>>, tokio::sync::watch::Receiver<Vec<String>>) {
         let (tx, rx) = tokio::sync::watch::channel(Vec::new());
         let consent_paths = paths.clone();
+        let dropped_paths = paths.clone();
         let answers_path = paths.answers.clone();
         let log: Arc<dyn NoticeLog> = Arc::new(FileNoticeLog::new(paths.clone()));
         let agent = Agent::new(key, vta_did, transport, resolver, clock, config)
@@ -902,6 +903,13 @@ pub mod owner {
                 // A permit counts only while its grant is held (B8).
                 crate::connect::hcp::answers::forget_permit(&answers_path, Some(&n.grant_id));
                 tx.send_modify(|ids| ids.push(n.grant_id.clone()));
+            })
+            .on_dropped(move |d| {
+                let mut detail = json!({ "typeUri": d.type_uri, "reason": d.reason });
+                if let Some(code) = &d.code {
+                    detail["code"] = json!(code);
+                }
+                note(&dropped_paths, kinds::NOTICE_DROPPED, detail)
             })
             .on_consent_granted(move |n| {
                 note(

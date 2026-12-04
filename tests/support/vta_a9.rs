@@ -574,6 +574,14 @@ impl FakeVta {
         gate
     }
 
+    /// `doc` signed as this VTA (its issuer must be the VTA's VID): a notice the fake would not send itself.
+    pub async fn sign_as_vta(&self, doc: TrustTaskDoc) -> String {
+        document::sign(doc, &self.key)
+            .await
+            .expect("the fake signs")
+            .text
+    }
+
     /// Pushes `text` as is to the agent `vid` (a forged or malformed notice), waiting at most a second for an
     /// answer; returns it.
     pub async fn push_raw(&self, vid: &str, text: &str) -> Option<TrustTaskDoc> {

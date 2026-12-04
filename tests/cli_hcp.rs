@@ -27,7 +27,7 @@ use vta_agent_memory::connect::hcp::events::{self, HcpPaths, kinds};
 use vta_agent_memory::connect::hcp::identity::{OwnerLock, owner_lock_dir_in, session_key_for_hcp};
 use vta_agent_memory::connect::hcp::link::read_hcp_connect_link;
 use vta_agent_memory::hcp::agent::{Agent, AgentConfig};
-use vta_agent_memory::hcp::clock::ManualClock;
+use vta_agent_memory::hcp::clock::{Clock, ManualClock};
 use vta_agent_memory::hcp::match_number::match_number;
 use vta_agent_memory::hcp::transport::MemTransport;
 use vta_agent_memory::hcp::wire::GrantRequest;
@@ -442,6 +442,115 @@ async fn a_revocation_stops_the_session_and_is_kept_once_across_a_restart() {
     assert_eq!(again.thread_id, first.notice.thread_id);
     assert!(revoked_after.borrow().is_empty(), "not handled again");
     assert_eq!(revoked_lines(), 1, "kept once");
+}
+
+/// A notice the agent drops is named in the events file (what and why, nothing from the notice), and what is
+/// acknowledged does not change: nothing is sent back for a notice that is not for it or is dated ahead of its
+/// clock, and a refusal is answered as before.
+#[tokio::test]
+async fn a_dropped_notice_is_named_in_the_events_file_with_its_reason() {
+    use vta_agent_memory::hcp::document;
+    use vta_agent_memory::hcp::uris;
+    let s = setup();
+    let (paired, _) = pair(&s, Qr::None).await;
+    let grant = grant_id(&paired);
+    let first = s.vta.send_notice(&grant, true).await;
+    let revoked_before = events::read_events(&s.paths.events)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == kinds::REVOKED)
+        .count();
+    s.agent.transport().close();
+    let dropped = || -> Vec<Value> {
+        events::read_events(&s.paths.events)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kinds::NOTICE_DROPPED)
+            .map(|e| e.detail)
+            .collect()
+    };
+
+    // Another agent's notice: not for this one. Nothing is sent back.
+    let (did, private_key, _) = generate_did_key().unwrap();
+    let other = HolderKey::from_did_key(&did, private_key).unwrap();
+    let (b, _) = agent_on(&other, &s.vta, s.vta.connect_for(&did), &s.clock, &s.paths);
+    assert!(s.vta.push_raw(b.vid(), &first.text).await.is_none());
+    assert_eq!(
+        dropped(),
+        vec![json!({ "typeUri": uris::GRANTS_REVOKED, "reason": "recipient-mismatch" })]
+    );
+
+    // This agent after a restart, its clock ten minutes behind the VTA's: the notice is dated ahead of it.
+    let behind = ManualClock::at(s.clock.now() - chrono::Duration::minutes(10));
+    let (a, _) = agent_on(
+        &s.key,
+        &s.vta,
+        s.vta.connect_for(s.agent.vid()),
+        &behind,
+        &s.paths,
+    );
+    assert!(s.vta.push_raw(a.vid(), &first.text).await.is_none());
+    assert_eq!(dropped()[1]["reason"], "issued-in-future");
+
+    // Signed by the VTA, but its thread is not its noticeId.
+    let payload = json!({
+        "grantId": grant,
+        "noticeId": "urn:uuid:a-notice",
+        "revokedAt": document::timestamp(s.clock.now()),
+    });
+    let doc = document::unsigned(
+        uris::GRANTS_REVOKED,
+        payload,
+        &s.vta.vid,
+        a.vid(),
+        Some("urn:uuid:another-thread"),
+        behind.now(),
+    )
+    .unwrap();
+    let text = s.vta.sign_as_vta(doc).await;
+    assert!(s.vta.push_raw(a.vid(), &text).await.is_none());
+    assert_eq!(dropped()[2]["reason"], "payload-invalid");
+
+    // Unsigned: refused with proofInvalid, as before, and named.
+    let unsigned = document::unsigned(
+        uris::GRANTS_REVOKED,
+        json!({ "grantId": grant, "noticeId": "urn:uuid:n2", "revokedAt": document::timestamp(s.clock.now()) }),
+        &s.vta.vid,
+        a.vid(),
+        Some("urn:uuid:n2"),
+        behind.now(),
+    )
+    .unwrap();
+    let answer = s
+        .vta
+        .push_raw(a.vid(), &serde_json::to_string(&unsigned).unwrap())
+        .await
+        .expect("a refusal is still answered");
+    assert_eq!(answer.payload["code"], "proofInvalid");
+    assert_eq!(
+        dropped()[3],
+        json!({ "typeUri": uris::GRANTS_REVOKED, "reason": "refused", "code": "proofInvalid" })
+    );
+
+    // Names only: no id, no DID, no token in any of it, and nothing was recorded as revoked.
+    let all = serde_json::to_string(&dropped()).unwrap();
+    for secret in [
+        grant.as_str(),
+        s.vta.vid.as_str(),
+        a.vid(),
+        b.vid(),
+        "urn:uuid:n2",
+        "token",
+    ] {
+        assert!(!all.contains(secret), "{secret} in {all}");
+    }
+    assert_eq!(dropped().len(), 4);
+    let revoked_after = events::read_events(&s.paths.events)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == kinds::REVOKED)
+        .count();
+    assert_eq!(revoked_before, revoked_after);
 }
 
 /// A question that arrives after the notice was handled but before its acknowledgement was sent: the session says it

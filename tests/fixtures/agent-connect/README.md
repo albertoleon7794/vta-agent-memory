@@ -67,3 +67,10 @@ only, the agent's verdicts for a typed number, and the entry rule for it; `src/c
 the agent's half to every case. `fingerprint.json` is held by a test in `src/connect/pair_protocol/names.rs` and
 `mediators.json` (the `_m` registry and its link cases) by tests in `src/connect/pair_protocol/registry.rs`. An earlier
 copy of `mediators.json` (the registry alone, without the link cases) is replaced by this one.
+
+`hcp-binding.json` is **produced here**, not copied: the agent's binding of its chat identity to its separate HCP
+identity, `keyring/agent/hcp-binding/1.0` (plan §11 Q11), as one signed chat control message. It holds the valid
+envelope and payload, and fourteen refusals each made by one change, with the rules and their order in `rules`. The
+members, the encoding and the type name are proposed here, so the wallet repository may adopt the file or correct it.
+`tests/connect_hcp_binding.rs` holds the plugin's builder and check to it, and rewrites it with
+`WRITE_HCP_BINDING_VECTOR=1 cargo test --features hcp --test connect_hcp_binding -- --ignored write_the_vector`.

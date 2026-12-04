@@ -1244,6 +1244,22 @@ fn paired_session(config_path: &std::path::Path) -> Option<String> {
         .filter(|k| k.starts_with("connect:"))
 }
 
+/// The HCP identity's key at this configuration's VTA, if one was minted (never mints one).
+#[cfg(feature = "hcp")]
+fn hcp_binding_key(cfg: &Config) -> Option<vta_sdk::trust_task_sign::HolderKey> {
+    use vta_agent_memory::connect::hcp::identity::session_key_for_hcp;
+    let store = vta_sdk::session::SessionStore::new(
+        &cfg.identity.service_name,
+        cfg.identity.sessions_dir.clone(),
+    );
+    let session = store.loaded_session(&session_key_for_hcp(&cfg.identity.vta_did))?;
+    vta_sdk::trust_task_sign::HolderKey::from_did_key(
+        &session.client_did,
+        &session.private_key_multibase,
+    )
+    .ok()
+}
+
 /// Run the owner over the client `lazy` connects, until `serve` ends. The pairing is read when the owner opens and
 /// again whenever it changes on disk (a new `pair`): the owner is then reopened on the new pairing, on a fresh
 /// connection, instead of carrying on with the one `serve` started with.
@@ -1269,7 +1285,7 @@ async fn run_connect_owner(
             &session.private_key_multibase,
         )
         .map_err(|e| anyhow::anyhow!("this agent's key cannot sign: {e}"))?;
-        let mut inbound = owner::Owner::open(
+        let inbound = owner::Owner::open(
             config_path,
             session.client_did,
             cfg.identity.vta_did.clone(),
@@ -1279,6 +1295,13 @@ async fn run_connect_owner(
         // This process runs the agent's session (`serve` holding the chat, or `daemon`): it alone tells Keyring the
         // agent is there.
         .with_heartbeat();
+        // With the HCP identity already minted for this VTA, tell Keyring it is this agent's too (one chat message).
+        #[cfg(feature = "hcp")]
+        let inbound = match hcp_binding_key(&cfg) {
+            Some(hcp_key) => inbound.with_hcp_binding(hcp_key),
+            None => inbound,
+        };
+        let mut inbound = inbound;
         let mut refusals = owner::Refusals(outbox.clone());
         let mut source = ServeSession {
             lazy,

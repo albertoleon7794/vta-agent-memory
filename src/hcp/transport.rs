@@ -103,6 +103,12 @@ pub trait HcpTransport: Send + Sync {
         &self,
         timeout: Duration,
     ) -> impl Future<Output = Result<Option<String>, TransportError>> + Send;
+
+    /// Which connection is in use: a number that changes whenever the transport was rebuilt on a new connection.
+    /// A transport that is never rebuilt keeps the default.
+    fn session(&self) -> impl Future<Output = u64> + Send {
+        async { 0 }
+    }
 }
 
 /// The keys a request's reply is matched on, as vta-sdk's `TspDemux::request_keys`: the thread (the request's

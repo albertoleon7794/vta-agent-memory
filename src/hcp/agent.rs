@@ -48,7 +48,7 @@ use super::notice::{
     MemNoticeLog, NoticeLog, OnConsentGranted, OnDropped, OnRevoked, SeenConsents,
 };
 use super::reply::{DEFAULT_CLOCK_SKEW, ReplyChecker, ReplyError};
-use super::transport::{HcpTransport, TransportError};
+use super::transport::{HcpTransport, RequestError, TransportError};
 use super::wallet::{GrantView, Wallet};
 
 /// How many pushes [`Agent::serve`] holds while one is handled; past that, one more is dropped and logged (the VTA
@@ -58,6 +58,13 @@ pub const MAX_QUEUED_PUSHES: usize = 256;
 /// How long a host shutting down waits for the pushes [`Agent::serve`] has read to be handled ([`Agent::settle`]):
 /// a revocation's acknowledgement in flight is then sent, not cut off with the socket.
 pub const SETTLE_WAIT: Duration = Duration::from_secs(3);
+
+/// How often [`Agent::serve`] sends the provider a ping while a grant is held. The VTA sends a notice over the secure
+/// channel only to a key it heard from there within the last 300 s, so this stays well inside that.
+pub const PRESENCE_EVERY: Duration = Duration::from_secs(240);
+
+/// How long one ping waits for its answer, which is not used.
+const PRESENCE_WAIT: Duration = Duration::from_secs(10);
 
 /// How long a grant request's thread (and the payload a resubmission sends again) is kept after it was opened: a
 /// temporary grant lasts at most 24 hours, so a day and an hour covers every resubmission that could get a token.
@@ -271,6 +278,11 @@ impl<T: HcpTransport> Agent<T> {
     /// reads its own reply meanwhile, so it is answered while a notice is handled. Once the transport is gone, the
     /// pushes already read are still handled before this returns.
     pub async fn serve(&self, idle: Duration) -> TransportError {
+        self.serve_with_presence(idle, PRESENCE_EVERY).await
+    }
+
+    /// [`Agent::serve`] with the interval of its presence pings set (for tests; a host uses `serve`).
+    pub async fn serve_with_presence(&self, idle: Duration, presence: Duration) -> TransportError {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Received>(MAX_QUEUED_PUSHES);
         let pending = &self.pushes_pending;
         let pumping = self.pump(idle, move |push| {
@@ -302,8 +314,60 @@ impl<T: HcpTransport> Agent<T> {
                 pending.send_modify(|n| *n = n.saturating_sub(1));
             }
         };
+        // The presence loop lives only as long as the receive loop: once that is gone, so is the closure's sender.
+        let pumping = async {
+            tokio::select! {
+                gone = pumping => gone,
+                never = self.stay_reachable(presence) => never,
+            }
+        };
         let (gone, ()) = tokio::join!(pumping, handling);
         gone
+    }
+
+    /// While a grant is held, sends the provider a ping every `every`, and again at once when the transport was
+    /// rebuilt on a new connection, so the agent stays reachable by the secure channel while it serves. The ping is
+    /// the plain liveness probe: it reads nothing and the answer is dropped. With no grant held nothing is sent.
+    /// Never returns.
+    async fn stay_reachable(&self, every: Duration) -> TransportError {
+        let poll = (every / 4).clamp(Duration::from_millis(10), Duration::from_secs(5));
+        let mut session = self.transport.session().await;
+        let mut last = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(poll).await;
+            let now = self.transport.session().await;
+            let reconnected = now != session;
+            session = now;
+            if !reconnected && last.elapsed() < every {
+                continue;
+            }
+            if self.grants().is_empty() {
+                continue;
+            }
+            last = tokio::time::Instant::now();
+            if let Err(e) = self.ping().await {
+                tracing::debug!(error = %e, "HCP: the presence ping did not go");
+            }
+        }
+    }
+
+    /// Sends the provider one ping and waits briefly for its answer, which is dropped.
+    async fn ping(&self) -> Result<(), String> {
+        let id = document::new_id().map_err(|e| e.to_string())?;
+        let doc = document::unsigned(
+            super::uris::MESSAGING_PING,
+            serde_json::json!({ "nonce": id }),
+            self.vid(),
+            self.provider(),
+            None,
+            self.clock.now(),
+        )
+        .map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+        match self.transport.request(&bytes, PRESENCE_WAIT).await {
+            Ok(_) | Err(RequestError::Timeout) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     /// Reads what no request took until the transport is gone, handing pushes to `on_push` and dropping the rest

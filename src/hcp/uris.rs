@@ -56,6 +56,10 @@ pub const TASK_CONSENT_GRANTED: &str = "https://trusttasks.org/spec/task-consent
 /// A held request's next step: wait, then resubmit (trust-task-next-step 0.1).
 pub const TRUST_TASK_NEXT_STEP: &str = "https://trusttasks.org/spec/trust-task-next-step/0.1";
 
+/// The session-less liveness probe (messaging/ping 0.2). The agent sends it now and then while it serves, so the VTA
+/// sees it on the secure channel ([`crate::hcp::agent::Agent::serve`]); the answer is dropped.
+pub const MESSAGING_PING: &str = "https://trusttasks.org/spec/messaging/ping/0.2";
+
 /// Which tasks the VTA serves (trust-task-discovery 0.4). VTI admits it for an agent with no ACL entry.
 pub const TRUST_TASK_DISCOVERY: &str = "https://trusttasks.org/spec/trust-task-discovery/0.4";
 /// The VTA's answer: a `supportedTypes` list.

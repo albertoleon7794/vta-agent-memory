@@ -232,6 +232,8 @@ struct State {
     relinquish_unavailable: bool,
     /// The discovery requests received (they are not in `received`, nor do they use up an injection).
     discoveries: Vec<TrustTaskDoc>,
+    /// When each liveness ping arrived (they are not in `received`, nor do they use up an injection).
+    pings: Vec<tokio::time::Instant>,
     hint: Option<Value>,
     tokens_minted: u32,
     /// The person's entries: text and category, newest first.
@@ -529,6 +531,11 @@ impl FakeVta {
         self.lock().grants.clone()
     }
 
+    /// When each liveness ping reached the fake, in order.
+    pub fn pings(&self) -> Vec<tokio::time::Instant> {
+        self.lock().pings.clone()
+    }
+
     pub fn discovery_requests(&self) -> Vec<TrustTaskDoc> {
         self.lock().discoveries.clone()
     }
@@ -753,6 +760,19 @@ impl FakeVta {
                     }
                     if let Some(issuer) = &doc.issuer {
                         self.lock().ends.insert(issuer.clone(), end.clone());
+                    }
+                    if uris::base(&doc.type_uri) == uris::MESSAGING_PING {
+                        self.lock().pings.push(tokio::time::Instant::now());
+                        let pong = self.envelope(
+                            &doc,
+                            &format!("{}#response", uris::MESSAGING_PING),
+                            json!({ "nonce": doc.payload["nonce"] }),
+                        );
+                        let text = serde_json::to_string(&pong).expect("JSON");
+                        if end.send(text.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        continue;
                     }
                     let reply = self.answer(&text).await;
                     let thread = doc.thread_id.clone().unwrap_or_else(|| doc.id.clone());

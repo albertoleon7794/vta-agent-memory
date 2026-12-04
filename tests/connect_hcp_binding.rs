@@ -186,6 +186,21 @@ async fn refusals(valid: &Map<String, Value>) -> Vec<Value> {
     cases
 }
 
+/// T18's "a bad signature", on the envelope: the agent's signature damaged, and a payload member changed after signing.
+fn envelope_refusals(valid: &Value) -> Vec<Value> {
+    let mut damaged = valid.clone();
+    let proof_value = damaged["proof"]["proofValue"].as_str().unwrap().to_string();
+    let last = if proof_value.ends_with('2') { '3' } else { '2' };
+    damaged["proof"]["proofValue"] =
+        json!(format!("{}{last}", &proof_value[..proof_value.len() - 1]));
+    let mut changed = valid.clone();
+    changed["payload"]["vta"] = json!("did:webvh:QmOther:vta.example.org");
+    vec![
+        json!({ "name": "the agent's signature damaged", "envelope": damaged, "reason": "signature" }),
+        json!({ "name": "a payload member changed after the agent signed", "envelope": changed, "reason": "signature" }),
+    ]
+}
+
 #[tokio::test]
 #[ignore = "writes the fixture; run with WRITE_HCP_BINDING_VECTOR=1"]
 async fn write_the_vector() {
@@ -226,6 +241,7 @@ async fn write_the_vector() {
         "expect": { "agent": agent_did, "vta": VTA, "issuedAt": "2026-12-04T10:00:00Z" },
         "valid": { "name": "a binding at 1.0", "envelope": envelope, "payload": valid },
         "refuse": cases,
+        "refuseEnvelope": envelope_refusals(&envelope),
     });
     std::fs::write(
         fixture_path(),
@@ -278,6 +294,24 @@ async fn the_valid_envelope_is_signed_by_the_agent_and_addressed_to_keyring() {
         .await
         .unwrap();
     assert_eq!(signer, v["dids"]["agent"].as_str().unwrap());
+}
+
+#[tokio::test]
+async fn every_envelope_refusal_fails_the_agents_signature() {
+    // bam-3 T18's "a bad signature": the binding's envelope does not verify under K_a, so the receiver drops it.
+    let v = vectors();
+    let cases = v["refuseEnvelope"].as_array().unwrap();
+    assert_eq!(cases.len(), 2);
+    for case in cases {
+        assert_eq!(case["reason"], "signature");
+        assert!(
+            verify_trust_task_proof_value(&case["envelope"], &TrustTaskVmResolver::did_key_only())
+                .await
+                .is_err(),
+            "{}",
+            case["name"]
+        );
+    }
 }
 
 #[tokio::test]

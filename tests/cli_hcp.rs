@@ -444,6 +444,61 @@ async fn a_revocation_stops_the_session_and_is_kept_once_across_a_restart() {
     assert_eq!(revoked_lines(), 1, "kept once");
 }
 
+/// A query the VTA refuses as a dead token makes the agent stop holding the grant: the events file says so, with no
+/// notice involved, and the model's view of that differs from a grant never held.
+#[tokio::test]
+async fn a_refusal_that_ends_a_grant_is_an_event_and_reads_differently_from_never_held() {
+    let s = setup();
+    let (paired, _) = pair(&s, Qr::None).await;
+    let grant = grant_id(&paired);
+    s.vta.revoke(&grant);
+    let refused = cli_hcp::ask(
+        &s.agent,
+        &grant,
+        "Where do I like to sit?",
+        PURPOSE,
+        &s.paths,
+    )
+    .await;
+    assert!(
+        s.agent.grant(&grant).is_none(),
+        "the grant is no longer held"
+    );
+    let ended: Vec<Value> = events::read_events(&s.paths.events)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == kinds::GRANT_ENDED)
+        .map(|e| e.detail)
+        .collect();
+    assert_eq!(
+        ended,
+        vec![json!({ "grantId": grant, "source": "refused", "code": "hcp:invalidToken" })]
+    );
+    assert!(
+        !kinds_of(&s.paths).contains(&kinds::REVOKED.to_string()),
+        "no notice was involved"
+    );
+    // Asking again: no grant is held, and nothing new is recorded as ended.
+    let never = cli_hcp::ask(
+        &s.agent,
+        &grant,
+        "Where do I like to sit?",
+        PURPOSE,
+        &s.paths,
+    )
+    .await;
+    assert!(refused.is_error && never.is_error);
+    assert_ne!(refused.text, never.text);
+    assert!(!refused.text.contains("ended") && !never.text.contains("ended"));
+    let all = format!("{} {}", refused.text, never.text);
+    assert!(!all.contains("invalidToken") && !all.contains(&grant));
+    let count = kinds_of(&s.paths)
+        .iter()
+        .filter(|k| *k == kinds::GRANT_ENDED)
+        .count();
+    assert_eq!(count, 1);
+}
+
 /// A question that arrives after the notice was handled but before its acknowledgement was sent: the session says it
 /// was revoked (not "no access"), asks nothing, and ends only once the acknowledgement went out, so a CLI that exits
 /// on "revoked" never cuts it off.

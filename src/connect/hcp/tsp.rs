@@ -398,6 +398,10 @@ impl<C: TspConnect> HcpTransport for TspTransport<C> {
         }
     }
 
+    async fn session(&self) -> u64 {
+        *self.generation.lock().await
+    }
+
     /// The next document; idle after a successful rebuild, gone only when the rebuild failed.
     async fn next(&self, timeout: Duration) -> Result<Option<String>, TransportError> {
         let (link, generation) = self.current().await?;

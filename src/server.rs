@@ -1200,8 +1200,8 @@ impl MemoryMcp {
     #[tool(
         name = "context_query",
         description = "Ask the person's own context (what they told their Keyring app) a question. The first call \
-            asks for their approval: it returns a link and a match number to show them, and they approve on their \
-            phone; call again once they have. Results carry a \"use until\" time for each entry: do not use an \
+            asks for their approval: it returns a link and a four-digit match number to show them; they open the link in Keyring, type the \
+            number there and approve on their phone; call again once they have. Results carry a \"use until\" time for each entry: do not use an \
             entry after it. The person can revoke access at any time; the tool then says so.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]

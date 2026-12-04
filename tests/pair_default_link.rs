@@ -17,6 +17,8 @@ fn pair_cmd(home: &std::path::Path, extra: &[&str]) -> Command {
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env_remove("VTA_AGENT_MEMORY_CONFIG")
         .env_remove("VTA_AGENT_MEMORY_PAIR_D63")
+        // No OS credential store on a test host: the session store is a file under the empty home.
+        .env("VTI_SECURE_STORE", "file")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -46,8 +48,13 @@ fn by_default_the_printed_link_is_the_0_1_format_with_no_mediator_member() {
         .find(|l| l.contains("link.trustoverip.org"))
         .map(|l| l.trim().to_string());
     child.kill().ok();
-    child.wait().ok();
-    let link = link.expect("pair printed no link");
+    let rest = child.wait_with_output().unwrap();
+    let link = link.unwrap_or_else(|| {
+        panic!(
+            "pair printed no link: {}",
+            String::from_utf8_lossy(&rest.stderr)
+        )
+    });
     assert!(link.contains("_type=/vti/flow/agent-connect/0.1"), "{link}");
     assert!(!link.contains("agent-connect/0.2"), "{link}");
     assert!(!link.contains("&_m=") && !link.contains("&_n="), "{link}");

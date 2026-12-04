@@ -192,7 +192,12 @@ enum Command {
         /// Switch on the new pairing link (`/vti/flow/agent-connect/0.2`): your
         /// phone types a number shown here and names the VTA and administrator.
         /// Off by default, because released Keyring apps do not read it yet.
-        #[arg(long, env = "VTA_AGENT_MEMORY_PAIR_D63")]
+        #[arg(
+            long,
+            env = "VTA_AGENT_MEMORY_PAIR_D63",
+            action = clap::ArgAction::SetTrue,
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
         d63: bool,
         /// With `--d63`: the mediator the pairing messages go through: a
         /// registry id or a host. The default is Keyring's own.

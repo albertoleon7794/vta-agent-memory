@@ -125,7 +125,11 @@ async fn a_ping_goes_to_the_vta_every_interval_while_a_grant_is_held() {
     let held_at = tokio::time::Instant::now();
     tokio::time::sleep(EVERY * 3 + EVERY / 2).await;
     let pings = s.vta.pings();
-    assert!(pings.len() >= 2, "expected repeated pings, got {}", pings.len());
+    assert!(
+        pings.len() >= 2,
+        "expected repeated pings, got {}",
+        pings.len()
+    );
     assert!(
         pings[0].duration_since(held_at) <= EVERY + Duration::from_millis(150),
         "the first ping came late"

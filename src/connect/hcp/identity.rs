@@ -45,6 +45,17 @@ impl std::fmt::Debug for HcpIdentity {
 }
 
 impl HcpIdentity {
+    /// A freshly minted identity, kept in memory only: the one-scan connect shows its `did:key` before the VTA is
+    /// known, so it cannot be stored under a VTA yet.
+    pub fn mint_in_memory() -> anyhow::Result<Self> {
+        let (did, private_key_multibase, _) = vta_sdk::did_key::generate_did_key()
+            .map_err(|e| anyhow::anyhow!("minting the HCP identity: {e}"))?;
+        Ok(Self {
+            did,
+            private_key_multibase,
+        })
+    }
+
     /// The key that signs this identity's documents.
     pub fn holder_key(&self) -> anyhow::Result<HolderKey> {
         HolderKey::from_did_key(&self.did, &self.private_key_multibase)

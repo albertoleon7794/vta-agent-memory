@@ -1,0 +1,79 @@
+{
+  "description": "The phone's answer to a one-scan HCP connect code (`keyring/hcp/vta-answer/1.0`): which VTA the site should ask, or no. Written by the plugin (vta-agent-memory); Keyring may adopt it or correct it. The answer comes from a one-time peer address made for it, not from the person's identity, so it carries no signature by the person: the plugin matches it by `body.id` against the code's `_id` and reads it only when it comes from a one-time `did:peer` address to the code's peer address. Test values only.",
+  "code": {
+    "peerDid": "did:peer:2.Ez6LSplugin.Vz6Mkplugin.SeyJ0IjoiZG0ifQ",
+    "id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+    "agentDid": "did:key:z6MkpATccvpAF8oVHmrTACVLD8xWhmVvPTs7JEJjaL2uZ2fZ",
+    "label": "Test site",
+    "createdAt": 1800000000,
+    "exp": 1800000600
+  },
+  "readAt": 1800000030,
+  "accept": [
+    {
+      "name": "yes, naming the VTA",
+      "message": {
+        "id": "urn:uuid:5b0d6b3e-1c0e-4d0e-9a53-0f0f4f2b1a01",
+        "typ": "application/didcomm-plain+json",
+        "type": "keyring/hcp/vta-answer/1.0",
+        "from": "did:peer:2.Ez6LSphone.Vz6Mkphone",
+        "to": ["did:peer:2.Ez6LSplugin.Vz6Mkplugin.SeyJ0IjoiZG0ifQ"],
+        "created_time": 1800000020,
+        "expires_time": 1800000600,
+        "body": {
+          "id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+          "vtaDid": "did:webvh:QmVta:vta.example.org",
+          "decision": "yes"
+        }
+      },
+      "expect": { "decision": "yes", "vtaDid": "did:webvh:QmVta:vta.example.org" }
+    },
+    {
+      "name": "no",
+      "message": {
+        "id": "urn:uuid:5b0d6b3e-1c0e-4d0e-9a53-0f0f4f2b1a02",
+        "typ": "application/didcomm-plain+json",
+        "type": "keyring/hcp/vta-answer/1.0",
+        "from": "did:peer:2.Ez6LSphone.Vz6Mkphone",
+        "to": ["did:peer:2.Ez6LSplugin.Vz6Mkplugin.SeyJ0IjoiZG0ifQ"],
+        "created_time": 1800000020,
+        "expires_time": 1800000600,
+        "body": {
+          "id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+          "decision": "no"
+        }
+      },
+      "expect": { "decision": "no" }
+    }
+  ],
+  "ignore": [
+    {
+      "name": "another code's id",
+      "patch": { "body": { "id": "11111111-2222-4333-8444-555555555555", "vtaDid": "did:webvh:QmVta:vta.example.org", "decision": "yes" } }
+    },
+    {
+      "name": "another message type",
+      "patch": { "type": "keyring/chat/1.0" }
+    },
+    {
+      "name": "sent from a did:key identity, not a one-time peer address",
+      "patch": { "from": "did:key:z6Mkr9dGiA2FQnEMNrMmcg4TQ6DJXQtfRbyTbTGAQ5rP4Z6y" }
+    },
+    {
+      "name": "addressed to another address",
+      "patch": { "to": ["did:peer:2.Ez6LSother"] }
+    },
+    {
+      "name": "yes without a VTA",
+      "patch": { "body": { "id": "0f8fad5b-d9cb-469f-a165-70867728950e", "decision": "yes" } }
+    },
+    {
+      "name": "an unknown decision",
+      "patch": { "body": { "id": "0f8fad5b-d9cb-469f-a165-70867728950e", "vtaDid": "did:webvh:QmVta:vta.example.org", "decision": "later" } }
+    },
+    {
+      "name": "the message's own expiry has passed",
+      "patch": { "expires_time": 1800000010 }
+    }
+  ]
+}

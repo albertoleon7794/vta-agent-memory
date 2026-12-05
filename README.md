@@ -416,7 +416,9 @@ after five minutes, and the log says why once. **At most 12 turns start in any h
 (`room-session/turn-starts.json`); set `VTA_AGENT_MEMORY_ROOM_TURNS_PER_HOUR` in the shell Claude Code starts from to
 change it. Past the cap, mentions wait in the room inbox, are answered once the oldest turn of the hour ages out, and
 the log says so once. A room session started by hand waits for a turn already running to end, and a turn running when
-one starts is ended.
+one starts is ended. An ended turn loses no mention: in a turn a room line passes only once its reply is queued (and
+the rest once the turn ends cleanly), so whatever it had not answered is shown to the next one; a reply it had already
+queued is written once, and answering it again is refused.
 
 `daemon` runs a paired agent with no terminal and no MCP host (agent connect step 7.19). It owns the agent's
 mediator session as `serve` does, so run one or the other for an agent, never both. Each message from your Keyring

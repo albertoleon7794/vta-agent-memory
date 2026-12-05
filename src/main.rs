@@ -1152,8 +1152,19 @@ fn room_session(
     // Its own lock first (no new turn starts, and a turn in flight is ended by the runner), then the turn-running
     // lock, held for the whole session: a turn that started first ends before this session reads anything.
     use vta_agent_memory::room_turns::{SessionLock, TURN_TIMEOUT};
-    let _lock = SessionLock::try_acquire(config_path, SessionLock::INTERACTIVE)?
-        .ok_or_else(|| anyhow::anyhow!("another room session is already running for this agent"))?;
+    // `serve`'s runner looks at this lock once a second, holding it for that instant: a few short tries tell that look
+    // from a session that is really running.
+    let mut tries = 0;
+    let _lock = loop {
+        if let Some(l) = SessionLock::try_acquire(config_path, SessionLock::INTERACTIVE)? {
+            break l;
+        }
+        tries += 1;
+        if tries >= 15 {
+            anyhow::bail!("another room session is already running for this agent");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
     let deadline = std::time::Instant::now() + TURN_TIMEOUT + std::time::Duration::from_secs(30);
     let mut said = false;
     let _no_turn = loop {

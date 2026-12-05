@@ -1544,26 +1544,47 @@ async fn run_rooms(
             return;
         }
     };
-    room_poll::run_rooms(
-        config_path,
-        &host,
-        stop,
-        room_read::POLL_INTERVAL,
-        || async {
-            let store = lazy.store().await?;
-            // Read from the session store on every pass, so a key the VTA rotated is used at once. Missing, it is
-            // a warning: the rooms are not read until it is there.
-            let (key, agent_did) = agent_key(lazy, session_key).await.inspect_err(|e| {
-                tracing::warn!(error = %e, "this agent's key is not available, so the rooms are not read")
-            })?;
-            Ok(room_poll::Linked {
-                vta: room_poll::StoreVta(store),
-                key,
-                agent_did,
-            })
-        },
-    )
-    .await;
+    use vta_agent_memory::connect::room_watch;
+    // The watch address (rooms/watch): a mailbox on the agent's mediator, open while rooms are offered, whose signals
+    // read the rooms at once. The poll's cadence stays, so without it the rooms are read as before. Both end on `stop`.
+    let watch = room_watch::SharedMailbox::default();
+    tokio::join!(
+        room_poll::run_rooms_watched(
+            config_path,
+            &host,
+            stop,
+            room_read::POLL_INTERVAL,
+            || async {
+                let store = lazy.store().await?;
+                // Read from the session store on every pass, so a key the VTA rotated is used at once. Missing, it is
+                // a warning: the rooms are not read until it is there.
+                let (key, agent_did) = agent_key(lazy, session_key).await.inspect_err(|e| {
+                    tracing::warn!(error = %e, "this agent's key is not available, so the rooms are not read")
+                })?;
+                Ok(room_poll::Linked {
+                    vta: room_poll::StoreVta(store),
+                    key,
+                    agent_did,
+                })
+            },
+            &watch,
+        ),
+        room_watch::keep_mailbox(
+            config_path,
+            || async {
+                let cfg = lazy.config().await?;
+                Ok(vta_agent_memory::setup::discover_didcomm_endpoint(
+                    cfg.identity.vta_did(),
+                    None,
+                    None,
+                )
+                .await?
+                .0)
+            },
+            &watch,
+            stop,
+        ),
+    );
 }
 
 /// `K_a`'s signing key and DID, from the session store.

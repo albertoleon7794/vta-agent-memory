@@ -286,7 +286,7 @@ pub async fn await_vta_answer<P: crate::connect::hcp::vta_ask::AnswerPort>(
     let link = code.link()?;
     writeln!(
         out,
-        "Scan this with your phone (AI agents, Connect) to say which VTA to ask:\n"
+        "Scan this with Keyring to connect this site to your VTA:\n"
     )?;
     if matches!(qr, Qr::Dark | Qr::Light) {
         writeln!(

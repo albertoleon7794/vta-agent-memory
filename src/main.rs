@@ -1604,7 +1604,14 @@ async fn recall(
         let empty =
             entries.is_empty() && recall.refused.is_empty() && recall.credentials.is_empty();
         let cap = hook_mode.then_some(MAX_HOOK_CONTEXT_BYTES);
-        let body = recall_body(&memories, entries, &recall, full, cap);
+        let body = recall_body(
+            &memories,
+            entries,
+            &recall.refused,
+            &recall.credentials,
+            full,
+            cap,
+        );
         Ok::<_, anyhow::Error>((body, empty))
     }
     .await;
@@ -1640,17 +1647,18 @@ async fn recall(
 fn recall_body(
     memories: &str,
     entries: Vec<&record::Entry>,
-    recall: &vta_agent_memory::store::Recall,
+    refused: &[Refused],
+    credentials: &[vta_agent_memory::store::CredentialItem],
     full: bool,
     cap: Option<usize>,
 ) -> String {
-    let credentials = render_credentials(&recall.credentials);
-    if entries.is_empty() && recall.refused.is_empty() && !recall.credentials.is_empty() {
-        return credentials;
+    let block = render_credentials(credentials);
+    if entries.is_empty() && refused.is_empty() && !credentials.is_empty() {
+        return block;
     }
-    let cap = cap.map(|c| c.saturating_sub(credentials.len()));
-    let mut body = render_memories(memories, entries, &recall.refused, full, cap);
-    body.push_str(&credentials);
+    let cap = cap.map(|c| c.saturating_sub(block.len()));
+    let mut body = render_memories(memories, entries, refused, full, cap);
+    body.push_str(&block);
     body
 }
 
@@ -2841,7 +2849,14 @@ mod tests {
             credentials: vec![CredentialItem::of_key("credential/school%20id")],
             ..Default::default()
         };
-        let out = recall_body("proj", vec![], &recall, false, Some(MAX_HOOK_CONTEXT_BYTES));
+        let out = recall_body(
+            "proj",
+            vec![],
+            &recall.refused,
+            &recall.credentials,
+            false,
+            Some(MAX_HOOK_CONTEXT_BYTES),
+        );
         assert!(out.contains("Items managed by Keyring"), "{out}");
         assert!(
             out.contains("`credential/school%20id` — school id"),
@@ -2866,7 +2881,8 @@ mod tests {
         let out = recall_body(
             "proj",
             entries.iter().collect(),
-            &recall,
+            &recall.refused,
+            &recall.credentials,
             true,
             Some(MAX_HOOK_CONTEXT_BYTES),
         );

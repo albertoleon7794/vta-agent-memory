@@ -389,7 +389,7 @@ struct HcpConnectArgs {
     /// One scan: do not name a VTA. Show one code; your phone says which VTA to ask, and the request goes to it. Gives
     /// up when the code expires (10 minutes at most). Exit status 3 when your phone said no, 4 when no answer came in
     /// time. Only for `connect`.
-    #[arg(long, conflicts_with = "from_site")]
+    #[arg(long)]
     await_vta: bool,
     /// The site name your phone shows with the code of `--await-vta`.
     #[arg(long, value_name = "NAME", default_value = "AI agent")]
@@ -416,7 +416,7 @@ struct HcpConnectArgs {
     #[arg(long)]
     no_qr: bool,
     /// The link is for a website's page, not your own terminal: add the site marker (`_c=site`) so the phone can
-    /// show website wording. Use it only with a Keyring that reads the marker.
+    /// show website wording. Also works with `--await-vta` (the code gets the marker). Use it only with a Keyring that reads the marker.
     #[arg(long)]
     from_site: bool,
 }
@@ -755,6 +755,11 @@ async fn hcp_owner(
             config_path,
             args.mediator_did.as_deref(),
             &args.label,
+            if args.from_site {
+                vta_agent_memory::connect::hcp::link::LinkOrigin::Site
+            } else {
+                Default::default()
+            },
             qr,
             &mut talk,
         )
@@ -878,6 +883,7 @@ async fn hcp_await_vta(
     config_path: &std::path::Path,
     mediator_did: Option<&str>,
     label: &str,
+    origin: vta_agent_memory::connect::hcp::link::LinkOrigin,
     qr: vta_agent_memory::cli_hcp::Qr,
     talk: &mut (dyn std::io::Write + Send),
 ) -> anyhow::Result<(
@@ -912,7 +918,8 @@ async fn hcp_await_vta(
         label,
         chrono::Utc::now(),
         MAX_LIFETIME_SECS,
-    )?;
+    )?
+    .with_origin(origin);
     let awaited = vta_agent_memory::cli_hcp::await_vta_answer(
         &mailbox,
         &code,

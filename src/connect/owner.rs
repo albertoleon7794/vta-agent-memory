@@ -266,6 +266,79 @@ pub enum VdcOutcome {
     NotAnswered(String),
 }
 
+/// How often the owner tells Keyring it is there: a `keyring/agent/heartbeat/1.0` to the introduced `chatDid`. Keyring
+/// counts an agent "not connected right now" after 20 minutes with neither a heartbeat nor a reply, and reads "the
+/// plugin beats every 10 min" (`chat/control.ts`, `LIVENESS_WINDOW_MS`).
+pub const HEARTBEAT_EVERY: chrono::Duration = chrono::Duration::minutes(10);
+
+/// The least time between two heartbeats, whatever asks for one (a session that comes up again and again, an
+/// introduction Keyring sends again): one a minute at most, so nothing floods Keyring's queue at the mediator. A new
+/// introduction is the one exception: its heartbeat goes at once.
+pub const HEARTBEAT_MIN_GAP: chrono::Duration = chrono::Duration::seconds(60);
+
+/// Why a heartbeat is sent.
+///
+/// Keyring sends nothing to an agent (chat included: "Not sent") until it has heard a document **from** the
+/// agent issued at or after the introduction was first sent (`introduce.ts` `confirmedKey`, `answeredAt`). The agent
+/// answers nothing to an introduction itself, so without a heartbeat the owner could never speak first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartbeatReason {
+    /// An introduction was just applied: Keyring is waiting to hear from the agent.
+    Introduced,
+    /// Keyring sent an introduction the agent already has: it sends one again only while it has not heard from the
+    /// agent since, so it is told now.
+    IntroductionRepeated,
+    /// The agent's mediator session came up (start, or a rebuild after a drop).
+    SessionUp,
+    /// [`HEARTBEAT_EVERY`] has passed since the last one.
+    Periodic,
+}
+
+impl HeartbeatReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Introduced => "introduced",
+            Self::IntroductionRepeated => "introduction-repeated",
+            Self::SessionUp => "session-up",
+            Self::Periodic => "periodic",
+        }
+    }
+}
+
+/// The heartbeat's state: only an owner that runs the agent's session (`serve` holding the chat, or `daemon`) has one
+/// ([`Owner::with_heartbeat`]).
+#[derive(Debug, Default)]
+struct Heartbeat {
+    /// When the last one was queued; `None` before the first, and after a new introduction.
+    last_queued_at: Option<DateTime<Utc>>,
+    /// A reason that asked for one and has not yet been served (held by [`HEARTBEAT_MIN_GAP`]).
+    wanted: Option<HeartbeatReason>,
+}
+
+/// The HCP binding's part of the owner: the HCP identity's key and what was already queued (`hcp` builds only).
+#[cfg(feature = "hcp")]
+struct HcpBindingState {
+    key: vta_sdk::trust_task_sign::HolderKey,
+    /// The pairing and HCP identity a binding was last queued for; `None` before the first, and after Keyring sends an
+    /// introduction again.
+    queued_for: Option<BindingQueued>,
+}
+
+/// Kept in `connect-hcp-binding.json`: a binding is queued once per chat identity and HCP identity.
+#[cfg(feature = "hcp")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BindingQueued {
+    chat_did: String,
+    hcp_client: String,
+}
+
+/// Where the binding's place is kept, beside the configuration.
+#[cfg(feature = "hcp")]
+pub fn hcp_binding_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("connect-hcp-binding.json")
+}
+
 /// The owner's inbound side.
 pub struct Owner {
     config_path: PathBuf,
@@ -282,6 +355,11 @@ pub struct Owner {
     unconfirmed: Vec<super::mediator::Outgoing>,
     /// The queue file was there, unreadable, and could not be moved aside: it is left as it is and not written.
     queue_file_unusable: bool,
+    /// The heartbeat, for an owner that runs the session ([`Self::with_heartbeat`]); `None` sends none.
+    heartbeat: Option<Heartbeat>,
+    /// The HCP binding, for an owner given the HCP identity's key ([`Self::with_hcp_binding`]); `None` sends none.
+    #[cfg(feature = "hcp")]
+    hcp_binding: Option<HcpBindingState>,
 }
 
 impl Owner {
@@ -303,6 +381,9 @@ impl Owner {
             outgoing: std::collections::VecDeque::new(),
             unconfirmed: Vec::new(),
             queue_file_unusable: false,
+            heartbeat: None,
+            #[cfg(feature = "hcp")]
+            hcp_binding: None,
         };
         let mut owner = owner;
         owner.reload_outgoing(now);
@@ -480,6 +561,186 @@ impl Owner {
         self
     }
 
+    /// Tell Keyring which HCP identity belongs to this agent: one `keyring/agent/hcp-binding/1.0` message per
+    /// pairing ([`super::hcp::binding`]), signed by `K_a` and countersigned by `hcp_key`. Only the owner that runs the
+    /// agent's session is given the key, as with [`Self::with_heartbeat`].
+    #[cfg(feature = "hcp")]
+    pub fn with_hcp_binding(mut self, hcp_key: vta_sdk::trust_task_sign::HolderKey) -> Self {
+        let queued_for = load(&hcp_binding_path(&self.config_path));
+        self.hcp_binding = Some(HcpBindingState {
+            key: hcp_key,
+            queued_for,
+        });
+        self
+    }
+
+    /// Queue the binding when this pairing has none queued for the current HCP identity. Nothing before an
+    /// introduction, without `K_a`'s key, or without an HCP key. The place is kept after the message is queued, so a
+    /// failed write sends the binding again (at least once, never none).
+    #[cfg(feature = "hcp")]
+    pub async fn queue_hcp_binding_if_due(&mut self, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        let (Some(introduced), Some(agent_key), Some(state)) = (
+            self.introduced.clone(),
+            self.agent_key.clone(),
+            self.hcp_binding.as_ref(),
+        ) else {
+            return Ok(false);
+        };
+        let here = BindingQueued {
+            chat_did: introduced.chat_did.clone(),
+            hcp_client: state.key.holder_did().to_string(),
+        };
+        if state.queued_for.as_ref() == Some(&here) {
+            return Ok(false);
+        }
+        let id = super::envelope::new_envelope_id()?;
+        let body = super::hcp::binding::sign(
+            &agent_key,
+            &state.key,
+            &self.vta_did,
+            &introduced.chat_did,
+            &id,
+            now,
+        )
+        .await?;
+        let kind = super::hcp::binding::HCP_BINDING;
+        self.outgoing.retain(|o| o.msg_type != kind);
+        self.unconfirmed.retain(|o| o.msg_type != kind);
+        let queued = super::mediator::Outgoing {
+            recipient: introduced.chat_did,
+            msg_type: kind.to_string(),
+            body,
+        };
+        self.outgoing.push_back(queued.clone());
+        self.unconfirmed.push(queued);
+        self.persist_outgoing();
+        if let Err(e) = save(&hcp_binding_path(&self.config_path), &here) {
+            tracing::warn!(error = %e, "the HCP binding's place could not be kept; it is queued again at the next start");
+        }
+        if let Some(state) = self.hcp_binding.as_mut() {
+            state.queued_for = Some(here);
+        }
+        tracing::debug!("an HCP binding to the owner is queued");
+        Ok(true)
+    }
+
+    /// Keyring sent an introduction the agent already has, which it does only while it has not heard from the agent:
+    /// a binding sent in that time may not have been kept, so the next refill queues one again.
+    #[cfg(feature = "hcp")]
+    fn forget_hcp_binding_queued(&mut self) {
+        if let Some(state) = self.hcp_binding.as_mut() {
+            state.queued_for = None;
+        }
+        let _ = std::fs::remove_file(hcp_binding_path(&self.config_path));
+    }
+
+    /// Send heartbeats to the introduced `chatDid` ([`HeartbeatReason`]): only the owner that runs the agent's session
+    /// (`serve` holding the chat, or `daemon`) is built with this, so no other process speaks for the agent.
+    pub fn with_heartbeat(mut self) -> Self {
+        self.heartbeat = Some(Heartbeat::default());
+        self
+    }
+
+    /// Ask for a heartbeat as soon as [`HEARTBEAT_MIN_GAP`] allows; nothing for an owner without one. A new
+    /// introduction is not held by the gap: what was sent before it went before Keyring's wait began.
+    pub fn want_heartbeat(&mut self, reason: HeartbeatReason) {
+        let Some(hb) = self.heartbeat.as_mut() else {
+            return;
+        };
+        if reason == HeartbeatReason::Introduced {
+            hb.last_queued_at = None;
+        }
+        if hb.wanted != Some(HeartbeatReason::Introduced) {
+            hb.wanted = Some(reason);
+        }
+    }
+
+    /// Whether a heartbeat is due at `now`, and why: never before an introduction, nor without the agent's key; at
+    /// once after a new introduction; for any other reason not within [`HEARTBEAT_MIN_GAP`] of the last; and every
+    /// [`HEARTBEAT_EVERY`]. A clock that went back counts as due, so a jump back does not stop the beat.
+    pub fn heartbeat_due(&self, now: DateTime<Utc>) -> Option<HeartbeatReason> {
+        let hb = self.heartbeat.as_ref()?;
+        self.introduced.as_ref()?;
+        self.agent_key.as_ref()?;
+        let Some(last) = hb.last_queued_at else {
+            return Some(hb.wanted.unwrap_or(HeartbeatReason::Periodic));
+        };
+        if now < last {
+            return Some(hb.wanted.unwrap_or(HeartbeatReason::Periodic));
+        }
+        let since = now - last;
+        match hb.wanted {
+            Some(reason) if since >= HEARTBEAT_MIN_GAP => Some(reason),
+            _ if since >= HEARTBEAT_EVERY => Some(HeartbeatReason::Periodic),
+            _ => None,
+        }
+    }
+
+    /// Queue a heartbeat to the introduced `chatDid` when one is due ([`Self::heartbeat_due`]), through the same send
+    /// queue as the VDC acceptance (kept on disk, sent by the session, forgotten once sent). At most one is ever
+    /// queued: an older one not yet sent is replaced, so a held queue does not grow and what goes is fresh. Before an
+    /// introduction nothing is queued, and a reason asked for then is dropped.
+    pub async fn queue_heartbeat_if_due(
+        &mut self,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<HeartbeatReason>> {
+        if self.introduced.is_none()
+            && let Some(hb) = self.heartbeat.as_mut()
+        {
+            hb.wanted = None;
+        }
+        let Some(reason) = self.heartbeat_due(now) else {
+            return Ok(None);
+        };
+        let (Some(introduced), Some(key)) = (self.introduced.clone(), self.agent_key.clone())
+        else {
+            return Ok(None);
+        };
+        let issued_at = heartbeat_issued_at(&introduced, now);
+        let kind = super::envelope::types::HEARTBEAT;
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "at".into(),
+            Value::String(super::envelope::wire_timestamp(issued_at)),
+        );
+        let id = super::envelope::new_envelope_id()?;
+        let body = super::envelope::sign(&key, kind, &id, &introduced.chat_did, issued_at, payload)
+            .await?;
+        self.outgoing.retain(|o| o.msg_type != kind);
+        self.unconfirmed.retain(|o| o.msg_type != kind);
+        let queued = super::mediator::Outgoing {
+            recipient: introduced.chat_did,
+            msg_type: kind.to_string(),
+            body,
+        };
+        self.outgoing.push_back(queued.clone());
+        self.unconfirmed.push(queued);
+        self.persist_outgoing();
+        if let Some(hb) = self.heartbeat.as_mut() {
+            hb.last_queued_at = Some(now);
+            hb.wanted = None;
+        }
+        tracing::debug!(
+            reason = reason.as_str(),
+            "a heartbeat to the owner is queued"
+        );
+        Ok(Some(reason))
+    }
+
+    /// What an introduction's check asks of the heartbeat: one after it is applied, and one when Keyring sends again
+    /// an introduction the agent already has (it does so only while it has not heard from the agent).
+    fn heartbeat_after_introduction(&mut self, outcome: &anyhow::Result<Handled>) {
+        match outcome {
+            Ok(Handled::Introduced(_)) => self.want_heartbeat(HeartbeatReason::Introduced),
+            Ok(Handled::IntroductionRefused(why)) if why == "repeated" => {
+                self.want_heartbeat(HeartbeatReason::IntroductionRepeated);
+                #[cfg(feature = "hcp")]
+                self.forget_hcp_binding_queued();
+            }
+            _ => {}
+        }
+    }
+
     pub fn introduced(&self) -> Option<&Introduction> {
         self.introduced.as_ref()
     }
@@ -505,7 +766,9 @@ impl Owner {
                     "malformed: {problem}"
                 )));
             }
-            return self.introduce(&message["body"], now).await;
+            let outcome = self.introduce(&message["body"], now).await;
+            self.heartbeat_after_introduction(&outcome);
+            return outcome;
         }
         let chat_did = self.introduced.as_ref().map(|i| i.chat_did.clone());
         Ok(
@@ -796,6 +1059,12 @@ impl InboundSink for Owner {
                         "the mediator answered a wake request"
                     )
                 }
+                Ok(Handled::Dropped(Dropped::Reaction)) => {
+                    tracing::debug!(
+                        stage = "reaction",
+                        "a reaction was set aside, not shown to the agent"
+                    )
+                }
                 Ok(Handled::Dropped(d)) => tracing::warn!(dropped = ?d, "inbox: dropped"),
                 Ok(Handled::RoomOfferNotRecorded(e, why)) => {
                     tracing::warn!(seq = e.seq, %why, "inbox: kept a room offer, not yet recorded; it is applied again at the next start")
@@ -814,6 +1083,13 @@ impl InboundSink for Owner {
     /// passed over. The reports' cursor moves after the queue is kept, so a stop in between sends one report twice
     /// (at least once), never none.
     async fn refill(&mut self) {
+        if let Err(e) = self.queue_heartbeat_if_due(Utc::now()).await {
+            tracing::warn!(error = %e, "a heartbeat to the owner could not be signed; it is tried again");
+        }
+        #[cfg(feature = "hcp")]
+        if let Err(e) = self.queue_hcp_binding_if_due(Utc::now()).await {
+            tracing::warn!(error = %e, "the HCP binding could not be signed; it is tried again");
+        }
         let (Some(introduced), Some(key)) = (self.introduced.clone(), self.agent_key.clone())
         else {
             return;
@@ -884,12 +1160,33 @@ impl InboundSink for Owner {
             self.outgoing.push_front(o);
         }
     }
+    fn session_up(&mut self) {
+        self.want_heartbeat(HeartbeatReason::SessionUp);
+    }
     fn sent(&mut self, sent: &super::mediator::Outgoing) {
+        if sent.msg_type == super::envelope::types::HEARTBEAT {
+            // The id and the time only: the document carries nothing secret, and nothing more is needed to match it to
+            // Keyring's report.
+            tracing::info!(
+                id = %sent.body["id"].as_str().unwrap_or_default(),
+                at = %sent.body["issuedAt"].as_str().unwrap_or_default(),
+                "heartbeat sent to the owner"
+            );
+        }
         if let Some(i) = self.unconfirmed.iter().position(|o| o == sent) {
             self.unconfirmed.remove(i);
             self.persist_outgoing();
         }
     }
+}
+
+/// A heartbeat's `issuedAt` (and its `at`): now, but at least one second after the introduction's own `issuedAt`.
+/// Keyring takes the agent as answered when the heartbeat's `issuedAt` is not before the time it first sent the
+/// introduction, and `issuedAt` is in whole seconds: a heartbeat in the same second, or from a clock a little behind
+/// the phone's, would read as older. Never more than 60 s ahead of now (Keyring refuses one over 300 s ahead).
+pub fn heartbeat_issued_at(introduced: &Introduction, now: DateTime<Utc>) -> DateTime<Utc> {
+    let after = introduced.issued_at + chrono::Duration::seconds(1);
+    now.max(after).min(now + chrono::Duration::seconds(60))
 }
 
 /// A mention report's envelope id, fixed by the pairing (`chat_did`) and the report's sequence number: a `urn:uuid`
@@ -972,6 +1269,8 @@ pub async fn run_reconnecting<S: SessionSource>(
         let started = source.now();
         let why = match source.connect().await {
             Ok((port, mediator_did)) => {
+                tracing::info!(mediator = %mediator_did, "the agent's mediator session is up");
+                inbound.session_up();
                 if let Ok(mut outbox) = refusals.0.lock() {
                     outbox.clear();
                 }

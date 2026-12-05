@@ -43,7 +43,7 @@ does not. Closing this needs a durable inbox store or a deferred ack in the SDK.
 
 ## Checking it live
 
-This needs a paired phone and a VTA and mediator built from vta-sdk 0.103 (VTI main at 837dd4c6 or later); a mediator
+This needs a paired phone and a VTA and mediator built from vta-sdk 0.103 or later; a mediator
 at an older version is fine, the change is client side, but the plugin binary must be built with the new SDK. To
 check: pair, stop `serve`, send the introduction and a chat from the phone, start `serve`, and expect both to be
 processed with no wait for the phone's resend and no `flushing stale queued messages from inbox` line in the log.

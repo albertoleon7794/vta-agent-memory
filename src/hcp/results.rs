@@ -27,6 +27,14 @@ use super::wire::{Directive, GrantAction};
 /// What a model sees when the grant has ended or none covers what was asked.
 pub const NO_ACCESS: &str = "No access to this part of the person's context. The person has not granted it, or the grant has ended.";
 
+/// What a model sees when the agent holds no grant for what was asked (it never had one, or it is no longer held).
+pub const NO_GRANT: &str =
+    "No access to this part of the person's context: this agent holds no grant for it.";
+
+/// What a model sees when the provider answered the query with a refusal.
+pub const REFUSED: &str =
+    "The person's context provider declined this request, so nothing was returned.";
+
 /// What a model sees in place of a result that failed the last guard.
 pub const WITHHELD: &str = "The result was withheld.";
 
@@ -78,8 +86,12 @@ impl ModelResult {
 /// The model's view of `outcome`, with its directives decided by `hook` (withheld when there are directives and
 /// no hook). Not yet guarded: hand the result to [`guard`], or use [`Agent::model_result`], which does both.
 pub fn render(outcome: &QueryOutcome, hook: Option<DirectiveHook<'_>>) -> ModelResult {
-    let QueryOutcome::Entries(found) = outcome else {
-        return ModelResult::error(NO_ACCESS, None);
+    let found = match outcome {
+        QueryOutcome::Entries(found) => found,
+        QueryOutcome::NoGrant { .. } => return ModelResult::error(NO_GRANT, None),
+        // Only the fact of the refusal: its code and message are the provider's words, kept out of the model's view.
+        QueryOutcome::Refused { .. } => return ModelResult::error(REFUSED, None),
+        QueryOutcome::TokenExpired { .. } => return ModelResult::error(NO_ACCESS, None),
     };
     let decision = match hook {
         Some(apply) => apply(&found.directives),
@@ -338,7 +350,38 @@ mod tests {
             },
             None,
         );
-        assert_eq!((r.is_error, r.text.as_str()), (true, NO_ACCESS));
+        assert_eq!((r.is_error, r.text.as_str()), (true, NO_GRANT));
+    }
+
+    #[test]
+    fn no_grant_and_a_refusal_tell_the_model_different_things_and_neither_shows_the_provider_words()
+    {
+        let none = render(
+            &QueryOutcome::NoGrant {
+                grant_id: "urn:uuid:g".into(),
+            },
+            None,
+        );
+        let refused = render(
+            &QueryOutcome::Refused {
+                grant_id: "urn:uuid:g".into(),
+                code: "hcp:invalidToken".into(),
+                message: "hcp_at_secret".into(),
+                grant_forgotten: true,
+            },
+            None,
+        );
+        assert!(none.is_error && refused.is_error);
+        assert_ne!(none.text, refused.text);
+        assert!(!refused.text.contains("ended"), "{}", refused.text);
+        assert!(!none.text.contains("ended"), "{}", none.text);
+        for t in [&none.text, &refused.text] {
+            assert!(
+                !t.contains("hcp_at_secret")
+                    && !t.contains("invalidToken")
+                    && !t.contains("urn:uuid")
+            );
+        }
     }
 
     #[test]

@@ -5545,7 +5545,7 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vta-agent-memory"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-sdk",
@@ -5562,6 +5562,7 @@ dependencies = [
  "proptest",
  "qrcode",
  "regex",
+ "reqwest",
  "rmcp",
  "rqrr",
  "schemars 1.2.3",
@@ -5582,8 +5583,9 @@ dependencies = [
 
 [[package]]
 name = "vta-sdk"
-version = "0.102.1"
-source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
+version = "0.103.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6fdde96ab4a488c2c048e7e75528f1925e6e6e8ca286e0dc70e6c5a064c095c"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -5634,8 +5636,9 @@ dependencies = [
 
 [[package]]
 name = "vta-signing"
-version = "0.1.0"
-source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "056fde3b069b3c1b8ac3aa4ee36002dffd155dab29a4dac815cd5ede875f7667"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -5649,9 +5652,9 @@ dependencies = [
 
 [[package]]
 name = "vti-common"
-version = "0.78.0"
+version = "0.79.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f74826a659d868c4776be6fe4b20b866d0a468d7b60f245b3ac459ba7fad5a3d"
+checksum = "b5231a57351262bafe43b1489d8e030ce542c7946a93365269ae2a14a7fe1de4"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
@@ -5693,9 +5696,9 @@ dependencies = [
 
 [[package]]
 name = "vti-secrets"
-version = "0.51.0"
+version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "544c03238d6b5aff2c0b6fb11dde7ceaa85bb0b106b112c18cbeb295f6e4f809"
+checksum = "8e2b0d77e9c4ddf0921ecf80157bef2c6ae2676a24cbb30e8224b1b3cf1cbefe"
 dependencies = [
  "aes-gcm",
  "argon2 0.6.0",
@@ -5715,8 +5718,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs"
-version = "0.25.0"
-source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d4ca102f8e67b0641b11506fcbb7b7fbb0e4eeb668339d47eecd60e161f3b7d"
 dependencies = [
  "trust-tasks-rs",
  "vti-specs-core",
@@ -5730,7 +5734,8 @@ dependencies = [
 [[package]]
 name = "vti-specs-core"
 version = "0.9.0"
-source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "811946699a2a28aa35cdc7473db9c8fc6a0ec87cc422951d213fc6c77bd3408a"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5739,7 +5744,8 @@ dependencies = [
 [[package]]
 name = "vti-specs-hcp"
 version = "0.4.1"
-source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe3bf3529e7d98775e1dfed2ed8e8134e9febf25b7d7ec683c7bcb320b19b5be"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5748,7 +5754,8 @@ dependencies = [
 [[package]]
 name = "vti-specs-rooms"
 version = "0.13.1"
-source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c7aed2ad1c03e821887ad16bbfcbf4c25fd23deab7a6b1e03a6f980b882a0f0"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5757,7 +5764,8 @@ dependencies = [
 [[package]]
 name = "vti-specs-vta"
 version = "0.17.0"
-source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b86adcc333ca92e587266a4be6d214a9985ad77a90164c54d480a713cd149876"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5766,7 +5774,8 @@ dependencies = [
 [[package]]
 name = "vti-specs-vtc"
 version = "0.13.0"
-source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c98bd6f3f4de5fa76c1127b9f20e143495d31d6dfd63d523be42d3bdf5fd3dfa"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5775,7 +5784,8 @@ dependencies = [
 [[package]]
 name = "vti-specs-vtn"
 version = "0.6.0"
-source = "git+https://github.com/OpenVTC/verifiable-trust-infrastructure?rev=837dd4c61f9692125e4ca6bef7189d9988c53bfa#837dd4c61f9692125e4ca6bef7189d9988c53bfa"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6454b41b184434d7d690e47349b07df21f328e304f6da5aff2d6915d64fabad7"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",

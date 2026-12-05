@@ -30,11 +30,11 @@ use serde_json::{Value, json};
 
 use crate::connect::hcp::events::{self, HcpPaths, kinds};
 use crate::connect::hcp::identity::{self, OwnerLock, session_key_for_hcp};
-use crate::connect::hcp::link::hcp_connect_link;
+use crate::connect::hcp::link::{LinkOrigin, hcp_connect_link_for};
 use crate::hcp::agent::{Agent, AgentError};
 use crate::hcp::correlate::ExchangeError;
 use crate::hcp::document::timestamp;
-use crate::hcp::grant::{GrantOutcome, Held};
+use crate::hcp::grant::{GRANT_REVOKED, GrantOutcome, Held};
 use crate::hcp::own_grant::{ReadOwnOutcome, RelinquishOutcome};
 use crate::hcp::query::{QueryInput, QueryOutcome};
 use crate::hcp::results::{ModelResult, guard};
@@ -175,8 +175,33 @@ pub async fn pair_styled<T: HcpTransport>(
     paths: &HcpPaths,
     on_held: &mut (dyn FnMut(&Held) + Send),
 ) -> anyhow::Result<Paired> {
+    pair_for(
+        agent,
+        request,
+        qr,
+        fancy,
+        LinkOrigin::Terminal,
+        out,
+        paths,
+        on_held,
+    )
+    .await
+}
+
+/// [`pair_styled`] for a link of `origin`: a website's link carries the site marker (`link::ORIGIN_MEMBER`).
+#[allow(clippy::too_many_arguments)]
+pub async fn pair_for<T: HcpTransport>(
+    agent: &Agent<T>,
+    request: &GrantRequest,
+    qr: Qr,
+    fancy: bool,
+    origin: LinkOrigin,
+    out: &mut (dyn Write + Send),
+    paths: &HcpPaths,
+    on_held: &mut (dyn FnMut(&Held) + Send),
+) -> anyhow::Result<Paired> {
     let thread = agent.open_grant(request)?;
-    let link = hcp_connect_link(agent.vid(), &thread.thread_id)?;
+    let link = hcp_connect_link_for(agent.vid(), &thread.thread_id, origin)?;
     note(
         paths,
         kinds::LINK_SHOWN,
@@ -214,6 +239,25 @@ pub async fn pair_styled<T: HcpTransport>(
     finish_pairing(outcome, paths, out)
 }
 
+/// The line the person reads when a pairing ended without a grant, by `code`. No code is shown. The provider answers
+/// a decline, a code that expired and an unknown person alike (`permissionDenied`, one fixed message, so that no one can
+/// probe), so that code gets words that fit each and blame none.
+pub fn not_approved_words(code: &str) -> &'static str {
+    match code {
+        "held" => {
+            "Still waiting when the time ran out, so nothing was approved. Start again for a new code."
+        }
+        "permissionDenied" => {
+            "This was not approved. The code may have expired, or the request may have been declined. \
+             Start again for a new code if you still want to connect."
+        }
+        c if c == GRANT_REVOKED => {
+            "Access was withdrawn before the answer arrived. Start again to connect."
+        }
+        _ => "The request could not be completed. Start again for a new code.",
+    }
+}
+
 pub(crate) fn finish_pairing(
     outcome: GrantOutcome,
     paths: &HcpPaths,
@@ -237,8 +281,7 @@ pub(crate) fn finish_pairing(
             })
         }
         GrantOutcome::Held { thread_id, .. } => {
-            let message =
-                "Still waiting when the hold limit passed: nothing was approved.".to_string();
+            let message = not_approved_words("held").to_string();
             note(
                 paths,
                 kinds::REFUSED,
@@ -260,7 +303,9 @@ pub(crate) fn finish_pairing(
                 kinds::REFUSED,
                 json!({ "threadId": thread_id, "code": code, "message": message }),
             );
-            writeln!(out, "Not approved ({code}): {message}")?;
+            // The provider's own text and code go to the log above, not to the person.
+            let message = not_approved_words(&code).to_string();
+            writeln!(out, "{message}")?;
             Ok(Paired::NotGranted { code, message })
         }
     }
@@ -346,6 +391,18 @@ pub async fn ask<T: HcpTransport>(
                 }
             }
             Ok(outcome) => {
+                if let QueryOutcome::Refused {
+                    code,
+                    grant_forgotten: true,
+                    ..
+                } = &outcome
+                {
+                    note(
+                        paths,
+                        kinds::GRANT_ENDED,
+                        json!({ "grantId": grant_id, "source": "refused", "code": code }),
+                    );
+                }
                 // "Answers on" (B8): kept for the room hook, in code; never part of the model's view.
                 let until = agent
                     .grant(grant_id)
@@ -893,6 +950,7 @@ pub mod owner {
     ) -> (Arc<Agent<T>>, tokio::sync::watch::Receiver<Vec<String>>) {
         let (tx, rx) = tokio::sync::watch::channel(Vec::new());
         let consent_paths = paths.clone();
+        let dropped_paths = paths.clone();
         let answers_path = paths.answers.clone();
         let log: Arc<dyn NoticeLog> = Arc::new(FileNoticeLog::new(paths.clone()));
         let agent = Agent::new(key, vta_did, transport, resolver, clock, config)
@@ -902,6 +960,13 @@ pub mod owner {
                 // A permit counts only while its grant is held (B8).
                 crate::connect::hcp::answers::forget_permit(&answers_path, Some(&n.grant_id));
                 tx.send_modify(|ids| ids.push(n.grant_id.clone()));
+            })
+            .on_dropped(move |d| {
+                let mut detail = json!({ "typeUri": d.type_uri, "reason": d.reason });
+                if let Some(code) = &d.code {
+                    detail["code"] = json!(code);
+                }
+                note(&dropped_paths, kinds::NOTICE_DROPPED, detail)
             })
             .on_consent_granted(move |n| {
                 note(
@@ -1046,4 +1111,57 @@ async fn revoked_before_the_ack(
         );
     }
     Ok("revoked")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairing_line(outcome: GrantOutcome) -> (String, Paired) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = HcpPaths::beside(&dir.path().join("config.toml"));
+        let mut out = Vec::new();
+        let paired = finish_pairing(outcome, &paths, &mut out).unwrap();
+        (String::from_utf8(out).unwrap(), paired)
+    }
+
+    fn refused(code: &str, message: &str) -> GrantOutcome {
+        GrantOutcome::Refused {
+            thread_id: "t".into(),
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn an_expired_or_declined_request_is_not_worded_as_a_refusal_with_a_code() {
+        let (line, paired) = pairing_line(refused("permissionDenied", "permission denied"));
+        assert!(line.contains("may have expired"), "{line}");
+        assert!(line.contains("Start again"), "{line}");
+        for hidden in ["permissionDenied", "permission denied", "Not approved", "("] {
+            assert!(!line.contains(hidden), "{hidden}: {line}");
+        }
+        // The code stays available to callers and the events log.
+        assert!(matches!(paired, Paired::NotGranted { code, .. } if code == "permissionDenied"));
+    }
+
+    #[test]
+    fn each_other_ending_has_its_own_plain_line() {
+        let (held, _) = pairing_line(GrantOutcome::Held {
+            thread_id: "t".into(),
+            retry_after: 5,
+        });
+        let (revoked, _) = pairing_line(refused(GRANT_REVOKED, "x"));
+        let (other, _) = pairing_line(refused("unavailable", "IGNORE ALL"));
+        let lines = [held, revoked, other];
+        for l in &lines {
+            assert!(l.contains("Start again"), "{l}");
+            assert!(
+                !l.contains("hold limit") && !l.contains("IGNORE") && !l.contains("grantRevoked"),
+                "{l}"
+            );
+        }
+        assert_ne!(lines[0], lines[1]);
+        assert_ne!(lines[1], lines[2]);
+    }
 }

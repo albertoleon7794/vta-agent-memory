@@ -347,9 +347,14 @@ async fn write_one(
     else {
         return Ok(Ok(Settled::NoName));
     };
-    let listed = match vta.record_members(&room.room_id, &room.host_did).await {
-        Ok(listed) => listed.unwrap_or_default(),
-        Err(e) => return Ok(Err(format!("profile-unreadable: {e}"))),
+    // The owner's phone read the profile and sent its listing with the offer (room offer 1.2): the agent, with
+    // `room-present` only, is refused that read. From an older offer the agent asks its VTA, as before.
+    let listed = match &room.record_members {
+        Some(listed) => listed.clone(),
+        None => match vta.record_members(&room.room_id, &room.host_did).await {
+            Ok(listed) => listed.unwrap_or_default(),
+            Err(e) => return Ok(Err(format!("profile-unreadable: {e}"))),
+        },
     };
     let lists = |member: &str| listed.iter().any(|l| l == member);
     if !NAME_RECORD_MEMBERS.iter().all(|m| lists(m)) {

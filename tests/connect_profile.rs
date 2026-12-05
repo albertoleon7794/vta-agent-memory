@@ -687,3 +687,139 @@ async fn the_files_are_owner_only_and_a_new_pairing_removes_them() {
     assert!(!delegation_path(&s.config).exists());
     assert!(!state_path(&s.config).exists());
 }
+
+// --- the room offer's recordMembers (room offer 1.2) ------------------------------------------------------------------
+// A profile read needs `roomOpen`, and an agent holds `room-present` only (plan §3.6): against a real VTA the name record
+// was never written ("does not carry the RoomOpen capability"). The owner's phone reads the profile and sends its
+// listing with the offer; the plugin writes from it.
+
+/// The agent's VTA as it answers an entry with `room-present` and no `room-open`: the profile read is refused, and the
+/// SDK's writer rule, which reads the profile for a body that uses a governed member, then permits none.
+#[derive(Default)]
+struct NoRoomOpen {
+    profile_reads: RefCell<usize>,
+    checks: RefCell<usize>,
+}
+
+impl RoomVta for NoRoomOpen {
+    async fn present_write(&self, room_id: &str) -> Result<Value, VtaError> {
+        Ok(json!({ "presentation": { "room": room_id, "leaf": "w" } }))
+    }
+    async fn check_members(&self, room_id: &str, _: &str, body: &Value) -> Result<(), VtaError> {
+        *self.checks.borrow_mut() += 1;
+        vta_sdk::client::check_record_members(
+            room_id,
+            body,
+            None,
+            Some("did:key:z6MkAgent does not carry the RoomOpen capability".into()),
+        )
+    }
+    async fn record_members(&self, _: &str, _: &str) -> Result<Option<Vec<String>>, VtaError> {
+        *self.profile_reads.borrow_mut() += 1;
+        Err(VtaError::Rejected {
+            code: "permissionDenied".into(),
+            message: "reading a room's profile denied: does not carry the RoomOpen capability"
+                .into(),
+            details: None,
+        })
+    }
+}
+
+/// [`setup`]'s room offered again (a later offer) with `recordMembers`, as the owner's phone sends it from 1.2 on.
+fn offer_listing(s: &Setup, members: Value) {
+    let host = s.host.signer.holder_did().to_string();
+    let handle = fixture("profile-record.json")["handleToMention"].clone();
+    let offer = json!({ "version": "1.2", "roomId": ROOM, "hostDid": host, "tier": "open",
+                        "handleToMention": handle, "recordMembers": members });
+    vta_agent_memory::connect::room_offer::apply(
+        &s.config,
+        offer.as_object().unwrap(),
+        &s.chat,
+        now() + chrono::Duration::seconds(2),
+        "urn:uuid:00000000-0000-4000-8000-000000000002",
+        Some(&[] as &[String]),
+    )
+    .unwrap()
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_offers_listing_writes_the_name_record_where_the_agent_cannot_read_the_profile() {
+    let s = setup();
+    offer_listing(&s, json!(["kind", "memberProfile"]));
+    let vta = NoRoomOpen::default();
+    let pass = write_pending(&s.config, &vta, &s.host, &s.agent, now())
+        .await
+        .unwrap();
+    assert_eq!(
+        pass.settled,
+        vec![(
+            ROOM.to_string(),
+            Settled::Written {
+                with_delegation: false
+            }
+        )],
+        "{:?}",
+        pass.failed
+    );
+    let posts = s.host.posts.borrow();
+    assert_eq!(
+        posts[0]["payload"]["cleartext"],
+        fixture("profile-record.json")["notListed"]["body"]
+    );
+    // Nothing was asked of the VTA's profile: neither the listing nor the writer's rule.
+    assert_eq!(*vta.profile_reads.borrow(), 0);
+    assert_eq!(*vta.checks.borrow(), 0);
+}
+
+#[tokio::test]
+async fn control_without_the_offers_listing_the_agents_vta_refuses_and_nothing_is_written() {
+    let s = setup();
+    let vta = NoRoomOpen::default();
+    let pass = write_pending(&s.config, &vta, &s.host, &s.agent, now())
+        .await
+        .unwrap();
+    assert!(pass.settled.is_empty(), "{:?}", pass.settled);
+    assert_eq!(pass.failed.len(), 1);
+    assert!(
+        pass.failed[0].1.starts_with("profile-unreadable"),
+        "{:?}",
+        pass.failed
+    );
+    assert!(s.host.posts.borrow().is_empty());
+    assert_eq!(*vta.profile_reads.borrow(), 1);
+}
+
+#[tokio::test]
+async fn a_listing_without_member_names_writes_nothing_and_the_vta_is_not_asked() {
+    let s = setup();
+    offer_listing(&s, json!(["kind", "inReplyTo"]));
+    let vta = NoRoomOpen::default();
+    let pass = write_pending(&s.config, &vta, &s.host, &s.agent, now())
+        .await
+        .unwrap();
+    assert_eq!(pass.settled, vec![(ROOM.to_string(), Settled::NotListed)]);
+    assert!(s.host.posts.borrow().is_empty());
+    assert_eq!(*vta.profile_reads.borrow(), 0);
+}
+
+#[test]
+fn an_offers_record_members_are_taken_only_as_a_whole_list_of_names() {
+    use vta_agent_memory::connect::room_offer::record_members_of;
+    let of = |v: Value| record_members_of(json!({ "recordMembers": v }).as_object().unwrap());
+    assert_eq!(
+        of(json!(["memberProfile", " kind ", "kind"])),
+        Some(vec!["kind".to_string(), "memberProfile".to_string()])
+    );
+    assert_eq!(of(json!([])), Some(Vec::new()));
+    // Controls: not a list, an entry that is not a name, an empty entry, too many: none, never a partial list.
+    for bad in [
+        json!("kind"),
+        json!(["kind", 7]),
+        json!(["kind", ""]),
+        json!(vec!["m"; 65]),
+    ] {
+        assert_eq!(of(bad.clone()), None, "{bad}");
+    }
+    assert_eq!(record_members_of(json!({}).as_object().unwrap()), None);
+}

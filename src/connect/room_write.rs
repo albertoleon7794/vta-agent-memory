@@ -475,10 +475,21 @@ pub async fn write(
     // The room profile's members: one it does not list is dropped from the body, never sent.
     let mut body = body;
     let mut dropped_members = Vec::new();
-    match vta
-        .check_members(room_id, &room.host_did, &Value::Object(body.clone()))
-        .await
-    {
+    // The writer's rule over the offer's listing where the owner's phone sent one (room offer 1.2), since the agent
+    // is refused the profile read; otherwise the SDK's check through the VTA, as before.
+    let checked = match &room.record_members {
+        Some(listed) => vta_sdk::client::check_record_members(
+            room_id,
+            &Value::Object(body.clone()),
+            Some(listed.as_slice()),
+            None,
+        ),
+        None => {
+            vta.check_members(room_id, &room.host_did, &Value::Object(body.clone()))
+                .await
+        }
+    };
+    match checked {
         Ok(()) => {}
         Err(VtaError::RecordMembersNotPermitted { refused, .. }) => {
             for member in &refused {

@@ -72,6 +72,36 @@ pub struct OfferedRoom {
     /// names the room, and none is sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_name: Option<String>,
+    /// The room profile's `recordMembers` as the owner's phone read them (`recordMembers`, room offer 1.2 on). A
+    /// profile read needs `roomOpen`, and an agent holds `room-present` only (plan §3.6), so its name record
+    /// ([`super::profile`]) and its writer's member rule ([`super::room_write::write`]) take the list from here. Absent
+    /// from an older offer, and when the phone could not read the profile: the agent then asks its VTA, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_members: Option<Vec<String>>,
+}
+
+/// The most members an offer's `recordMembers` may name; a longer list is not taken.
+pub const MAX_RECORD_MEMBERS: usize = 64;
+
+/// An offer's `recordMembers`, sorted and without repeats: a list of non-empty strings of at most 64 bytes each, at
+/// most [`MAX_RECORD_MEMBERS`] of them. Anything else (absent, not a list, an entry that is not such a string) is
+/// `None`, never a partial list: the agent then reads the profile itself.
+pub fn record_members_of(payload: &Map<String, Value>) -> Option<Vec<String>> {
+    let list = payload.get("recordMembers")?.as_array()?;
+    if list.len() > MAX_RECORD_MEMBERS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for member in list {
+        let member = member.as_str()?.trim();
+        if member.is_empty() || member.len() > 64 {
+            return None;
+        }
+        out.push(member.to_string());
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -231,6 +261,7 @@ pub fn apply(
                 .filter(|n| super::others::report::name_ok(n))
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            record_members: record_members_of(payload),
         },
     );
     write_replacing(&path, &serde_json::to_string_pretty(&registry)?)?;

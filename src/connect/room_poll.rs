@@ -133,7 +133,7 @@ pub async fn poll_rooms_once(
                 continue;
             }
         };
-        // The room's recent window (plan D68): the baseline's newest messages and everything this pass read, so an
+        // The room's recent window (plan D69): the baseline's newest messages and everything this pass read, so an
         // owner's mention goes to the session with the conversation it was written in.
         if let Err(e) = super::room_recent::remember(
             config_path,

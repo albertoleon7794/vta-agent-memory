@@ -212,7 +212,7 @@ pub struct Polled {
     /// to one is addressed to the agent.
     pub own_keys: Vec<String>,
     /// The newest live messages of a room's first baseline, with their bodies, for the room's recent window only
-    /// ([`super::room_recent`], plan D68): never delivered, so the agent still does not answer a room's history. Empty
+    /// ([`super::room_recent`], plan D69): never delivered, so the agent still does not answer a room's history. Empty
     /// on every other poll.
     pub history: Vec<RoomRecord>,
     /// The host's stored time of each record whose body was read, by key (`bodyStoredAt`, else `updatedAt`).
@@ -505,7 +505,7 @@ pub async fn poll(
     }
     if polled.baseline {
         // A room's history is never answered. Its newest messages are read once, when the baseline is read to its end,
-        // for the recent window (D68). Bounded, and best effort: a refusal or an answer not for the record asked ends
+        // for the recent window (D69). Bounded, and best effort: a refusal or an answer not for the record asked ends
         // the read-back, never the baseline.
         if complete {
             let mut newest: Vec<&Value> = listed

@@ -67,7 +67,7 @@ pub enum Provenance {
     /// A message in a room that mentions the agent, written by a member who is not the user (agent connect plan
     /// §3.13, "Answers other people" on). A third party's request: never the user speaking.
     RoomOther,
-    /// An earlier message in a room, sent with the user's mention for context only (agent connect plan D68): by the
+    /// An earlier message in a room, sent with the user's mention for context only (agent connect plan D69): by the
     /// user or by another member, as its first line says. Not addressed to the agent, and not a request.
     RoomEarlier,
 }

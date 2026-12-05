@@ -531,7 +531,7 @@ pub fn room_mention_text(
 }
 
 /// [`keep_room_mention`] with the room's messages written before it (`earlier`, oldest first, from
-/// [`super::room_recent::earlier`]), sent with it for context (plan D68). The line's id is the mention's alone.
+/// [`super::room_recent::earlier`]), sent with it for context (plan D69). The line's id is the mention's alone.
 #[allow(clippy::too_many_arguments)]
 pub fn keep_room_mention_with(
     config_path: &Path,

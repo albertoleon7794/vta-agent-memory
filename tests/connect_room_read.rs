@@ -356,7 +356,7 @@ async fn the_first_poll_is_a_baseline_and_later_polls_read_only_what_changed() {
     );
     assert_eq!(first.through, 3);
     // A baseline delivers no record. Read to its end, it reads the newest bodies once, for the room's recent window
-    // only (plan D68), newest first.
+    // only (plan D69), newest first.
     assert_eq!(
         h.tasks(),
         vec![
@@ -2112,7 +2112,7 @@ mod recall_over_offered_rooms {
     }
 }
 
-// --- the room's recent messages go with the owner's mention (plan D68) ------------------------------------------------
+// --- the room's recent messages go with the owner's mention (plan D69) ------------------------------------------------
 
 mod recent_with_the_mention {
     use super::*;

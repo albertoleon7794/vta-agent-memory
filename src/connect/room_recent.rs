@@ -1,5 +1,5 @@
 //! The recent messages of each offered room, kept so a mention reaches the room session with the conversation it was
-//! written in (agent connect plan D68; Alberto's decision of 2026-12-05).
+//! written in (agent connect plan D69; Alberto's decision of 2026-12-05).
 //!
 //! A mention alone is often not enough to answer: "what's due this week?" is answered by an earlier post in the room,
 //! not by the mention. So each pass of the room reader ([`super::room_poll`]) feeds every record it read into a
@@ -8,7 +8,7 @@
 //!
 //! **What this sends where.** Every member's recent posts in a room the owner offered go to the owner's model provider
 //! with each of the owner's mentions there, whatever "Answers other people" says: that setting decides whether the
-//! agent *acts* on another member's mention, not what it reads. The plan records this (D68).
+//! agent *acts* on another member's mention, not what it reads. The plan records this (D69).
 //!
 //! **Bounds.** At most [`MAX_RECENT`] records per room, the newest by version; each text cut to [`MAX_TEXT_CHARS`]
 //! characters; and the records handed with one mention cut, oldest first, to [`MAX_BLOCK_BYTES`] of text. A retracted

@@ -78,6 +78,9 @@ pub struct RoomReplyParams {
 #[derive(Clone)]
 pub struct RoomMcp {
     config_path: PathBuf,
+    /// Whether the room channel runs. The channel advances the room inbox's cursor as it pushes each line, whether or
+    /// not anyone reads the push, so a headless turn's server runs without it and `room_inbox` is its only reader.
+    channel: bool,
 }
 
 #[tool_router]
@@ -85,7 +88,20 @@ impl RoomMcp {
     pub fn new(config_path: impl Into<PathBuf>) -> Self {
         Self {
             config_path: config_path.into(),
+            channel: true,
         }
+    }
+
+    /// No room channel (`serve --room --no-channel`, for a headless room turn): no event is pushed, and the room
+    /// inbox moves only when `room_inbox` reads it.
+    pub fn without_channel(mut self) -> Self {
+        self.channel = false;
+        self
+    }
+
+    /// Whether this server runs the room channel.
+    pub fn has_channel(&self) -> bool {
+        self.channel
     }
 
     #[tool(
@@ -148,10 +164,14 @@ impl ServerHandler for RoomMcp {
         let mut server_info = Implementation::from_build_env();
         server_info.name = ROOM_SERVER.to_string();
         server_info.version = env!("CARGO_PKG_VERSION").to_string();
-        let capabilities = ServerCapabilities::builder()
-            .enable_experimental_with(crate::channel::experimental())
-            .enable_tools()
-            .build();
+        let capabilities = if self.channel {
+            ServerCapabilities::builder()
+                .enable_experimental_with(crate::channel::experimental())
+                .enable_tools()
+                .build()
+        } else {
+            ServerCapabilities::builder().enable_tools().build()
+        };
         ServerConfig::new(capabilities)
             .with_server_info(server_info)
             .with_instructions(ROOM_INSTRUCTIONS.to_string())
@@ -168,6 +188,10 @@ impl ServerHandler for RoomMcp {
         context: rmcp::service::NotificationContext<rmcp::RoleServer>,
     ) -> impl std::future::Future<Output = ()> + Send + '_ {
         // The room channel: the room inbox and its own cursor, and no refusals to report (this process sends nothing).
+        // Not in a headless turn: there the cursor moves only when the turn reads `room_inbox`.
+        if !self.channel {
+            return std::future::ready(());
+        }
         let paths = Paths::room_beside(&self.config_path);
         let outbox = Arc::new(std::sync::Mutex::new(
             crate::connect::mediator::Outbox::new(),
@@ -179,11 +203,26 @@ impl ServerHandler for RoomMcp {
 
 /// The room session's MCP configuration: this server alone, run by `exe` in room mode on `config_path`.
 pub fn room_mcp_config(exe: &str, config_path: &std::path::Path) -> Value {
+    room_mcp_config_with(exe, config_path, true)
+}
+
+/// [`room_mcp_config`], with the room channel (the interactive room session) or without it (a headless room turn:
+/// `serve --room --no-channel`).
+pub fn room_mcp_config_with(exe: &str, config_path: &std::path::Path, channel: bool) -> Value {
+    let mut args = vec![
+        "serve".to_string(),
+        "--room".to_string(),
+        "--config".to_string(),
+        config_path.display().to_string(),
+    ];
+    if !channel {
+        args.push("--no-channel".to_string());
+    }
     json!({
         "mcpServers": {
             ROOM_SERVER: {
                 "command": exe,
-                "args": ["serve", "--room", "--config", config_path.display().to_string()],
+                "args": args,
                 "env": { ROLE_ENV: ROOM_ROLE },
             }
         }
@@ -319,6 +358,30 @@ pub fn room_session_command_with(
              then start the room session again. Without --share-login, the room session asks you to sign in once."
         );
     }
+    let files = room_files(exe, config_path, true)?;
+    let mut command = room_base_command(program, &files, passed);
+    command.args([
+        // Channels are a research preview: a plugin not on the allowlist loads its channel only with this flag.
+        "--dangerously-load-development-channels".to_string(),
+        format!("server:{ROOM_SERVER}"),
+    ]);
+    command.args(extra);
+    Ok(command)
+}
+
+/// The room session's files, written fresh each time: its folder (owner-only), an MCP configuration naming the room
+/// server alone (with or without the room channel, [`room_mcp_config_with`]), and its settings carrying the hook gate.
+struct RoomFiles {
+    dir: std::path::PathBuf,
+    mcp: std::path::PathBuf,
+    settings: std::path::PathBuf,
+}
+
+fn room_files(
+    exe: &std::path::Path,
+    config_path: &std::path::Path,
+    channel: bool,
+) -> anyhow::Result<RoomFiles> {
     let dir = room_session_dir(config_path);
     for sub in ["", "cwd", "claude-config"] {
         let d = dir.join(sub);
@@ -329,10 +392,15 @@ pub fn room_session_command_with(
             std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
         }
     }
-    let mcp = dir.join("mcp.json");
+    // A turn's configuration is its own file, so a turn never rewrites the interactive session's while it runs.
+    let mcp = dir.join(if channel { "mcp.json" } else { "mcp-turn.json" });
     crate::config::write_owner_only(
         &mcp,
-        &serde_json::to_string_pretty(&room_mcp_config(&exe.display().to_string(), config_path))?,
+        &serde_json::to_string_pretty(&room_mcp_config_with(
+            &exe.display().to_string(),
+            config_path,
+            channel,
+        ))?,
     )?;
     let settings = dir.join("settings.json");
     crate::config::write_owner_only(
@@ -348,30 +416,108 @@ pub fn room_session_command_with(
             } ] } ] }
         }))?,
     )?;
+    Ok(RoomFiles { dir, mcp, settings })
+}
+
+/// `program` in the room session's empty folder, with `passed` (the owner's variables chosen by name) and the room
+/// session's own environment, and the arguments both forms share: the room server alone, no built-in tool, no slash
+/// command, and the settings with the hook gate.
+fn room_base_command(
+    program: impl AsRef<std::ffi::OsStr>,
+    files: &RoomFiles,
+    passed: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> std::process::Command {
     let mut command = std::process::Command::new(program);
-    command.current_dir(dir.join("cwd"));
+    command.current_dir(files.dir.join("cwd"));
     command.env_clear();
     for (k, v) in passed {
         command.env(k, v);
     }
-    for (k, v) in room_session_env(&dir) {
+    for (k, v) in room_session_env(&files.dir) {
         command.env(k, v);
     }
     command.args([
         "--strict-mcp-config".to_string(),
         "--mcp-config".to_string(),
-        mcp.display().to_string(),
+        files.mcp.display().to_string(),
         // No built-in tool at all (no shell, no file reads): the room server's two tools are the session's only ones.
         "--tools".to_string(),
         String::new(),
         "--disable-slash-commands".to_string(),
         "--settings".to_string(),
-        settings.display().to_string(),
-        // Channels are a research preview: a plugin not on the allowlist loads its channel only with this flag.
-        "--dangerously-load-development-channels".to_string(),
-        format!("server:{ROOM_SERVER}"),
+        files.settings.display().to_string(),
     ]);
-    command.args(extra);
+    command
+}
+
+/// What a headless room turn is asked: read the room inbox, and answer each event with `room_reply`. The events
+/// themselves are never put in the prompt: the turn reads them through `room_inbox`, fenced as the room session reads
+/// them.
+pub const TURN_PROMPT: &str = "New room events are waiting. Call room_inbox, then answer each event that asks you \
+    something with room_reply, once per event. Do nothing else.";
+
+/// Where the owner's choice to share their sign-in with headless room turns is kept: a file whose presence is the
+/// choice (`room-session --share-login` writes it, `--no-share-login` removes it). It holds no credential.
+pub fn share_login_marker(config_path: &std::path::Path) -> std::path::PathBuf {
+    room_session_dir(config_path).join("share-login")
+}
+
+/// Whether the owner chose to share their sign-in with headless room turns.
+pub fn sharing_login(config_path: &std::path::Path) -> bool {
+    share_login_marker(config_path).exists()
+}
+
+/// Record the owner's choice: `on` writes the marker, otherwise it is removed.
+pub fn set_sharing_login(config_path: &std::path::Path, on: bool) -> anyhow::Result<()> {
+    let marker = share_login_marker(config_path);
+    if on {
+        if let Some(dir) = marker.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        crate::config::write_owner_only(&marker, "on\n")?;
+    } else if marker.exists() {
+        std::fs::remove_file(&marker)?;
+    }
+    Ok(())
+}
+
+/// One headless room turn (Alberto, 2026-12-05: the owner's `serve` answers room mentions in the background): `claude
+/// -p` with [`TURN_PROMPT`], under the same isolation as the interactive room session (D56): the room server alone
+/// (`--strict-mcp-config`), here without its channel, `--tools ""`, only the room server's two tools allowed (print
+/// mode has nobody to approve a call), the hook gate, no slash command, the room session's own configuration folder
+/// and a cleared environment. No channel flag: nothing is pushed into a turn.
+///
+/// Signed in by the room session folder's own stored login, or, only when the owner chose to share their sign-in
+/// ([`sharing_login`]), by [`SHARED_LOGIN_ENV`] from `host_env`. A variable that happens to be set is never passed
+/// otherwise.
+pub fn room_turn_command_with(
+    program: impl AsRef<std::ffi::OsStr>,
+    exe: &std::path::Path,
+    config_path: &std::path::Path,
+    host_env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> anyhow::Result<std::process::Command> {
+    let share_login = sharing_login(config_path);
+    let passed: Vec<(std::ffi::OsString, std::ffi::OsString)> = host_env
+        .into_iter()
+        .filter(|(k, _)| {
+            k.to_str()
+                .is_some_and(|n| passed_from_owner(n, share_login))
+        })
+        .collect();
+    let files = room_files(exe, config_path, false)?;
+    let mut command = room_base_command(program, &files, passed);
+    command.args([
+        "--allowedTools".to_string(),
+        ROOM_TOOLS
+            .iter()
+            .map(|t| format!("mcp__{ROOM_SERVER}__{t}"))
+            .collect::<Vec<_>>()
+            .join(","),
+        "--output-format".to_string(),
+        "text".to_string(),
+        "-p".to_string(),
+        TURN_PROMPT.to_string(),
+    ]);
     Ok(command)
 }
 
@@ -970,6 +1116,138 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn a_headless_turn_has_the_room_sessions_isolation_and_no_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let exe = std::path::Path::new("/opt/x");
+        let turn = room_turn_command_with("claude", exe, &config, Vec::new()).unwrap();
+        let args: Vec<String> = turn
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let after = |flag: &str| {
+            args.iter()
+                .position(|a| a == flag)
+                .map(|i| args[i + 1].clone())
+        };
+        assert_eq!(after("-p").as_deref(), Some(TURN_PROMPT));
+        assert_eq!(after("--tools").as_deref(), Some(""));
+        assert_eq!(
+            after("--allowedTools").as_deref(),
+            Some("mcp__vta-memory-room__room_inbox,mcp__vta-memory-room__room_reply")
+        );
+        for flag in [
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--settings",
+        ] {
+            assert!(args.iter().any(|a| a == flag), "{flag}: {args:?}");
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "--dangerously-load-development-channels"),
+            "nothing is pushed into a turn: {args:?}"
+        );
+        // Its own MCP configuration: the room server alone, without the channel.
+        let mcp = after("--mcp-config").unwrap();
+        assert!(mcp.ends_with("mcp-turn.json"), "{mcp}");
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&mcp).unwrap()).unwrap();
+        let servers = written["mcpServers"].as_object().unwrap();
+        assert_eq!(servers.keys().collect::<Vec<_>>(), vec![ROOM_SERVER]);
+        assert_eq!(
+            servers[ROOM_SERVER]["args"],
+            json!([
+                "serve",
+                "--room",
+                "--config",
+                config.display().to_string(),
+                "--no-channel"
+            ])
+        );
+        // The room session's own folder and environment.
+        assert_eq!(
+            turn.get_current_dir(),
+            Some(room_session_dir(&config).join("cwd").as_path())
+        );
+        assert!(turn.get_envs().any(|(k, v)| k == "CLAUDE_CONFIG_DIR"
+            && v == Some(room_session_dir(&config).join("claude-config").as_os_str())));
+        // CONTROL: the interactive session keeps its channel and its own file.
+        let session =
+            room_session_command_with("claude", exe, &config, &[], Vec::new(), false).unwrap();
+        let sargs: Vec<String> = session
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            sargs
+                .iter()
+                .any(|a| a == "--dangerously-load-development-channels")
+        );
+        assert!(!sargs.iter().any(|a| a == "-p"));
+        let smcp: Value = serde_json::from_str(
+            &std::fs::read_to_string(room_session_dir(&config).join("mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            smcp["mcpServers"][ROOM_SERVER]["args"],
+            json!(["serve", "--room", "--config", config.display().to_string()])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_headless_turn_uses_the_owners_sign_in_only_when_they_chose_to_share_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let printer = env_printer(dir.path());
+        let run = || {
+            let out = room_turn_command_with(
+                &printer,
+                std::path::Path::new("/opt/x"),
+                &config,
+                login_owner("NEVER-PRINT-TOKEN"),
+            )
+            .unwrap()
+            .output()
+            .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let has_login = |env: &str| {
+            env.lines().any(|l| {
+                l.starts_with("CLAUDE_CODE_OAUTH_TOKEN=") || l.starts_with("ANTHROPIC_API_KEY=")
+            })
+        };
+        // Not chosen: set in the environment, and still not passed.
+        assert!(!sharing_login(&config));
+        assert!(!has_login(&run()), "never silently");
+        // Chosen: passed.
+        set_sharing_login(&config, true).unwrap();
+        assert!(sharing_login(&config));
+        assert!(
+            run()
+                .lines()
+                .any(|l| l == "CLAUDE_CODE_OAUTH_TOKEN=NEVER-PRINT-TOKEN")
+        );
+        // The choice holds no credential.
+        let kept = std::fs::read_to_string(share_login_marker(&config)).unwrap();
+        assert!(!kept.contains("NEVER-PRINT"), "{kept}");
+        // Turned off: not passed again.
+        set_sharing_login(&config, false).unwrap();
+        assert!(!has_login(&run()));
+    }
+
+    #[test]
+    fn a_room_server_without_its_channel_declares_none() {
+        let with = RoomMcp::new("/tmp/config.json");
+        assert!(with.has_channel());
+        assert!(with.get_info().capabilities.experimental.is_some());
+        let without = RoomMcp::new("/tmp/config.json").without_channel();
+        assert!(!without.has_channel());
+        assert!(without.get_info().capabilities.experimental.is_none());
     }
 
     #[test]

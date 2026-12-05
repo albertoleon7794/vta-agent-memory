@@ -69,8 +69,9 @@ enum Command {
         #[arg(long)]
         room: bool,
         /// For an MCP host other than Claude Code (plan §3.18, step 7.24): no channel is declared and no event is
-        /// pushed; the host polls the `inbox` tool for the owner's messages and answers with `reply`.
-        #[arg(long, conflicts_with = "room")]
+        /// pushed; the host polls the `inbox` tool for the owner's messages and answers with `reply`. With `--room`
+        /// (a headless room turn): the room inbox moves only when `room_inbox` reads it.
+        #[arg(long)]
         no_channel: bool,
     },
 
@@ -106,7 +107,8 @@ enum Command {
     },
 
     /// Start the room-only session (plan D56): Claude Code with only the room server, in room mode, so the room
-    /// replies never see the owner's memories. Arguments after `--` go to Claude Code as they are.
+    /// replies never see the owner's memories. Arguments after `--` go to Claude Code as they are. Optional: `serve`
+    /// answers room mentions in the background with the same isolation, and starts none while this session runs.
     ///
     /// It signs in on its own: it has a Claude Code configuration folder of its own, so its first run asks you to log
     /// in, and a sign-in held in your environment (an ANTHROPIC_* key or an OAuth token variable) is not passed to it,
@@ -117,9 +119,13 @@ enum Command {
         print: bool,
         /// Sign the room session in with your own Claude credential instead of a second login: passes
         /// CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) or ANTHROPIC_API_KEY from this shell, and nothing else of
-        /// your Claude Code setup. Its use is then billed to that account. The token is never printed.
-        #[arg(long)]
+        /// your Claude Code setup. Its use is then billed to that account. The token is never printed. The choice is
+        /// remembered for the background room turns (it holds no credential) until `--no-share-login`.
+        #[arg(long, conflicts_with = "no_share_login")]
         share_login: bool,
+        /// Stop sharing your sign-in: the background room turns use the room session's own login again.
+        #[arg(long)]
+        no_share_login: bool,
         /// More arguments for Claude Code.
         #[arg(last = true)]
         claude_args: Vec<String>,
@@ -607,7 +613,10 @@ async fn main() -> anyhow::Result<()> {
             room: false,
             no_channel,
         } => serve(&config_path, !no_channel).await,
-        Command::Serve { room: true, .. } => serve_room(&config_path).await,
+        Command::Serve {
+            room: true,
+            no_channel,
+        } => serve_room(&config_path, !no_channel).await,
         Command::Daemon {
             turn_timeout,
             provider,
@@ -659,8 +668,15 @@ async fn main() -> anyhow::Result<()> {
         Command::RoomSession {
             print,
             share_login,
+            no_share_login,
             claude_args,
-        } => room_session(&config_path, print, share_login, &claude_args),
+        } => room_session(
+            &config_path,
+            print,
+            share_login,
+            no_share_login,
+            &claude_args,
+        ),
         Command::HookGate => hook_gate(),
         #[cfg(unix)]
         Command::MemoryBridge => vta_agent_memory::turn_memory::bridge(&config_path).await,
@@ -1098,10 +1114,12 @@ async fn open_with(
 }
 
 /// The room-only session's server (plan D56): no VTA connection, no key, no memory tools.
-async fn serve_room(config_path: &std::path::Path) -> anyhow::Result<()> {
-    let service = vta_agent_memory::room_server::RoomMcp::new(config_path)
-        .serve(stdio())
-        .await?;
+async fn serve_room(config_path: &std::path::Path, channel: bool) -> anyhow::Result<()> {
+    let mut server = vta_agent_memory::room_server::RoomMcp::new(config_path);
+    if !channel {
+        server = server.without_channel();
+    }
+    let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
 }
@@ -1112,16 +1130,47 @@ fn room_session(
     config_path: &std::path::Path,
     print: bool,
     share_login: bool,
+    no_share_login: bool,
     claude_args: &[String],
 ) -> anyhow::Result<()> {
-    use vta_agent_memory::room_server::{room_session_command, shown};
+    use vta_agent_memory::room_server::{room_session_command, set_sharing_login, shown};
     let exe = std::env::current_exe()?;
     let mut command = room_session_command(&exe, config_path, claude_args, share_login)?;
+    // The choice is kept for the background room turns too (it holds no credential): set by --share-login once a
+    // token was found, and cleared by --no-share-login. `--print` only shows the command and changes nothing.
+    match (print, share_login, no_share_login) {
+        (false, true, _) => set_sharing_login(config_path, true)?,
+        (false, _, true) => set_sharing_login(config_path, false)?,
+        _ => {}
+    }
     let text = shown(&command);
     if print {
         println!("{text}");
         return Ok(());
     }
+    // While this session runs, `serve` starts no background room turn, so the two never read the room inbox at once.
+    // Its own lock first (no new turn starts, and a turn in flight is ended by the runner), then the turn-running
+    // lock, held for the whole session: a turn that started first ends before this session reads anything.
+    use vta_agent_memory::room_turns::{SessionLock, TURN_TIMEOUT};
+    let _lock = SessionLock::try_acquire(config_path, SessionLock::INTERACTIVE)?
+        .ok_or_else(|| anyhow::anyhow!("another room session is already running for this agent"))?;
+    let deadline = std::time::Instant::now() + TURN_TIMEOUT + std::time::Duration::from_secs(30);
+    let mut said = false;
+    let _no_turn = loop {
+        if let Some(l) = SessionLock::try_acquire(config_path, SessionLock::TURN_RUNNING)? {
+            break l;
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("a background room turn is still running; try again in a minute");
+        }
+        if !said {
+            eprintln!(
+                "A background room turn is finishing; the room session starts when it has ended."
+            );
+            said = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
     let status = command.status().map_err(|e| {
         anyhow::anyhow!(
             "Claude Code (`claude`) could not be started: {e}. Run it yourself:\n  {text}"
@@ -1243,6 +1292,39 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
         })
     });
 
+    // Headless room turns (Alberto, 2026-12-05): this `serve` answers room mentions in the background, one `claude -p`
+    // turn at a time, while no interactive room session runs. Each turn has the room session's isolation (D56).
+    let turns_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let turns = match (paired.is_some(), std::env::current_exe()) {
+        (true, Ok(exe)) => {
+            let config_path = config_path.to_path_buf();
+            let stop = turns_stop.clone();
+            Some(tokio::spawn(async move {
+                let runner = vta_agent_memory::room_turns::TurnRunner {
+                    program: "claude".into(),
+                    exe,
+                    config_path,
+                    timeout: vta_agent_memory::room_turns::TURN_TIMEOUT,
+                    backoff: vta_agent_memory::room_turns::TURN_BACKOFF,
+                    // Every turn bills the account the room session signs in with: a rolling cap, kept across restarts.
+                    per_window: vta_agent_memory::room_turns::turns_per_hour(
+                        std::env::var(vta_agent_memory::room_turns::TURNS_PER_HOUR_ENV)
+                            .ok()
+                            .as_deref(),
+                    ),
+                    window: vta_agent_memory::room_turns::TURN_WINDOW,
+                };
+                vta_agent_memory::room_turns::keep_turns(
+                    &runner,
+                    || std::env::vars_os().collect(),
+                    &stop,
+                )
+                .await
+            }))
+        }
+        _ => None,
+    };
+
     // A paired agent's one mediator session: owned here, in the background, so `serve` starts whatever the VTA does.
     let owner = paired.map(|_| {
         let lazy = lazy.clone();
@@ -1276,6 +1358,10 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
         let _ = owner.await;
     }
     rooms_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    turns_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(turns) = turns {
+        let _ = turns.await;
+    }
     if let Some(rooms) = rooms {
         // It looks at the flag at least once a second between passes.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rooms).await;

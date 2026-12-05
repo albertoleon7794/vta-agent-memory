@@ -180,6 +180,11 @@ pub struct Agent<T> {
     pub(crate) discovery_gate: bool,
     /// The `hcp/*` tasks the VTA's discovery answer listed, once it gave one.
     pub(crate) served: Mutex<Option<HashSet<String>>>,
+    /// The grant requests this agent handed to the VTA in a site's answer to its fetch (hcp/grants/fetch-request):
+    /// their grant comes pushed (hcp/grants/issued), never as a reply ([`super::fetch`]).
+    pub(crate) awaiting_push: Mutex<HashSet<String>>,
+    /// Each grant pushed so far, by its request's thread, as taken into use (the latest push's).
+    pub(crate) pushed: tokio::sync::watch::Sender<HashMap<String, Box<super::grant::Granted>>>,
 }
 
 impl<T> fmt::Debug for Agent<T> {
@@ -220,6 +225,8 @@ impl<T: HcpTransport> Agent<T> {
             pushes_pending: tokio::sync::watch::Sender::new(0),
             discovery_gate: true,
             served: Mutex::default(),
+            awaiting_push: Mutex::default(),
+            pushed: tokio::sync::watch::Sender::new(HashMap::new()),
         }
     }
 

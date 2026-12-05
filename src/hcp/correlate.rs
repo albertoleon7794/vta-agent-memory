@@ -101,9 +101,13 @@ impl From<RequestError> for ExchangeError {
 /// push handler drops it as unsupported).
 pub fn is_push(type_uri: &str) -> bool {
     !uris::is_response(type_uri)
-        && [uris::GRANTS_REVOKED, uris::TASK_CONSENT_GRANTED]
-            .iter()
-            .any(|push| uris::family(push) == uris::family(type_uri))
+        && [
+            uris::GRANTS_REVOKED,
+            uris::TASK_CONSENT_GRANTED,
+            uris::GRANTS_ISSUED,
+        ]
+        .iter()
+        .any(|push| uris::family(push) == uris::family(type_uri))
 }
 
 /// What [`route`] did with a document no request took.

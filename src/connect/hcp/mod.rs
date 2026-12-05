@@ -10,11 +10,13 @@
 //! - [`binding`]: the signed binding of the agent's chat identity to this identity, sent as one chat control message.
 //! - [`answers`]: "Answers on" as the room hook applies it (B8).
 //! - [`vta_ask`], [`vta_ask_mailbox`]: the one-scan connect, which asks the phone which VTA to use before asking it.
+//! - [`fetch_code`]: the one-scan fetch, where the phone's VTA fetches the request from the agent and pushes the grant.
 
 pub mod answers;
 pub mod binding;
 pub mod directives;
 pub mod events;
+pub mod fetch_code;
 pub mod identity;
 pub mod link;
 pub mod plugin;

@@ -394,14 +394,20 @@ enum HcpAction {
 #[derive(clap::Args, Debug)]
 struct HcpConnectArgs {
     /// The VTA to ask (default: this machine's configured VTA).
-    #[arg(long, value_name = "DID", conflicts_with = "await_vta")]
+    #[arg(long, value_name = "DID", conflicts_with_all = ["await_vta", "await_fetch"])]
     vta_did: Option<String>,
     /// One scan: do not name a VTA. Show one code; your phone says which VTA to ask, and the request goes to it. Gives
     /// up when the code expires (10 minutes at most). Exit status 3 when your phone said no, 4 when no answer came in
     /// time. Only for `connect`.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "await_fetch")]
     await_vta: bool,
-    /// The site name your phone shows with the code of `--await-vta`.
+    /// One scan, the VTA fetching: do not name a VTA. Show one code naming this agent; your phone asks your VTA to
+    /// fetch the request from this agent, and the grant is pushed here once you approve. Gives up when the code
+    /// expires (10 minutes at most) with exit status 4. Only for `connect`. Needs a VTA with hcp/grants/fetch-request
+    /// and a Keyring that reads the code (`/vti/flow/hcp-fetch/0.1`).
+    #[arg(long)]
+    await_fetch: bool,
+    /// The site name your phone shows with the code of `--await-vta` or `--await-fetch`.
     #[arg(long, value_name = "NAME", default_value = "AI agent")]
     label: String,
     /// The mediator the HCP identity connects through (default: the one the VTA's DID document names).
@@ -738,6 +744,7 @@ async fn hcp(config_path: &std::path::Path, action: HcpAction) -> anyhow::Result
         HcpAction::Connect { args } => hcp_owner(config_path, args, None).await,
         HcpAction::Ask { args, questions } => {
             anyhow::ensure!(!args.await_vta, "`--await-vta` is for `hcp connect`");
+            anyhow::ensure!(!args.await_fetch, "`--await-fetch` is for `hcp connect`");
             hcp_owner(config_path, args, Some(questions)).await
         }
     }
@@ -780,16 +787,6 @@ async fn hcp_owner(
         identity = Some(id);
         thread_id = Some(thread);
     }
-    let mut owner = owner::open_as(
-        &owner::Options {
-            config_path: config_path.to_path_buf(),
-            vta_did,
-            mediator_did: args.mediator_did,
-        },
-        identity,
-        &mut talk,
-    )
-    .await?;
     let ask = Ask {
         categories: args.categories,
         purpose: args.purpose,
@@ -805,8 +802,45 @@ async fn hcp_owner(
     } else {
         Default::default()
     };
-    let paired = match &thread_id {
-        Some(thread_id) => {
+    // One scan, the VTA fetching: the owner is built on the socket the VTA fetched on.
+    let mut fetched = None;
+    let mut owner = if args.await_fetch {
+        let (owner, leg_b) = hcp_await_fetch(
+            config_path,
+            args.mediator_did.as_deref(),
+            &args.label,
+            origin,
+            qr,
+            &mut talk,
+        )
+        .await?;
+        fetched = Some(leg_b);
+        owner
+    } else {
+        owner::open_as(
+            &owner::Options {
+                config_path: config_path.to_path_buf(),
+                vta_did,
+                mediator_did: args.mediator_did,
+            },
+            identity,
+            &mut talk,
+        )
+        .await?
+    };
+    let paired = match (&fetched, &thread_id) {
+        (Some(leg_b), _) => {
+            cli_hcp::pair_fetched(
+                &owner.agent,
+                leg_b,
+                &ask.request(),
+                fancy,
+                &mut talk,
+                &owner.paths,
+            )
+            .await?
+        }
+        (None, Some(thread_id)) => {
             cli_hcp::pair_on_thread(
                 &owner.agent,
                 &ask.request(),
@@ -818,7 +852,7 @@ async fn hcp_owner(
             )
             .await?
         }
-        None => {
+        (None, None) => {
             cli_hcp::pair_for(
                 &owner.agent,
                 &ask.request(),
@@ -946,6 +980,78 @@ async fn hcp_await_vta(
         Awaited::Declined => std::process::exit(EXIT_DECLINED),
         Awaited::Expired => std::process::exit(EXIT_EXPIRED),
     }
+}
+
+/// `hcp connect --await-fetch`, the first half: a fresh `did:peer` HCP identity on the mediator, one code on stderr,
+/// and the VTA's fetch of the request. Answers the owner, built on the socket the VTA fetched on, and the fetch to
+/// answer. A code that expired ends the process with status 4 once the socket is shut.
+#[cfg(feature = "hcp")]
+async fn hcp_await_fetch(
+    config_path: &std::path::Path,
+    mediator_did: Option<&str>,
+    label: &str,
+    origin: vta_agent_memory::connect::hcp::link::LinkOrigin,
+    qr: vta_agent_memory::cli_hcp::Qr,
+    talk: &mut (dyn std::io::Write + Send),
+) -> anyhow::Result<(
+    vta_agent_memory::cli_hcp::owner::Owner,
+    vta_agent_memory::hcp::fetch::LegB,
+)> {
+    use vta_agent_memory::cli_hcp::owner;
+    use vta_agent_memory::connect::hcp::fetch_code::{
+        EXIT_EXPIRED, FetchCode, Fetched, MAX_LIFETIME_SECS,
+    };
+    use vta_agent_memory::connect::hcp::identity::HcpIdentity;
+    use vta_agent_memory::connect::hcp::tsp::SiteSession;
+    let mediator = match mediator_did {
+        Some(m) => m.to_string(),
+        None => {
+            let vta = owner::vta_did(config_path, None).map_err(|e| {
+                anyhow::anyhow!(
+                    "no mediator for the agent's address ({e}): pass one with --mediator-did"
+                )
+            })?;
+            vta_agent_memory::setup::discover_didcomm_endpoint(&vta, None, None)
+                .await?
+                .0
+        }
+    };
+    let identity = HcpIdentity::mint_peer(&mediator)?;
+    // The VTA is not known yet; `vta_did` is set once it fetches.
+    let mut connect = owner::sdk_connect(&identity, &mediator, "");
+    let site = SiteSession::open(&connect)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let code = FetchCode::new(&identity.did, label, chrono::Utc::now(), MAX_LIFETIME_SECS)?
+        .with_origin(origin);
+    let resolver = match vta_sdk::resolver::shared_did_resolver_from_env().await {
+        Ok(r) => vta_sdk::trust_task_proof::TrustTaskVmResolver::new(r),
+        Err(e) => anyhow::bail!("no DID resolver for the VTA's proofs: {e}"),
+    };
+    let fetched = vta_agent_memory::cli_hcp::await_fetch_shown(
+        &site,
+        &code,
+        &identity.holder_key()?,
+        &resolver,
+        qr,
+        talk,
+        &vta_agent_memory::hcp::clock::SystemClock,
+    )
+    .await;
+    let leg_b = match fetched {
+        Ok(Fetched::Fetch(leg_b)) => *leg_b,
+        Ok(Fetched::Expired) => {
+            site.shutdown().await;
+            std::process::exit(EXIT_EXPIRED);
+        }
+        Err(e) => {
+            site.shutdown().await;
+            return Err(e);
+        }
+    };
+    connect.vta_did = leg_b.vta_did.clone();
+    let owner = owner::open_fetched(config_path, identity, site, connect, talk).await?;
+    Ok((owner, leg_b))
 }
 
 /// Open the configured store. Every non-setup subcommand starts here.
@@ -2975,6 +3081,19 @@ mod tests {
             .is_err(),
             "a VTA DID with --await-vta stays a conflict even with --from-site"
         );
+    }
+
+    /// `--await-fetch` (the one-scan fetch) parses with `--from-site`, and names no VTA: it conflicts with
+    /// `--vta-did` and with `--await-vta`.
+    #[cfg(feature = "hcp")]
+    #[test]
+    fn hcp_connect_takes_await_fetch_alone_or_with_from_site() {
+        let base = ["vta-agent-memory", "hcp", "connect"];
+        let args = |extra: &[&'static str]| [&base[..], extra].concat();
+        assert!(Cli::try_parse_from(args(&["--await-fetch"])).is_ok());
+        assert!(Cli::try_parse_from(args(&["--await-fetch", "--from-site"])).is_ok());
+        assert!(Cli::try_parse_from(args(&["--await-fetch", "--await-vta"])).is_err());
+        assert!(Cli::try_parse_from(args(&["--await-fetch", "--vta-did", "did:key:zV"])).is_err());
     }
 
     #[test]

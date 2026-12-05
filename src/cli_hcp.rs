@@ -309,6 +309,87 @@ pub async fn await_vta_answer<P: crate::connect::hcp::vta_ask::AnswerPort>(
     Ok(awaited)
 }
 
+/// The one-scan fetch's first half: show `code` (a link and, unless `qr` is [`Qr::None`], its QR code) on `out`, then
+/// wait on `port` for the VTA's fetch until the code expires ([`crate::connect::hcp::fetch_code::await_fetch`]).
+/// Says on `out` how the wait ended. Nothing in the code but the one-time request id is a secret, and that only
+/// until it is handed over.
+#[allow(clippy::too_many_arguments)]
+pub async fn await_fetch_shown<P: crate::connect::hcp::fetch_code::SitePort>(
+    port: &P,
+    code: &crate::connect::hcp::fetch_code::FetchCode,
+    key: &vta_sdk::trust_task_sign::HolderKey,
+    resolver: &vta_sdk::trust_task_proof::TrustTaskVmResolver,
+    qr: Qr,
+    out: &mut (dyn Write + Send),
+    clock: &dyn crate::hcp::clock::Clock,
+) -> anyhow::Result<crate::connect::hcp::fetch_code::Fetched> {
+    use crate::connect::hcp::fetch_code::{Fetched, NOT_FETCHED_WORDS, await_fetch};
+    let link = code.link()?;
+    writeln!(
+        out,
+        "Scan this with Keyring to connect this site to your VTA:\n"
+    )?;
+    if matches!(qr, Qr::Dark | Qr::Light) {
+        writeln!(
+            out,
+            "{}",
+            crate::connect::pair::terminal_qr(&link, qr == Qr::Dark)?
+        )?;
+    }
+    writeln!(out, "  link          {link}")?;
+    writeln!(out, "  agent         {}", code.site_did)?;
+    writeln!(out, "\nWaiting for your VTA to fetch the request…")?;
+    out.flush()?;
+    let fetched = await_fetch(
+        port,
+        code,
+        key,
+        resolver,
+        clock,
+        crate::hcp::reply::DEFAULT_CLOCK_SKEW,
+    )
+    .await?;
+    match &fetched {
+        Fetched::Fetch(leg_b) => writeln!(out, "Your VTA {} fetched the request.", leg_b.vta_did)?,
+        Fetched::Expired => writeln!(out, "{NOT_FETCHED_WORDS}")?,
+    }
+    out.flush()?;
+    Ok(fetched)
+}
+
+/// How often the wait for a pushed grant looks again (it is also woken by the push itself).
+pub const PUSH_POLL: Duration = Duration::from_secs(5);
+
+/// The one-scan fetch's second half: the VTA fetched (`leg_b`), so open the request, show the match number (last),
+/// hand the request over ([`Agent::hand_over`]), and wait for the grant's push as `pair_for` waits through the hold
+/// (at most the agent's hold limit). Ends as `pair_for` does: the grant, or not approved ("held" when no grant came:
+/// a decline pushes nothing).
+pub async fn pair_fetched<T: HcpTransport>(
+    agent: &Agent<T>,
+    leg_b: &crate::hcp::fetch::LegB,
+    request: &GrantRequest,
+    fancy: bool,
+    out: &mut (dyn Write + Send),
+    paths: &HcpPaths,
+) -> anyhow::Result<Paired> {
+    let thread = agent.open_grant(request)?;
+    note(
+        paths,
+        kinds::LINK_SHOWN,
+        json!({ "threadId": thread.thread_id, "matchNumber": thread.match_number, "fetchedBy": leg_b.vta_did }),
+    );
+    writeln!(out, "  agent         {}", agent.vid())?;
+    write_number(out, &thread.match_number, fancy)?;
+    out.flush()?;
+    agent.hand_over(leg_b, &thread.thread_id).await?;
+    writeln!(out, "Waiting for your approval on the phone…")?;
+    out.flush()?;
+    let outcome = agent
+        .await_pushed_grant(&thread.thread_id, agent.config.max_hold, PUSH_POLL)
+        .await;
+    finish_pairing(outcome, paths, out)
+}
+
 /// The line the person reads when a pairing ended without a grant, by `code`. No code is shown. The provider answers
 /// a decline, a code that expired and an unknown person alike (`permissionDenied`, one fixed message, so that no one can
 /// probe), so that code gets words that fit each and blame none.
@@ -939,21 +1020,74 @@ pub mod owner {
                 .0
             }
         };
-        let events_paths = paths.clone();
         // The lock is held from the first connect on: if this is given up while it runs (`serve`'s connect
         // timeout), it goes only once what the connect built is shut.
         let transport = TspTransport::open_holding(
-            SdkConnect {
-                client_did: hcp.did.clone(),
-                private_key_multibase: hcp.private_key_multibase().to_string(),
-                mediator_did: mediator_did.clone(),
-                vta_did: vta_did.clone(),
-            },
+            sdk_connect(&hcp, &mediator_did, &vta_did),
             Rebuild::default(),
             Some(lock),
         )
-        .await?
-        .on_state(move |s| match s {
+        .await?;
+        serve_owner(hcp, vta_did, mediator_did, transport, paths, out).await
+    }
+
+    /// The SDK connect for `hcp` at `vta_did` through `mediator_did`.
+    pub fn sdk_connect(hcp: &HcpIdentity, mediator_did: &str, vta_did: &str) -> SdkConnect {
+        SdkConnect {
+            client_did: hcp.did.clone(),
+            private_key_multibase: hcp.private_key_multibase().to_string(),
+            mediator_did: mediator_did.to_string(),
+            vta_did: vta_did.to_string(),
+            secrets: hcp.peer_secrets(),
+        }
+    }
+
+    /// The one-scan fetch's owner: `hcp` (its `did:peer`, never stored) over `site`, the socket the VTA `vta_did`
+    /// fetched the request on, now its link to that VTA. Takes the owner lock first, as [`open_as`] does: a second
+    /// owner for the VTA is refused before anything is handed over.
+    pub async fn open_fetched(
+        config_path: &Path,
+        hcp: HcpIdentity,
+        site: crate::connect::hcp::tsp::SiteSession,
+        connect: SdkConnect,
+        out: &mut (dyn Write + Send),
+    ) -> anyhow::Result<Owner> {
+        let vta_did = connect.vta_did.clone();
+        let mediator_did = connect.mediator_did.clone();
+        let session_key = session_key_for_hcp(&vta_did);
+        let paths = HcpPaths::beside(config_path);
+        let service = match crate::config::Config::load(config_path) {
+            Ok(c) => c.identity.service_name,
+            Err(_) => crate::enrol::SERVICE_NAME.to_string(),
+        };
+        let lock = match OwnerLock::acquire(&identity::owner_lock_dir()?, &service, &session_key) {
+            Ok(lock) => Arc::new(lock),
+            Err(e) => {
+                site.shutdown().await;
+                return Err(e);
+            }
+        };
+        writeln!(out, "HCP identity {} (new)", hcp.did)?;
+        let link = site
+            .into_link(&vta_did)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let transport = TspTransport::adopt(connect, link, Rebuild::default(), Some(lock));
+        serve_owner(hcp, vta_did, mediator_did, transport, paths, out).await
+    }
+
+    /// What [`open_as`] and [`open_fetched`] share once the transport is open: the events, the agent, and its receive
+    /// loop.
+    async fn serve_owner(
+        hcp: HcpIdentity,
+        vta_did: String,
+        mediator_did: String,
+        transport: TspTransport<SdkConnect>,
+        paths: HcpPaths,
+        out: &mut (dyn Write + Send),
+    ) -> anyhow::Result<Owner> {
+        let events_paths = paths.clone();
+        let transport = transport.on_state(move |s| match s {
             LinkState::Rebuilt { attempt } => note(
                 &events_paths,
                 kinds::RECONNECTED,

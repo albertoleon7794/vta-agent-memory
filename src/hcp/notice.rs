@@ -169,6 +169,13 @@ pub enum NoticeHandled {
     },
     /// A notice refused with a `trust-task-error` of `code` sent back on its thread. Nothing else changed.
     Refused { code: String },
+    /// A grant pushed for a request this agent handed over (hcp/grants/issued), taken into use. `first` is whether
+    /// it was taken now (else it was the same push again); `acknowledged` whether the acknowledgement was sent.
+    Issued {
+        grant_id: String,
+        first: bool,
+        acknowledged: bool,
+    },
     /// A consent notice. `first` is whether its digest was new (and so reported).
     ConsentGranted {
         notice: ConsentGrantedNotice,
@@ -299,6 +306,7 @@ impl<T: HcpTransport> Agent<T> {
         match uris::base(&doc.type_uri) {
             uris::GRANTS_REVOKED => self.on_revoked_notice(&push).await,
             uris::TASK_CONSENT_GRANTED => self.on_consent_notice(doc),
+            uris::GRANTS_ISSUED => self.on_issued_push(&push).await,
             _ => Err(NoticeError::Unsupported {
                 type_uri: doc.type_uri.clone(),
             }),
@@ -433,7 +441,7 @@ impl<T: HcpTransport> Agent<T> {
     }
 
     /// Answers `doc` with a `trust-task-error` of `code`.
-    async fn refuse(
+    pub(crate) async fn refuse(
         &self,
         doc: &TrustTaskDoc,
         code: &str,
@@ -456,7 +464,7 @@ impl<T: HcpTransport> Agent<T> {
 
     /// Sends a document of `type_uri` back on `doc`'s thread, to its issuer (the provider when it names none),
     /// expecting nothing back. Returns whether it was sent.
-    async fn answer(
+    pub(crate) async fn answer(
         &self,
         doc: &TrustTaskDoc,
         type_uri: &str,

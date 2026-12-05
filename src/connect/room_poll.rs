@@ -353,6 +353,11 @@ impl Schedule {
         self.live_until = Some(now + self.window);
         self.next_poll = self.next_poll.min(now + self.live);
     }
+
+    /// A room's host signalled that the room moved ([`super::room_watch`]): read now, whatever the cadence.
+    pub fn signalled(&mut self, now: std::time::Instant) {
+        self.next_poll = self.next_poll.min(now);
+    }
 }
 
 /// The owner's `serve` loop for the rooms (plan D53, D56): while [`ReadGate`] says so, `link` connects and one pass reads
@@ -367,15 +372,45 @@ pub async fn run_rooms<V, H, L, Fut>(
     host: &H,
     stop: &std::sync::atomic::AtomicBool,
     interval: std::time::Duration,
-    mut link: L,
+    link: L,
 ) where
     V: ReadVta + super::room_write::RoomVta,
     H: HostPort,
     L: FnMut() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Linked<V>>>,
 {
+    run_rooms_watched(
+        config_path,
+        host,
+        stop,
+        interval,
+        link,
+        &super::room_watch::NoWatch,
+    )
+    .await
+}
+
+/// [`run_rooms`], with each offered room's host asked to signal `watch`'s address when the room moves
+/// ([`super::room_watch`]). A signal from the room's own host reads the rooms at once ([`Schedule::signalled`]); the
+/// cadence stays, so a lost signal is a read at the usual time. A watch is armed after a read, for each offered room
+/// whose watch is due ([`super::room_watch::Watches::due`]).
+pub async fn run_rooms_watched<V, H, L, Fut, W>(
+    config_path: &Path,
+    host: &H,
+    stop: &std::sync::atomic::AtomicBool,
+    interval: std::time::Duration,
+    mut link: L,
+    watch: &W,
+) where
+    V: ReadVta + super::room_write::RoomVta,
+    H: HostPort,
+    L: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Linked<V>>>,
+    W: super::room_watch::WatchMailbox,
+{
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+    let mut watches = super::room_watch::Watches::default();
     let mut gate = ReadGate::default();
     let mut schedule = Schedule::standard(interval, Instant::now());
     // The highest queued reply the drain has been tried on, so one waiting on an unreachable host is not retried each second.
@@ -383,6 +418,30 @@ pub async fn run_rooms<V, H, L, Fut>(
     let step = interval.min(Duration::from_secs(1));
     while !stop.load(Ordering::SeqCst) {
         if gate.ready(config_path) {
+            // Signals first: one from a room's own host makes this step a read.
+            let signals = watch.drain();
+            if !signals.is_empty()
+                && let Some(address) = watch.address()
+            {
+                let offered = super::room_offer::current(config_path);
+                for (message, sender) in &signals {
+                    match super::room_watch::read_signal(
+                        message,
+                        sender.as_deref(),
+                        &address,
+                        &offered,
+                    ) {
+                        Some(room_id) => {
+                            tracing::debug!(room = %room_id, "a room's host signalled; reading now");
+                            watches.fired(&room_id);
+                            schedule.signalled(Instant::now());
+                        }
+                        None => tracing::debug!(
+                            "a message at the watch address that is not a signal for us — dropped"
+                        ),
+                    }
+                }
+            }
             let poll_due = schedule.poll_due(Instant::now());
             let queued = super::room_outbox::queued_since(config_path, attempted);
             if poll_due || queued.is_some() {
@@ -417,6 +476,10 @@ pub async fn run_rooms<V, H, L, Fut>(
                         attempted = attempted.max(last.unwrap_or(0)).max(queued.unwrap_or(0));
                         if poll_due {
                             write_name_records(config_path, &l, host).await;
+                            if let Some(address) = watch.address() {
+                                arm_due_watches(config_path, &l, host, &address, &mut watches)
+                                    .await;
+                            }
                         }
                     }
                     Err(e) => {
@@ -432,6 +495,52 @@ pub async fn run_rooms<V, H, L, Fut>(
             }
         }
         tokio::time::sleep(step).await;
+    }
+}
+
+/// Arm each offered room's watch that is due, past the room's watermark as read now.
+async fn arm_due_watches<V, H>(
+    config_path: &Path,
+    l: &Linked<V>,
+    host: &H,
+    address: &str,
+    watches: &mut super::room_watch::Watches,
+) where
+    V: ReadVta,
+    H: HostPort,
+{
+    use std::time::Instant;
+    let offered = super::room_offer::current(config_path);
+    watches.keep_only(&offered);
+    for room in &offered {
+        let since = room_read::place(config_path, &room.room_id)
+            .filter(|p| p.offered_by == room.offered_by && !p.baselining)
+            .map(|p| p.watermark);
+        if !watches.due(&room.room_id, address, since, Instant::now()) {
+            continue;
+        }
+        match super::room_watch::arm(
+            config_path,
+            &l.vta,
+            host,
+            &l.key,
+            &l.agent_did,
+            &room.room_id,
+            address,
+            since,
+        )
+        .await
+        {
+            Ok(Ok(())) => watches.armed(&room.room_id, address, since, Instant::now()),
+            Ok(Err(refusal)) => {
+                tracing::debug!(room = %room.room_id, refusal = refusal.code(), "the room's host did not arm a watch; it is read at the usual cadence");
+                watches.failed(&room.room_id, Instant::now());
+            }
+            Err(e) => {
+                tracing::debug!(room = %room.room_id, error = %e, "a watch could not be asked for; the room is read at the usual cadence");
+                watches.failed(&room.room_id, Instant::now());
+            }
+        }
     }
 }
 

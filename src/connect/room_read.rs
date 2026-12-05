@@ -239,7 +239,7 @@ pub fn commit(config_path: &Path, polled: &Polled) -> anyhow::Result<()> {
 }
 
 /// One signed request to the host, and its checked answer's payload.
-async fn ask(
+pub(crate) async fn ask(
     host: &impl HostPort,
     endpoint: &str,
     key_a: &HolderKey,
@@ -266,16 +266,16 @@ fn text(v: &Value, member: &str) -> Option<String> {
 
 /// What reading an offered room starts from, once D52's first bounds held: the room as offered, the host's endpoint,
 /// and a `read` leaf.
-struct Reach {
-    room: super::room_offer::OfferedRoom,
-    endpoint: String,
-    presentation: Value,
+pub(crate) struct Reach {
+    pub(crate) room: super::room_offer::OfferedRoom,
+    pub(crate) endpoint: String,
+    pub(crate) presentation: Value,
 }
 
 /// D52's bounds 1, 2 and 6, then a `read` leaf: only a room the current pairing offered, before anything is asked of
 /// anyone; the endpoint the host DID's document names, `https` on a public host name; and the leaf, minted only for a
 /// host that passed those checks. Shared by [`poll`] and the recall reads ([`read_records`], [`read_record`]).
-async fn reach(
+pub(crate) async fn reach(
     config_path: &Path,
     vta: &impl ReadVta,
     host: &impl HostPort,

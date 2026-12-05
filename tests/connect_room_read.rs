@@ -258,6 +258,9 @@ impl FakeHost {
             t if t == vta_agent_memory::connect::room_write::PUT => {
                 json!({ "key": p["key"], "version": 1 })
             }
+            t if t == vta_agent_memory::connect::room_watch::WATCH => {
+                json!({ "roomId": p["roomId"], "armed": true })
+            }
             other => panic!("the reader asked the host for {other}"),
         }
     }
@@ -2096,4 +2099,210 @@ mod recall_over_offered_rooms {
                 .is_err()
         );
     }
+}
+
+/// A watch mailbox for the room loop's tests: a fixed address, and messages pushed in by the test.
+struct TestMailbox {
+    address: String,
+    arrived: std::sync::Mutex<Vec<(Value, Option<String>)>>,
+}
+
+impl TestMailbox {
+    fn new() -> Self {
+        Self {
+            address: "did:peer:2.Ez6LSwatch.Vz6Mkwatch.SeyJ0IjoiZG0ifQ".into(),
+            arrived: Default::default(),
+        }
+    }
+    /// A `rooms/changed/0.1` for `room_id`, as a host sends it, from `sender` as authcrypt proved it.
+    fn signal(&self, room_id: &str, sender: &str) {
+        use vta_agent_memory::connect::room_watch::{CHANGED, DIDCOMM_ENVELOPE};
+        self.arrived.lock().unwrap().push((
+            json!({
+                "id": "m1",
+                "type": DIDCOMM_ENVELOPE,
+                "body": {
+                    "id": "urn:uuid:s1",
+                    "type": CHANGED,
+                    "issuer": sender,
+                    "recipient": self.address,
+                    "payload": { "roomId": room_id, "latestVersion": 3 },
+                },
+            }),
+            Some(sender.to_string()),
+        ));
+    }
+}
+
+impl vta_agent_memory::connect::room_watch::WatchMailbox for TestMailbox {
+    fn address(&self) -> Option<String> {
+        Some(self.address.clone())
+    }
+    fn drain(&self) -> Vec<(Value, Option<String>)> {
+        std::mem::take(&mut *self.arrived.lock().unwrap())
+    }
+}
+
+/// The room loop with `mailbox`, polling every `interval`, for `run_for`; `during` runs `after` into it. Returns the
+/// host's requests of type `task`.
+#[allow(clippy::too_many_arguments)]
+async fn run_watched(
+    config: &Path,
+    h: &FakeHost,
+    agent: &Party,
+    mailbox: &TestMailbox,
+    interval: std::time::Duration,
+    after: std::time::Duration,
+    during: impl FnOnce(),
+    run_for: std::time::Duration,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vta_agent_memory::connect::room_poll::{Linked, run_rooms_watched};
+    let stop = AtomicBool::new(false);
+    let key = agent.key.clone();
+    let did = agent.did.clone();
+    tokio::join!(
+        run_rooms_watched(
+            config,
+            h,
+            &stop,
+            interval,
+            || {
+                let (key, did) = (key.clone(), did.clone());
+                async move {
+                    Ok(Linked {
+                        vta: FakeVta::default(),
+                        key,
+                        agent_did: did,
+                    })
+                }
+            },
+            mailbox,
+        ),
+        async {
+            tokio::time::sleep(after).await;
+            during();
+            tokio::time::sleep(run_for - after).await;
+            stop.store(true, Ordering::SeqCst);
+        }
+    );
+}
+
+fn posted(h: &FakeHost, task: &str) -> Vec<Value> {
+    h.posts
+        .borrow()
+        .iter()
+        .filter(|(_, r)| r["type"] == task)
+        .map(|(_, r)| r["payload"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_signal_from_the_rooms_host_reads_the_room_at_once() {
+    use vta_agent_memory::connect::room_watch::WATCH;
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    with_handle(&config);
+    let host_did = host.did.clone();
+    let h = FakeHost::new(host, &agent.did);
+    let mailbox = TestMailbox::new();
+    // A long interval: after the first pass, only a signal reads the room again within the test.
+    run_watched(
+        &config,
+        &h,
+        &agent,
+        &mailbox,
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(300),
+        || {
+            h.records.borrow_mut().push(held(
+                "o1",
+                1,
+                OWNER,
+                "@notes-helper-7f3k a question of mine",
+            ));
+            mailbox.signal(ROOM, &host_did);
+        },
+        std::time::Duration::from_millis(2500),
+    )
+    .await;
+    assert_eq!(
+        pending(&Paths::room_beside(&config)).unwrap().len(),
+        1,
+        "read at once"
+    );
+    // The watch was armed for the mailbox's address, on the offered room, with a short lease.
+    let armed = posted(&h, WATCH);
+    assert!(!armed.is_empty());
+    assert_eq!(armed[0]["roomId"], ROOM);
+    assert_eq!(armed[0]["address"], mailbox.address);
+    assert!(armed[0]["presentation"].is_object() || armed[0]["presentation"].is_string());
+    assert_eq!(armed[0]["leaseSeconds"], 600);
+}
+
+#[tokio::test]
+async fn a_signal_not_from_the_rooms_host_is_ignored() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    with_handle(&config);
+    let h = FakeHost::new(host, &agent.did);
+    let mailbox = TestMailbox::new();
+    let stranger = party();
+    run_watched(
+        &config,
+        &h,
+        &agent,
+        &mailbox,
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(300),
+        || {
+            h.records.borrow_mut().push(held(
+                "o1",
+                1,
+                OWNER,
+                "@notes-helper-7f3k a question of mine",
+            ));
+            // Proven by its transport, but not the room's host.
+            mailbox.signal(ROOM, &stranger.did);
+        },
+        std::time::Duration::from_millis(2500),
+    )
+    .await;
+    // Not read: the next read is the interval's, a minute away. The control is the test above.
+    assert!(pending(&Paths::room_beside(&config)).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_lost_signal_costs_only_the_wait_for_the_usual_read() {
+    use vta_agent_memory::connect::room_watch::WATCH;
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    with_handle(&config);
+    let h = FakeHost::new(host, &agent.did);
+    let mailbox = TestMailbox::new();
+    // A short interval and no signal at all: the watch was armed, its signal never came.
+    run_watched(
+        &config,
+        &h,
+        &agent,
+        &mailbox,
+        std::time::Duration::from_millis(400),
+        std::time::Duration::from_millis(200),
+        || {
+            h.records.borrow_mut().push(held(
+                "o1",
+                1,
+                OWNER,
+                "@notes-helper-7f3k a question of mine",
+            ));
+        },
+        std::time::Duration::from_millis(1500),
+    )
+    .await;
+    assert!(!posted(&h, WATCH).is_empty(), "the watch was armed");
+    assert_eq!(
+        pending(&Paths::room_beside(&config)).unwrap().len(),
+        1,
+        "read at the usual cadence"
+    );
 }

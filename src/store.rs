@@ -1075,6 +1075,25 @@ fn decode_page(resp: Value) -> anyhow::Result<Page> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn credential_label_is_cleaned_decoded_and_capped() {
+        let label = |id: &str| CredentialItem::of_key(&format!("credential/{id}")).label;
+        // Encoded newline, NUL and carriage return become spaces: one line, no injection.
+        assert_eq!(label("a%0Ab"), "a b");
+        assert_eq!(label("a%00b"), "a b");
+        assert_eq!(label("a%0D%0Ab"), "a  b");
+        // Raw control characters too.
+        assert_eq!(label("a\nb"), "a b");
+        // Invalid UTF-8 becomes U+FFFD rather than failing.
+        assert_eq!(label("a%FFb"), "a\u{FFFD}b");
+        // A truncated or non-hex escape is left as it is.
+        assert_eq!(label("a%4"), "a%4");
+        assert_eq!(label("%zz"), "%zz");
+        // Cut to 120 characters, counting characters and not bytes.
+        assert_eq!(label(&"x".repeat(500)).chars().count(), 120);
+        assert_eq!(label(&"\u{e9}".repeat(500)).chars().count(), 120);
+    }
+
     use super::*;
     use crate::record::MemoryRecord;
 

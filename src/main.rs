@@ -39,6 +39,9 @@ use vta_agent_memory::store::Store;
 /// written by another tool, so the rendered total needs a bound of its own.
 const MAX_HOOK_CONTEXT_BYTES: usize = 32 * 1024;
 
+/// The longest key `render_credentials` prints, in characters.
+const MAX_CREDENTIAL_KEY_CHARS: usize = 200;
+
 /// Room kept free for the truncation marker, so adding it cannot break the cap.
 const TRUNCATION_MARKER_RESERVE: usize = 256;
 
@@ -1601,13 +1604,7 @@ async fn recall(
         let empty =
             entries.is_empty() && recall.refused.is_empty() && recall.credentials.is_empty();
         let cap = hook_mode.then_some(MAX_HOOK_CONTEXT_BYTES);
-        let mut body =
-            if entries.is_empty() && recall.refused.is_empty() && !recall.credentials.is_empty() {
-                String::new()
-            } else {
-                render_memories(&memories, entries, &recall.refused, full, cap)
-            };
-        body.push_str(&render_credentials(&recall.credentials));
+        let body = recall_body(&memories, entries, &recall, full, cap);
         Ok::<_, anyhow::Error>((body, empty))
     }
     .await;
@@ -1636,6 +1633,25 @@ async fn recall(
         }
     }
     Ok(())
+}
+
+/// The text `recall` prints: the memories, then the Keyring-managed items. The credentials block is bounded by its
+/// own line limits and is rendered first, so the memories get what is left of `cap` and the whole stays within it.
+fn recall_body(
+    memories: &str,
+    entries: Vec<&record::Entry>,
+    recall: &vta_agent_memory::store::Recall,
+    full: bool,
+    cap: Option<usize>,
+) -> String {
+    let credentials = render_credentials(&recall.credentials);
+    if entries.is_empty() && recall.refused.is_empty() && !recall.credentials.is_empty() {
+        return credentials;
+    }
+    let cap = cap.map(|c| c.saturating_sub(credentials.len()));
+    let mut body = render_memories(memories, entries, &recall.refused, full, cap);
+    body.push_str(&credentials);
+    body
 }
 
 async fn list(config_path: &std::path::Path, kind: Option<String>) -> anyhow::Result<()> {
@@ -2126,7 +2142,21 @@ fn render_credentials(items: &[vta_agent_memory::store::CredentialItem]) -> Stri
          changed here.\n",
     );
     for c in items.iter().take(50) {
-        out.push_str(&format!("\n- `{}` — {}", c.key, c.label));
+        // The key is stored text like any other: no control characters (a newline would end the line, a backtick
+        // the code span) and a bounded length. The label is already cleaned and capped by `of_key`.
+        let key: String = c
+            .key
+            .chars()
+            .map(|ch| {
+                if ch.is_control() || ch == '`' {
+                    ' '
+                } else {
+                    ch
+                }
+            })
+            .take(MAX_CREDENTIAL_KEY_CHARS)
+            .collect();
+        out.push_str(&format!("\n- `{key}` — {}", c.label));
     }
     if items.len() > 50 {
         out.push_str(&format!("\n- … and {} more", items.len() - 50));
@@ -2779,6 +2809,97 @@ mod tests {
         );
         assert!(out.contains("memory_get"), "{out}");
     }
+    #[test]
+    fn credential_key_is_sanitised_and_capped() {
+        use vta_agent_memory::store::CredentialItem;
+        let out = render_credentials(&[CredentialItem::of_key("credential/a\nb`c\u{7}d")]);
+        assert!(out.contains("`credential/a b c d` — "), "{out}");
+        let long = format!("credential/{}", "k".repeat(5000));
+        let out = render_credentials(&[CredentialItem::of_key(&long)]);
+        let line = out.lines().find(|l| l.starts_with("- `")).expect("a line");
+        assert!(line.len() < 200 + 120 + 20, "{} bytes", line.len());
+        assert!(out.len() < 1024, "{} bytes", out.len());
+    }
+
+    #[test]
+    fn more_than_fifty_credentials_are_summarised() {
+        use vta_agent_memory::store::CredentialItem;
+        let items: Vec<_> = (0..53)
+            .map(|i| CredentialItem::of_key(&format!("credential/id{i}")))
+            .collect();
+        let out = render_credentials(&items);
+        assert_eq!(out.matches("\n- `credential/").count(), 50, "{out}");
+        assert!(out.contains("- … and 3 more"), "{out}");
+        let exactly: Vec<_> = items.into_iter().take(50).collect();
+        assert!(!render_credentials(&exactly).contains("more"));
+    }
+
+    #[test]
+    fn hook_output_with_credentials_only_has_no_memories_section() {
+        use vta_agent_memory::store::{CredentialItem, Recall};
+        let recall = Recall {
+            credentials: vec![CredentialItem::of_key("credential/school%20id")],
+            ..Default::default()
+        };
+        let out = recall_body("proj", vec![], &recall, false, Some(MAX_HOOK_CONTEXT_BYTES));
+        assert!(out.contains("Items managed by Keyring"), "{out}");
+        assert!(
+            out.contains("`credential/school%20id` — school id"),
+            "{out}"
+        );
+        assert!(!out.contains("Stored memories"), "{out}");
+    }
+
+    #[test]
+    fn hook_output_with_long_keys_stays_under_the_cap() {
+        use vta_agent_memory::store::{CredentialItem, Recall};
+        let body = "b".repeat(record::MAX_BODY_BYTES);
+        let entries: Vec<Entry> = (0..100)
+            .map(|i| entry(MemoryType::Project, &format!("m{i}"), "d", &body))
+            .collect();
+        let recall = Recall {
+            credentials: (0..60)
+                .map(|i| CredentialItem::of_key(&format!("credential/{i}{}", "k".repeat(50_000))))
+                .collect(),
+            ..Default::default()
+        };
+        let out = recall_body(
+            "proj",
+            entries.iter().collect(),
+            &recall,
+            true,
+            Some(MAX_HOOK_CONTEXT_BYTES),
+        );
+        assert!(
+            out.len() <= MAX_HOOK_CONTEXT_BYTES,
+            "{} bytes is over the cap",
+            out.len()
+        );
+        assert!(out.contains("Items managed by Keyring"));
+        assert!(out.contains("and 10 more"));
+    }
+
+    #[tokio::test]
+    async fn cli_forget_refuses_a_credential_key_before_opening_anything() {
+        let err = forget(
+            std::path::Path::new("/nonexistent/config.toml"),
+            "credential/abc",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), vta_agent_memory::store::CREDENTIAL_MANAGED);
+        let padded = forget(
+            std::path::Path::new("/nonexistent/config.toml"),
+            "  credential/abc",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            padded.to_string(),
+            vta_agent_memory::store::CREDENTIAL_MANAGED
+        );
+    }
+
     use record::{Entry, MemoryRecord};
 
     fn entry(kind: MemoryType, name: &str, desc: &str, body: &str) -> Entry {

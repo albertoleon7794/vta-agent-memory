@@ -808,6 +808,9 @@ impl MemoryMcp {
         &self,
         Parameters(p): Parameters<SaveParams>,
     ) -> Result<CallToolResult, McpError> {
+        // Deliberately strict: a name starting `credential/` is refused too, although it would otherwise be
+        // slugified to an ordinary `project/credential-...` key. The prefix belongs to Keyring, and one clear
+        // refusal is better than a note that looks like a managed item.
         if p.kind.trim().eq_ignore_ascii_case("credential")
             || crate::store::is_credential_key(&p.name)
         {
@@ -1911,6 +1914,19 @@ mod tests {
             .await
             .unwrap_err(),
         );
+        for status_call in 0..2 {
+            let params = StatusParams {
+                key: "credential/school%20id%2F1".into(),
+                reason: "r".into(),
+                expected_version: None,
+                memory: None,
+            };
+            said(if status_call == 0 {
+                mcp.memory_dispute(Parameters(params)).await.unwrap_err()
+            } else {
+                mcp.memory_deprecate(Parameters(params)).await.unwrap_err()
+            });
+        }
         let as_name = SaveParams {
             name: "credential/school%20id%2F1".into(),
             ..save_params("n", "d", CRED_BODY, vec![])
@@ -1941,6 +1957,26 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!ordinary.message.contains("managed by Keyring"));
+    }
+
+    #[tokio::test]
+    async fn memory_get_of_a_missing_credential_key_says_so() {
+        let mcp = server_with_credential().await;
+        let err = mcp
+            .memory_get(Parameters(GetParams {
+                key: "credential/absent".into(),
+                history: false,
+                room: None,
+                memory: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("no item `credential/absent`"),
+            "{}",
+            err.message
+        );
     }
 
     fn save_params(name: &str, description: &str, body: &str, links: Vec<String>) -> SaveParams {

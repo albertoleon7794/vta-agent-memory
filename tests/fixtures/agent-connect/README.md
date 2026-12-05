@@ -80,3 +80,8 @@ members, the encoding and the type name are proposed here, so the wallet reposit
 unknown key, with what the plugin keeps and the slot a save goes to. Keyring copies it unchanged into its own vectors
 and checks its sender against it. `tests/connect_settings_vector.rs` drives this crate's settings parser and slot
 resolution from it.
+
+`room-offer-1.2.json` is written in this repository, not copied: the plugin owns it and Keyring copies it. It holds the
+cases of room offer 1.2's `recordMembers` (no listing, a valid one, malformed ones, and a listing from a sender that is
+not the paired chat), each with the listing the plugin keeps. `tests/connect_room_offer_vector.rs` drives every case
+through the plugin's own offer parsing.

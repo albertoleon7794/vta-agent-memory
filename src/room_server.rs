@@ -234,6 +234,18 @@ pub const PASSED_ENV: [&str; 17] = [
     "SSL_CERT_FILE",
 ];
 
+/// The sign-in variables passed to the room session only with `room-session --share-login`, never otherwise: Claude
+/// Code's OAuth token (`claude setup-token` prints one) and an API key. Only the credential is shared, never the
+/// owner's Claude Code configuration folder (their CLAUDE.md, plugins, hooks and history stay out, D56). Shown by name
+/// only, as every passed variable is, so no value is ever printed.
+pub const SHARED_LOGIN_ENV: [&str; 2] = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"];
+
+/// Whether `name` is passed from the owner's environment: always for [`PASSED_ENV`] (and `LC_*`), and for
+/// [`SHARED_LOGIN_ENV`] only when the owner shares their sign-in.
+fn passed_from_owner(name: &str, share_login: bool) -> bool {
+    passed_env(name) || (share_login && SHARED_LOGIN_ENV.contains(&name))
+}
+
 /// Whether the owner's environment variable `name` is passed to the room session.
 /// Only a name that is a plain identifier (`[A-Za-z_][A-Za-z0-9_]*`) is passed, so the shown command, which names it
 /// to a shell, and the command run always pass the same variables.
@@ -257,8 +269,16 @@ pub fn room_session_command(
     exe: &std::path::Path,
     config_path: &std::path::Path,
     extra: &[String],
+    share_login: bool,
 ) -> anyhow::Result<std::process::Command> {
-    room_session_command_with("claude", exe, config_path, extra, std::env::vars_os())
+    room_session_command_with(
+        "claude",
+        exe,
+        config_path,
+        extra,
+        std::env::vars_os(),
+        share_login,
+    )
 }
 
 /// The room session's Claude Code command: written files first (its MCP configuration naming the room server alone,
@@ -268,13 +288,37 @@ pub fn room_session_command(
 ///
 /// Run by `program`, with `host_env` (the owner's environment) cleared down to [`PASSED_ENV`], each variable chosen by
 /// its name before its value is read, and the room session's own variables set after.
+///
+/// With `share_login`, the owner's [`SHARED_LOGIN_ENV`] variables are passed too, so the room session signs in with
+/// the owner's credential instead of asking for a second login. One of them must be set, or this refuses, saying how
+/// to make one; the refusal names the variables and never a value.
 pub fn room_session_command_with(
     program: impl AsRef<std::ffi::OsStr>,
     exe: &std::path::Path,
     config_path: &std::path::Path,
     extra: &[String],
     host_env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    share_login: bool,
 ) -> anyhow::Result<std::process::Command> {
+    // Each variable chosen by its name before its value is read.
+    let passed: Vec<(std::ffi::OsString, std::ffi::OsString)> = host_env
+        .into_iter()
+        .filter(|(k, _)| {
+            k.to_str()
+                .is_some_and(|n| passed_from_owner(n, share_login))
+        })
+        .collect();
+    if share_login
+        && !passed.iter().any(|(k, v)| {
+            k.to_str().is_some_and(|n| SHARED_LOGIN_ENV.contains(&n)) && !v.is_empty()
+        })
+    {
+        anyhow::bail!(
+            "--share-login passes your Claude sign-in to the room session, and none is set in this shell: run \
+             `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN to the token it prints (or set ANTHROPIC_API_KEY), \
+             then start the room session again. Without --share-login, the room session asks you to sign in once."
+        );
+    }
     let dir = room_session_dir(config_path);
     for sub in ["", "cwd", "claude-config"] {
         let d = dir.join(sub);
@@ -307,10 +351,7 @@ pub fn room_session_command_with(
     let mut command = std::process::Command::new(program);
     command.current_dir(dir.join("cwd"));
     command.env_clear();
-    for (k, v) in host_env
-        .into_iter()
-        .filter(|(k, _)| k.to_str().is_some_and(passed_env))
-    {
+    for (k, v) in passed {
         command.env(k, v);
     }
     for (k, v) in room_session_env(&dir) {
@@ -349,7 +390,8 @@ pub fn shown(command: &std::process::Command) -> String {
         let (Some(name), Some(v)) = (k.to_str(), v) else {
             continue;
         };
-        if passed_env(name) {
+        // A shared sign-in is shown by name like the rest: its value (a token) is never printed.
+        if passed_env(name) || SHARED_LOGIN_ENV.contains(&name) {
             // Set only if it is set in the shell pasted into, so an unset variable stays unset, not empty.
             parts.push(format!("${{{name}+\"{name}=${name}\"}}"));
         } else {
@@ -525,7 +567,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.json");
         let exe = std::path::Path::new("/opt/vta-agent-memory");
-        let command = room_session_command(exe, &config, &["--model".into(), "x".into()]).unwrap();
+        let command =
+            room_session_command(exe, &config, &["--model".into(), "x".into()], false).unwrap();
         let room = room_session_dir(&config);
         // The environment, read from the command itself.
         let env: std::collections::BTreeMap<String, String> = command
@@ -653,6 +696,7 @@ mod tests {
             &config,
             &[],
             host_env,
+            false,
         )
         .unwrap()
         .output()
@@ -724,6 +768,7 @@ mod tests {
             &config,
             &[],
             os(&owner),
+            false,
         )
         .unwrap();
         let text = shown(&command);
@@ -776,6 +821,157 @@ mod tests {
         );
     }
 
+    /// The owner's environment for the shared-login tests: a token and an API key whose values must never be printed.
+    #[cfg(unix)]
+    fn login_owner(token: &str) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        vec![
+            (
+                "PATH".into(),
+                std::env::var("PATH").unwrap_or_default().into(),
+            ),
+            ("HOME".into(), "/home/owner".into()),
+            ("CLAUDE_CODE_OAUTH_TOKEN".into(), token.into()),
+            ("ANTHROPIC_API_KEY".into(), "sk-ant-NEVER-PRINT-KEY".into()),
+        ]
+    }
+
+    #[cfg(unix)]
+    fn env_printer(dir: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let printer = dir.join("print-env");
+        std::fs::write(&printer, "#!/bin/sh\nexec /usr/bin/env\n").unwrap();
+        std::fs::set_permissions(&printer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        printer
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shared_login_reaches_the_room_session_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let printer = env_printer(dir.path());
+        let run = |share: bool| {
+            let out = room_session_command_with(
+                &printer,
+                std::path::Path::new("/opt/x"),
+                &config,
+                &[],
+                login_owner("NEVER-PRINT-TOKEN"),
+                share,
+            )
+            .unwrap()
+            .output()
+            .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let shared = run(true);
+        assert!(
+            shared
+                .lines()
+                .any(|l| l == "CLAUDE_CODE_OAUTH_TOKEN=NEVER-PRINT-TOKEN"),
+            "{shared}"
+        );
+        assert!(
+            shared
+                .lines()
+                .any(|l| l == "ANTHROPIC_API_KEY=sk-ant-NEVER-PRINT-KEY"),
+            "{shared}"
+        );
+        // Only the credential: the room session keeps its own configuration folder, never the owner's.
+        let room_config = room_session_dir(&config).join("claude-config");
+        assert!(
+            shared
+                .lines()
+                .any(|l| l == format!("CLAUDE_CONFIG_DIR={}", room_config.display())),
+            "{shared}"
+        );
+        // CONTROL: without --share-login, neither variable is passed, as before.
+        let not = run(false);
+        assert!(
+            !not.lines()
+                .any(|l| l.starts_with("CLAUDE_CODE_OAUTH_TOKEN=")
+                    || l.starts_with("ANTHROPIC_API_KEY=")),
+            "{not}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shown_command_names_the_shared_login_and_never_prints_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let printer = env_printer(dir.path());
+        let command = room_session_command_with(
+            &printer,
+            std::path::Path::new("/opt/x"),
+            &config,
+            &[],
+            login_owner("NEVER-PRINT-TOKEN"),
+            true,
+        )
+        .unwrap();
+        let text = shown(&command);
+        assert!(!text.contains("NEVER-PRINT"), "a value printed: {text}");
+        assert!(
+            text.contains(
+                r#"${CLAUDE_CODE_OAUTH_TOKEN+"CLAUDE_CODE_OAUTH_TOKEN=$CLAUDE_CODE_OAUTH_TOKEN"}"#
+            ),
+            "{text}"
+        );
+        // The files the room session is started with never hold it either.
+        for f in ["mcp.json", "settings.json"] {
+            let written = std::fs::read_to_string(room_session_dir(&config).join(f)).unwrap();
+            assert!(!written.contains("NEVER-PRINT"), "{f}: {written}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sharing_a_login_with_none_set_refuses_and_says_how() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let printer = env_printer(dir.path());
+        let only_path: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![(
+            "PATH".into(),
+            std::env::var("PATH").unwrap_or_default().into(),
+        )];
+        let empty: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+            (
+                "PATH".into(),
+                std::env::var("PATH").unwrap_or_default().into(),
+            ),
+            ("CLAUDE_CODE_OAUTH_TOKEN".into(), "".into()),
+        ];
+        for host in [only_path.clone(), empty] {
+            let err = room_session_command_with(
+                &printer,
+                std::path::Path::new("/opt/x"),
+                &config,
+                &[],
+                host,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("claude setup-token") && err.contains("CLAUDE_CODE_OAUTH_TOKEN"),
+                "{err}"
+            );
+        }
+        // CONTROL: without --share-login, no token is needed.
+        assert!(
+            room_session_command_with(
+                &printer,
+                std::path::Path::new("/opt/x"),
+                &config,
+                &[],
+                only_path,
+                false
+            )
+            .is_ok()
+        );
+    }
+
     #[test]
     fn a_passed_name_is_a_plain_identifier() {
         for ok in ["PATH", "LC_ALL", "LC_CTYPE", "HTTPS_PROXY"] {
@@ -812,9 +1008,15 @@ mod tests {
             ),
             (name.clone().into(), "v".into()),
         ];
-        let mut command =
-            room_session_command_with(&printer, std::path::Path::new("/opt/x"), &config, &[], host)
-                .unwrap();
+        let mut command = room_session_command_with(
+            &printer,
+            std::path::Path::new("/opt/x"),
+            &config,
+            &[],
+            host,
+            false,
+        )
+        .unwrap();
         assert!(
             !command.get_envs().any(|(k, _)| k.to_string_lossy() == name),
             "not passed"

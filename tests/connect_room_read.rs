@@ -544,7 +544,9 @@ async fn each_request_goes_to_the_named_endpoint_signed_as_the_agent_and_address
         "only the registered host's document"
     );
     let posts = h.posts.borrow().clone();
-    assert_eq!(posts.len(), 3);
+    // The baseline's listing and its one read-back of the newest body (plan D69), then the poll's listing and its get:
+    // each held to the same bounds below.
+    assert_eq!(posts.len(), 4);
     for (url, request) in posts.iter() {
         assert_eq!(url, ENDPOINT);
         assert_eq!(request["recipient"], host_did);
@@ -558,8 +560,10 @@ async fn each_request_goes_to_the_named_endpoint_signed_as_the_agent_and_address
             agent.did
         );
     }
-    assert_eq!(posts[2].1["type"], GET);
-    assert_eq!(posts[2].1["payload"]["key"], "b");
+    assert_eq!(posts[1].1["type"], GET);
+    assert_eq!(posts[1].1["payload"]["key"], "a");
+    assert_eq!(posts[3].1["type"], GET);
+    assert_eq!(posts[3].1["payload"]["key"], "b");
 }
 
 #[tokio::test]

@@ -24,7 +24,7 @@ use anyhow::{Result, anyhow, ensure};
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
 
-use super::link::is_ed25519_did_key;
+use super::link::{LinkOrigin, ORIGIN_MEMBER, ORIGIN_SITE, is_ed25519_did_key};
 use crate::connect::pairing::{LINK_HOST, encode_from};
 use crate::hcp::clock::Clock;
 
@@ -54,6 +54,8 @@ pub struct AskCode {
     pub exp: i64,
     /// The site's name, as shown on the phone. May be empty (then it is left out).
     pub label: String,
+    /// Where the code is asked for: a website's code carries `_c=site` after `_type`, as an HCP connect link does.
+    pub origin: LinkOrigin,
 }
 
 impl AskCode {
@@ -103,7 +105,14 @@ impl AskCode {
             agent_did: agent_did.to_string(),
             exp: now.timestamp() + lifetime_secs.clamp(1, MAX_LIFETIME_SECS),
             label: clean_label(label),
+            origin: LinkOrigin::Terminal,
         }
+    }
+
+    /// The same code for `origin`: [`LinkOrigin::Site`] adds `_c=site`.
+    pub fn with_origin(mut self, origin: LinkOrigin) -> Self {
+        self.origin = origin;
+        self
     }
 
     /// The code's expiry as a time.
@@ -131,6 +140,9 @@ impl AskCode {
         }
         link.push_str("&_type=");
         link.push_str(ASK_TYPE);
+        if self.origin == LinkOrigin::Site {
+            link.push_str(&format!("&{ORIGIN_MEMBER}={ORIGIN_SITE}"));
+        }
         let chars = link.chars().count();
         ensure!(
             chars <= MAX_LINK_CHARS,
@@ -311,6 +323,15 @@ mod tests {
                 1_800_000_600
             )
         );
+    }
+
+    #[test]
+    fn the_code_carries_the_site_marker_only_when_asked() {
+        let plain = code().link().unwrap();
+        assert!(!plain.contains("_c="), "{plain}");
+        let site = code().with_origin(LinkOrigin::Site).link().unwrap();
+        assert_eq!(site, format!("{plain}&_c=site"));
+        assert!(site.ends_with("&_type=/vti/flow/vta-ask/0.1&_c=site"));
     }
 
     #[test]

@@ -106,11 +106,17 @@ enum Command {
     /// replies never see the owner's memories. Arguments after `--` go to Claude Code as they are.
     ///
     /// It signs in on its own: it has a Claude Code configuration folder of its own, so its first run asks you to log
-    /// in, and a sign-in held in your environment (an ANTHROPIC_* key or an OAuth token variable) is not passed to it.
+    /// in, and a sign-in held in your environment (an ANTHROPIC_* key or an OAuth token variable) is not passed to it,
+    /// unless you pass `--share-login`.
     RoomSession {
         /// Print the command and write the room server's configuration, without starting Claude Code.
         #[arg(long)]
         print: bool,
+        /// Sign the room session in with your own Claude credential instead of a second login: passes
+        /// CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) or ANTHROPIC_API_KEY from this shell, and nothing else of
+        /// your Claude Code setup. Its use is then billed to that account. The token is never printed.
+        #[arg(long)]
+        share_login: bool,
         /// More arguments for Claude Code.
         #[arg(last = true)]
         claude_args: Vec<String>,
@@ -641,9 +647,11 @@ async fn main() -> anyhow::Result<()> {
             };
             daemon(&config_path, turn, input, memory).await
         }
-        Command::RoomSession { print, claude_args } => {
-            room_session(&config_path, print, &claude_args)
-        }
+        Command::RoomSession {
+            print,
+            share_login,
+            claude_args,
+        } => room_session(&config_path, print, share_login, &claude_args),
         Command::HookGate => hook_gate(),
         #[cfg(unix)]
         Command::MemoryBridge => vta_agent_memory::turn_memory::bridge(&config_path).await,
@@ -994,11 +1002,12 @@ async fn serve_room(config_path: &std::path::Path) -> anyhow::Result<()> {
 fn room_session(
     config_path: &std::path::Path,
     print: bool,
+    share_login: bool,
     claude_args: &[String],
 ) -> anyhow::Result<()> {
     use vta_agent_memory::room_server::{room_session_command, shown};
     let exe = std::env::current_exe()?;
-    let mut command = room_session_command(&exe, config_path, claude_args)?;
+    let mut command = room_session_command(&exe, config_path, claude_args, share_login)?;
     let text = shown(&command);
     if print {
         println!("{text}");

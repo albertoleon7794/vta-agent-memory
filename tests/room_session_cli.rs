@@ -137,3 +137,90 @@ fn the_plugins_hooks_name_the_gate_and_the_recall() {
         .unwrap();
     assert!(start.ends_with("recall --format json"), "{start}");
 }
+
+/// A stand-in `claude` that says only whether a sign-in variable reached it, never its value.
+#[cfg(unix)]
+fn fake_claude(dir: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\nif [ -n \"$CLAUDE_CODE_OAUTH_TOKEN\" ]; then echo 'token: set'; else echo 'token: unset'; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    format!("{}:/usr/bin:/bin", bin.display())
+}
+
+const TOKEN: &str = "sk-ant-oat01-NEVER-PRINT-THIS-TOKEN";
+
+#[cfg(unix)]
+#[test]
+fn share_login_passes_the_token_and_it_never_reaches_a_log_line_or_the_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let path = fake_claude(dir.path());
+    let run = |args: &[&str], path: &str| {
+        let out = bin(config.to_str().unwrap())
+            .env("PATH", path)
+            .env("RUST_LOG", "trace")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    };
+    // Started: the room session gets the token, and nothing this binary prints or logs holds it.
+    let (ok, text) = run(&["room-session", "--share-login"], &path);
+    assert!(ok, "{text}");
+    assert!(text.contains("token: set"), "{text}");
+    assert!(!text.contains("NEVER-PRINT"), "{text}");
+    // Shown: by name only.
+    let (ok, text) = run(&["room-session", "--print", "--share-login"], &path);
+    assert!(ok, "{text}");
+    assert!(text.contains("${CLAUDE_CODE_OAUTH_TOKEN+"), "{text}");
+    assert!(!text.contains("NEVER-PRINT"), "{text}");
+    // Claude Code not found: the message with the command to run by hand does not hold it either.
+    let (ok, text) = run(&["room-session", "--share-login"], "/nonexistent");
+    assert!(!ok);
+    assert!(text.contains("could not be started"), "{text}");
+    assert!(!text.contains("NEVER-PRINT"), "{text}");
+    // The room session's files hold no token.
+    for f in ["mcp.json", "settings.json"] {
+        let written = std::fs::read_to_string(dir.path().join("room-session").join(f)).unwrap();
+        assert!(!written.contains("NEVER-PRINT"), "{f}");
+    }
+    // CONTROL: without --share-login, the token does not reach the room session, as before.
+    let (ok, text) = run(&["room-session"], &path);
+    assert!(ok, "{text}");
+    assert!(text.contains("token: unset"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn share_login_with_no_token_set_refuses_and_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let path = fake_claude(dir.path());
+    let out = bin(config.to_str().unwrap())
+        .env("PATH", &path)
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(["room-session", "--share-login"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("claude setup-token"), "{text}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("token:"),
+        "Claude Code was started"
+    );
+}

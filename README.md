@@ -374,7 +374,7 @@ vta-agent-memory daemon [--turn-timeout S] -- <turn command> [args]   # headless
 vta-agent-memory daemon --provider NAME [--model M]   # headless, with a model CLI as the turn: claude, codex, ollama, llm
 vta-agent-memory pair [--force | --name NAME]  # with a pairing already working for this VTA, stops unless --force (replace it; the old entry is removed on the VTA once the new one is confirmed) or a new --name (a second agent)
 vta-agent-memory pair --notice-file FILE     # also write the pairing link and its outcome to FILE (owner-only), for a headless host
-vta-agent-memory room-session [--print] [-- <claude args>]   # start the room-only session (a paired agent's rooms)
+vta-agent-memory room-session [--print] [--share-login] [-- <claude args>]   # start the room-only session (a paired agent's rooms)
 vta-agent-memory recall [--query Q] [--type T] [--limit N] [--full] [--format text|json]
 vta-agent-memory list [--type T]
 vta-agent-memory forget <key>
@@ -387,7 +387,11 @@ vta-agent-memory doctor
 `room-session` starts a second Claude Code session that answers the owner's mentions in rooms, and nothing else: no
 memory tools, no memories loaded, room events only. **It signs in on its own.** It has a Claude Code configuration
 folder of its own, so its first run asks you to log in. A sign-in held in your environment (an `ANTHROPIC_*` key or
-an OAuth token variable) is not passed to it. `--print` shows the command, starting with `env -i`, without running it.
+an OAuth token variable) is not passed to it, unless you add `--share-login`: then `CLAUDE_CODE_OAUTH_TOKEN` (make one
+with `claude setup-token`) or `ANTHROPIC_API_KEY` is passed from your shell, so there is no second login, and the room
+session's use is billed to that account. Only the credential is passed; the room session keeps its own configuration
+folder, so your CLAUDE.md, plugins, hooks and history stay out. The token is never printed, `--print` included.
+`--print` shows the command, starting with `env -i`, without running it.
 
 `daemon` runs a paired agent with no terminal and no MCP host (agent connect step 7.19). It owns the agent's
 mediator session as `serve` does, so run one or the other for an agent, never both. Each message from your Keyring

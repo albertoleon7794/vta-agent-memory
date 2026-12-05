@@ -34,5 +34,6 @@ pub mod room_server;
 pub mod rooms;
 pub mod server;
 pub mod setup;
+pub mod slots;
 pub mod store;
 pub mod turn_memory;

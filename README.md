@@ -384,7 +384,7 @@ vta-agent-memory daemon [--turn-timeout S] -- <turn command> [args]   # headless
 vta-agent-memory daemon --provider NAME [--model M]   # headless, with a model CLI as the turn: claude, codex, ollama, llm
 vta-agent-memory pair [--force | --name NAME]  # with a pairing already working for this VTA, stops unless --force (replace it; the old entry is removed on the VTA once the new one is confirmed) or a new --name (a second agent)
 vta-agent-memory pair --notice-file FILE     # also write the pairing link and its outcome to FILE (owner-only), for a headless host
-vta-agent-memory room-session [--print] [--share-login] [-- <claude args>]   # start the room-only session (a paired agent's rooms)
+vta-agent-memory room-session [--print] [--share-login | --no-share-login] [-- <claude args>]   # the room-only session, by hand (optional: serve answers rooms in the background)
 vta-agent-memory recall [--query Q] [--type T] [--limit N] [--full] [--format text|json]
 vta-agent-memory list [--type T]
 vta-agent-memory forget <key>
@@ -401,7 +401,18 @@ an OAuth token variable) is not passed to it, unless you add `--share-login`: th
 with `claude setup-token`) or `ANTHROPIC_API_KEY` is passed from your shell, so there is no second login, and the room
 session's use is billed to that account. Only the credential is passed; the room session keeps its own configuration
 folder, so your CLAUDE.md, plugins, hooks and history stay out. The token is never printed, `--print` included.
-`--print` shows the command, starting with `env -i`, without running it.
+`--print` shows the command, starting with `env -i`, without running it. With an API key, Claude Code may keep a short
+part of it in the room session's own configuration folder, separate from yours.
+
+**Room mentions are answered in the background.** While a paired agent has rooms, its `serve` (the plugin, started
+with your Claude Code session) answers each new room mention with one headless turn: `claude -p` with the room
+session's isolation (the room server alone and without its channel, no built-in tool, only `room_inbox` and
+`room_reply` allowed, the hook gate, its own configuration folder and a cleared environment). One turn runs at a time
+and is stopped after three minutes. So you need no second terminal; `room-session` stays available, and while it runs
+no turn is started. A turn signs in with the room session folder's own login (run `room-session` once and log in), or
+with your own credential once you chose `--share-login`, which is remembered (it holds no credential) until
+`--no-share-login`. Turns are billed to that account. A turn that does not answer (not signed in, say) is tried again
+after five minutes, and the log says why once.
 
 `daemon` runs a paired agent with no terminal and no MCP host (agent connect step 7.19). It owns the agent's
 mediator session as `serve` does, so run one or the other for an agent, never both. Each message from your Keyring

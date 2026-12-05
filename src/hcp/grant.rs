@@ -213,7 +213,7 @@ impl<T: HcpTransport> Agent<T> {
     }
 
     /// What a checked reply to a grant request means.
-    fn grant_outcome(
+    pub(crate) fn grant_outcome(
         &self,
         thread_id: &str,
         reply: &TrustTaskDoc,

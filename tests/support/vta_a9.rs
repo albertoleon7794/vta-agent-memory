@@ -264,6 +264,46 @@ struct State {
     persistent: bool,
     /// While set, hcp/grants/read-own answers a live grant with this `status` instead of `active`.
     read_own_status: Option<String>,
+    /// Every answer an agent sent, as its text, in order (a site's answer to a fetch is verified over it).
+    answer_texts: Vec<String>,
+    /// The requests fetched from a site (hcp/grants/fetch-request), by their thread.
+    fetched: HashMap<String, FetchedRequest>,
+}
+
+/// A request the fake fetched from a site, and its push (hcp/grants/issued).
+#[derive(Debug, Clone)]
+pub struct FetchedRequest {
+    pub site: String,
+    /// The site's signed request, as it handed it over.
+    pub request_text: String,
+    /// The push's thread, the same for every attempt, once pushed.
+    pub push_thread: Option<String>,
+    /// The grant the site acknowledged, once it did.
+    pub acknowledged: Option<String>,
+}
+
+/// One attempt at a grant push: the push as sent, and what the site answered (none in time).
+#[derive(Debug, Clone)]
+pub struct PushAttempt {
+    pub push: TrustTaskDoc,
+    pub text: String,
+    pub answer: Option<TrustTaskDoc>,
+}
+
+/// The `hcp/grants/request` versions the VTA holds a fetched request at (VTI `SERVED_REQUEST_VERSIONS`).
+const SERVED_REQUEST_VERSIONS: [&str; 3] = [
+    "https://trusttasks.org/spec/hcp/grants/request/0.1",
+    "https://trusttasks.org/spec/hcp/grants/request/0.2",
+    "https://trusttasks.org/spec/hcp/grants/request/0.3",
+];
+
+/// A resolver for the agents' proofs: `did:key`, and `did:peer` (the one-scan fetch's identity), both resolved here.
+pub async fn local_resolver() -> TrustTaskVmResolver {
+    TrustTaskVmResolver::new(
+        vta_sdk::resolver::shared_did_resolver(None)
+            .await
+            .expect("a local DID resolver"),
+    )
 }
 
 /// One revocation notice of the push engine: minted once per grant, attempted until acknowledged.
@@ -681,6 +721,233 @@ impl FakeVta {
         .unwrap_or_else(|| self.lock().notices[&grant_id].attempts[at].clone())
     }
 
+    /// Leg B of hcp/grants/fetch-request (VTI `fetch_and_hold`): asks the site `site` (over its pair) for the request
+    /// under `request_id`, signed by the fake, and checks the answer as the real VTA does, over the text received:
+    /// a `…/fetch-request/0.1#response` proven by the site and issued by it, carrying exactly `{ request }`, a
+    /// request of a served version, addressed to the fake, issued and proven by the site, inside five minutes, with a
+    /// `threadId` not already held. Holds it (pending, as a request the site sent) and answers its thread, as leg A
+    /// would; else `notFetched: …` (no answer in 5 s, or the site refused) or `invalidRequest: …`.
+    pub async fn fetch(&self, site: &str, request_id: &str) -> Result<String, String> {
+        let end = self
+            .lock()
+            .ends
+            .get(site)
+            .cloned()
+            .expect("a pair to the site");
+        let thread = document::new_id().expect("an id");
+        let leg_b = document::unsigned(
+            uris::GRANTS_FETCH_REQUEST,
+            json!({ "requestId": request_id }),
+            &self.vid,
+            site,
+            Some(&thread),
+            self.clock.now(),
+        )
+        .expect("leg B");
+        let leg_b = document::sign(leg_b, &self.key)
+            .await
+            .expect("the fake signs");
+        let before = self.lock().answer_texts.len();
+        end.send(leg_b.text.as_bytes())
+            .await
+            .map_err(|e| format!("notFetched: {e}"))?;
+        let answer = self
+            .wait_for(
+                |s| {
+                    s.answer_texts[before..]
+                        .iter()
+                        .find(|t| {
+                            TrustTaskDoc::from_json(t)
+                                .is_ok_and(|d| d.thread_id.as_deref() == Some(thread.as_str()))
+                        })
+                        .cloned()
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .ok_or("notFetched: no answer")?;
+        let invalid = |why: &str| format!("invalidRequest: {why}");
+        let resolver = local_resolver().await;
+        let doc = TrustTaskDoc::from_json(&answer).map_err(|_| invalid("not a document"))?;
+        if doc.type_uri == uris::TRUST_TASK_ERROR {
+            return Err(format!("notFetched: refused {}", doc.payload["code"]));
+        }
+        if doc.type_uri != uris::GRANTS_FETCH_REQUEST_RESPONSE {
+            return Err(invalid("not a fetch-request response"));
+        }
+        let proven = document::verify(&answer, &resolver)
+            .await
+            .map_err(|_| invalid("the answer's proof"))?;
+        if proven.signer != site || doc.issuer.as_deref() != Some(site) {
+            return Err(invalid("the answer is not the site's"));
+        }
+        let payload = doc.payload.as_object().ok_or_else(|| invalid("payload"))?;
+        if payload.len() != 1 {
+            return Err(invalid("the payload is not { request }"));
+        }
+        let request = payload
+            .get("request")
+            .ok_or_else(|| invalid("no request"))?;
+        let request_text = serde_json::to_string(request).expect("JSON");
+        let req = TrustTaskDoc::from_json(&request_text).map_err(|_| invalid("the request"))?;
+        if !SERVED_REQUEST_VERSIONS.contains(&uris::base(&req.type_uri)) {
+            return Err(invalid("not a served request version"));
+        }
+        if req.recipient.as_deref() != Some(self.vid.as_str()) {
+            return Err(invalid("the request is not addressed to this provider"));
+        }
+        if req.issuer.as_deref() != Some(site) {
+            return Err(invalid("the request's issuer is not the site"));
+        }
+        let proven = document::verify(&request_text, &resolver)
+            .await
+            .map_err(|_| invalid("the request's proof"))?;
+        if proven.signer != site {
+            return Err(invalid("the request is signed by another DID"));
+        }
+        let issued_at = req
+            .issued_at
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .ok_or_else(|| invalid("no issuedAt"))?;
+        let age = self.clock.now() - issued_at.with_timezone(&chrono::Utc);
+        if age > chrono::Duration::minutes(5) || age < chrono::Duration::minutes(-1) {
+            return Err(invalid("outside the acceptance window"));
+        }
+        let request_thread = req
+            .thread_id
+            .clone()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| invalid("no threadId"))?;
+        if req
+            .payload
+            .get("access")
+            .and_then(Value::as_array)
+            .is_none()
+        {
+            return Err(invalid("the payload does not match its schema"));
+        }
+        let mut s = self.lock();
+        if s.holds.contains_key(&request_thread) {
+            return Err(invalid("its threadId is already held"));
+        }
+        s.holds.insert(
+            request_thread.clone(),
+            Hold {
+                state: HoldState::Pending,
+                held_at: self.clock.now(),
+                grant_id: None,
+            },
+        );
+        s.fetched.insert(
+            request_thread.clone(),
+            FetchedRequest {
+                site: site.to_string(),
+                request_text,
+                push_thread: None,
+                acknowledged: None,
+            },
+        );
+        Ok(request_thread)
+    }
+
+    /// Every answer an agent sent, as its text, in order.
+    pub fn answer_texts(&self) -> Vec<String> {
+        self.lock().answer_texts.clone()
+    }
+
+    /// The fetched request on `thread`, as the fake keeps it.
+    pub fn fetched(&self, thread: &str) -> Option<FetchedRequest> {
+        self.lock().fetched.get(thread).cloned()
+    }
+
+    /// One attempt at the push of an approved fetched request's grant (VTI `deliver`/`reissue`): the grant collected
+    /// as a resubmission would (a fresh token every attempt, one grant), its signed response, whole, inside a signed
+    /// `hcp/grants/issued/0.1` to the site on the push's thread (the same for every attempt). Waits (in real time, at
+    /// most 5 s) for the site's answer; an acknowledgement from the site naming the grant ends the push. `None` when
+    /// nothing is owed: not approved (a decline pushes nothing).
+    pub async fn push_issued(&self, thread: &str) -> Option<PushAttempt> {
+        let (fetched, state) = {
+            let s = self.lock();
+            (s.fetched.get(thread).cloned()?, s.holds.get(thread)?.state)
+        };
+        if state != HoldState::Approved {
+            return None;
+        }
+        let request = TrustTaskDoc::from_json(&fetched.request_text).expect("the request");
+        let response = document::sign(self.grant_request(&request), &self.key)
+            .await
+            .expect("the fake signs");
+        let push_thread = {
+            let mut s = self.lock();
+            let f = s.fetched.get_mut(thread).expect("the fetched request");
+            f.push_thread
+                .get_or_insert_with(|| document::new_id().expect("an id"))
+                .clone()
+        };
+        let response: Value = serde_json::from_str(&response.text).expect("JSON");
+        self.push_raw_issued(&fetched.site, &push_thread, json!({ "response": response }))
+            .await
+            .inspect(|a| {
+                let acked = a.answer.as_ref().and_then(|d| {
+                    (d.type_uri == uris::GRANTS_ISSUED_RESPONSE
+                        && d.issuer.as_deref() == Some(fetched.site.as_str()))
+                    .then(|| d.payload["grantId"].as_str().map(str::to_string))
+                    .flatten()
+                });
+                if let Some(grant_id) = acked
+                    && Some(grant_id.as_str())
+                        == a.push.payload["response"]["payload"]["grant"]["grantId"].as_str()
+                {
+                    let mut s = self.lock();
+                    if let Some(f) = s.fetched.get_mut(thread) {
+                        f.acknowledged = Some(grant_id);
+                    }
+                }
+            })
+    }
+
+    /// A signed `hcp/grants/issued/0.1` carrying `payload`, sent to `site` on `push_thread`, with the answer the site
+    /// sent back on that thread (at most 5 s in real time).
+    pub async fn push_raw_issued(
+        &self,
+        site: &str,
+        push_thread: &str,
+        payload: Value,
+    ) -> Option<PushAttempt> {
+        let end = self.lock().ends.get(site).cloned()?;
+        let push = document::unsigned(
+            uris::GRANTS_ISSUED,
+            payload,
+            &self.vid,
+            site,
+            Some(push_thread),
+            self.clock.now(),
+        )
+        .expect("a push");
+        let push = document::sign(push, &self.key)
+            .await
+            .expect("the fake signs");
+        let before = self.lock().answers.len();
+        end.send(push.text.as_bytes()).await.ok()?;
+        let answer = self
+            .wait_for(
+                |s| {
+                    s.answers[before..]
+                        .iter()
+                        .find(|d| d.thread_id.as_deref() == Some(push_thread))
+                        .cloned()
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+        Some(PushAttempt {
+            push: push.doc,
+            text: push.text,
+            answer,
+        })
+    }
+
     async fn wait_for<R>(
         &self,
         mut ready: impl FnMut(&State) -> Option<R>,
@@ -755,6 +1022,7 @@ impl FakeVta {
                 Ok(Some(text)) => {
                     let doc = TrustTaskDoc::from_json(&text).expect("a Trust Task document");
                     if uris::is_response(&doc.type_uri) || doc.type_uri == uris::TRUST_TASK_ERROR {
+                        self.lock().answer_texts.push(text.clone());
                         self.on_answer(doc);
                         continue;
                     }
@@ -839,7 +1107,16 @@ impl FakeVta {
 
     async fn answer(&self, text: &str) -> String {
         let request = TrustTaskDoc::from_json(text).expect("a Trust Task document");
-        let verified = document::verify(text, &TrustTaskVmResolver::did_key_only()).await;
+        let resolver = if request
+            .issuer
+            .as_deref()
+            .is_some_and(|i| i.starts_with("did:peer:"))
+        {
+            local_resolver().await
+        } else {
+            TrustTaskVmResolver::did_key_only()
+        };
+        let verified = document::verify(text, &resolver).await;
         let purpose = request
             .proof
             .as_ref()

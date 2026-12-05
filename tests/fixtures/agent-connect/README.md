@@ -85,3 +85,11 @@ resolution from it.
 cases of room offer 1.2's `recordMembers` (no listing, a valid one, malformed ones, and a listing from a sender that is
 not the paired chat), each with the listing the plugin keeps. `tests/connect_room_offer_vector.rs` drives every case
 through the plugin's own offer parsing.
+
+`hcp-fetch.json` is **produced here**, not copied: the one-scan fetch (`hcp/grants/fetch-request` 0.1 and
+`hcp/grants/issued` 0.1) as `hcp connect --await-fetch` shows the code, answers the VTA's fetch and acknowledges the
+pushed grant, written from a run of the whole flow against the fake VTA. `code` is the `/vti/flow/hcp-fetch/0.1` code
+(`_from` is `sitePeerDid`, `_id` is `requestId`) and `legA` the shape of the phone's fetch to its VTA; `legB`,
+`legBOtherRequest`, `siteAnswer`, `issued` and `ack` are signed. Keyring copies it unchanged and reads its code and
+leg A from it. `tests/hcp_await_fetch.rs` holds the plugin's reader and writer to it, and rewrites it with
+`WRITE_HCP_FETCH_FIXTURE=1 cargo test --features hcp --test hcp_await_fetch -- --ignored write_the_fixture`.

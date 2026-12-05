@@ -36,6 +36,7 @@ pub mod room_outbox;
 pub mod room_own;
 pub mod room_poll;
 pub mod room_read;
+pub mod room_recent;
 pub mod room_write;
 pub mod seen;
 pub mod settings;

@@ -211,6 +211,17 @@ pub struct Polled {
     /// The keys of the agent's own live records in the listing, of a baseline too, for [`super::room_own`]: a reply
     /// to one is addressed to the agent.
     pub own_keys: Vec<String>,
+    /// The newest live messages of a room's first baseline, with their bodies, for the room's recent window only
+    /// ([`super::room_recent`], plan D68): never delivered, so the agent still does not answer a room's history. Empty
+    /// on every other poll.
+    pub history: Vec<RoomRecord>,
+    /// The host's stored time of each record whose body was read, by key (`bodyStoredAt`, else `updatedAt`).
+    pub times: BTreeMap<String, String>,
+}
+
+/// When the host stored a record's current body, as its `get` answer says.
+fn stored_at(got: &Value) -> Option<String> {
+    text(got, "bodyStoredAt").or_else(|| text(got, "updatedAt"))
 }
 
 /// Move `polled.room_id`'s watermark to `polled.through`, once the caller has handled what it read.
@@ -486,11 +497,71 @@ pub async fn poll(
             })
             .filter_map(|m| text(m, "key"))
             .collect(),
+        history: Vec::new(),
+        times: BTreeMap::new(),
     };
     if !complete {
         tracing::info!(room = %room_id, pages = MAX_PAGES, through, "the room changed by more than a poll reads; what was read is delivered and the next poll continues from it");
     }
     if polled.baseline {
+        // A room's history is never answered. Its newest messages are read once, when the baseline is read to its end,
+        // for the recent window (D68). Bounded, and best effort: a refusal or an answer not for the record asked ends
+        // the read-back, never the baseline.
+        if complete {
+            let mut newest: Vec<&Value> = listed
+                .iter()
+                .filter(|m| {
+                    text(m, "status").as_deref() != Some("retracted")
+                        && text(m, "createdBy").as_deref() != Some(agent_did)
+                        && !matches!(
+                            text(m, "kind").as_deref(),
+                            Some("reaction") | Some(super::others::names::KIND)
+                        )
+                })
+                .collect();
+            newest.sort_by_key(|m| {
+                std::cmp::Reverse(m.get("version").and_then(Value::as_u64).unwrap_or(0))
+            });
+            newest.truncate(super::room_recent::MAX_RECENT);
+            for meta in newest {
+                let key = text(meta, "key").unwrap_or_default();
+                let payload =
+                    json!({ "roomId": room_id, "key": key, "presentation": presentation });
+                let got = match ask(
+                    host,
+                    &endpoint,
+                    key_a,
+                    agent_did,
+                    &room.host_did,
+                    GET,
+                    payload,
+                )
+                .await?
+                {
+                    Ok(g) => g,
+                    Err(ReadRefusal::HostRefused(_)) => continue,
+                    Err(_) => break,
+                };
+                if text(&got, "key").as_deref() != Some(key.as_str()) {
+                    break;
+                }
+                if let Some(at) = stored_at(&got) {
+                    polled.times.insert(key.clone(), at);
+                }
+                polled.history.push(RoomRecord {
+                    key,
+                    version: got
+                        .get("version")
+                        .and_then(Value::as_u64)
+                        .or_else(|| meta.get("version").and_then(Value::as_u64))
+                        .unwrap_or(0),
+                    status: text(&got, "status"),
+                    created_by: text(&got, "createdBy").or_else(|| text(meta, "createdBy")),
+                    author: text(&got, "author").or_else(|| text(meta, "author")),
+                    cleartext: got.get("cleartext").and_then(Value::as_object).cloned(),
+                });
+            }
+        }
         return Ok(Ok(polled));
     }
     // Each live record's body, from the host, checked as the host's. An own record is not asked for.
@@ -536,6 +607,9 @@ pub async fn poll(
             return Ok(Err(ReadRefusal::Malformed(format!(
                 "the host answered for another record than {key}"
             ))));
+        }
+        if let Some(at) = stored_at(&got) {
+            polled.times.insert(key.clone(), at);
         }
         polled.records.push(RoomRecord {
             key,

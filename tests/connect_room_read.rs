@@ -355,10 +355,24 @@ async fn the_first_poll_is_a_baseline_and_later_polls_read_only_what_changed() {
         "history is not answered"
     );
     assert_eq!(first.through, 3);
+    // A baseline delivers no record. Read to its end, it reads the newest bodies once, for the room's recent window
+    // only (plan D68), newest first.
     assert_eq!(
         h.tasks(),
-        vec![LIST.to_string()],
-        "a baseline asks for no bodies"
+        vec![
+            LIST.to_string(),
+            GET.to_string(),
+            GET.to_string(),
+            GET.to_string()
+        ],
+    );
+    assert_eq!(
+        first
+            .history
+            .iter()
+            .map(|r| r.key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c", "b", "a"]
     );
     assert!(
         h.posts.borrow()[0].1["payload"]
@@ -2094,6 +2108,98 @@ mod recall_over_offered_rooms {
             rooms::get(store.client(), source, "hw", &resolver)
                 .await
                 .is_err()
+        );
+    }
+}
+
+// --- the room's recent messages go with the owner's mention (plan D68) ------------------------------------------------
+
+mod recent_with_the_mention {
+    use super::*;
+    use vta_agent_memory::connect::inbox::room_mention_text;
+    use vta_agent_memory::connect::room_recent::Recent;
+
+    #[tokio::test]
+    async fn a_post_from_before_the_agent_came_reaches_the_owners_mention_fenced_as_context() {
+        let (agent, host) = (party(), party());
+        let (_dir, config) = offered_room(&host.did);
+        let h = FakeHost::new(host, &agent.did);
+        with_handle(&config);
+        // Posted before the agent's first read: the baseline never answers it, but keeps it for context.
+        h.records
+            .borrow_mut()
+            .push(held("hw", 1, STRANGER, "homework: essay due Friday"));
+        let base = poll_rooms_once(
+            &config,
+            &FakeVta::default(),
+            &h,
+            &agent.key,
+            &agent.did,
+            now(),
+        )
+        .await
+        .unwrap();
+        assert!(base.kept.is_empty(), "the baseline delivers nothing");
+        h.records.borrow_mut().extend([
+            held("q", 2, OWNER, "@notes-helper-7f3k what's due this week?"),
+            held("later", 3, STRANGER, "written after the question"),
+        ]);
+        let pass = poll_rooms_once(
+            &config,
+            &FakeVta::default(),
+            &h,
+            &agent.key,
+            &agent.did,
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pass.kept.len(), 1);
+        let lines = pending(&Paths::room_beside(&config)).unwrap();
+        let text = lines[0].text.as_deref().unwrap();
+        // The earlier post, in a fence of its own, said to be context and by another member, then the mention.
+        assert!(text.contains("EARLIER MESSAGE IN THE ROOM"), "{text}");
+        assert!(text.contains(&format!("From another member of the room ({STRANGER})")));
+        assert!(text.contains("homework: essay due Friday"));
+        assert!(text.contains("what's due this week?"));
+        assert!(
+            text.find("homework: essay due Friday").unwrap()
+                < text.find("what's due this week?").unwrap(),
+            "context first, the mention last"
+        );
+        // Control: a message written after the mention is not part of its context.
+        assert!(!text.contains("written after the question"));
+        // Nothing anyone wrote stands outside a fence: outside them are only the fixed labels.
+        let outside: String = text
+            .split("<<<")
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 0)
+            .map(|(_, part)| part)
+            .collect();
+        assert!(
+            !outside.contains("homework") && !outside.contains("what's due"),
+            "{outside}"
+        );
+    }
+
+    #[test]
+    fn with_no_earlier_message_the_line_is_the_mention_alone() {
+        let text = room_mention_text(OWNER, &[], "@notes-helper-7f3k hello");
+        assert!(text.contains("MESSAGE IN A ROOM") && text.contains("hello"));
+        assert!(!text.contains("EARLIER MESSAGE"));
+        assert!(!text.contains("for context only"));
+        // The owner's own earlier post is said to be the user's.
+        let earlier = [Recent {
+            key: "a".into(),
+            version: 1,
+            author: OWNER.into(),
+            at: Some("2026-12-05T09:00:00Z".into()),
+            text: "reading list is up".into(),
+        }];
+        let with = room_mention_text(OWNER, &earlier, "@notes-helper-7f3k hello");
+        assert!(
+            with.contains("From the user, at 2026-12-05T09:00:00Z:"),
+            "{with}"
         );
     }
 }

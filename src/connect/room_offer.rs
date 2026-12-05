@@ -311,6 +311,10 @@ pub fn withdraw(
         tracing::warn!(error = %e, "a withdrawn room's read place could not be dropped");
     }
     super::room_breaker::forget(config_path, &room_id).ok();
+    // Its recent messages (plan D68) go with it.
+    if let Err(e) = super::room_recent::forget(config_path, &room_id) {
+        tracing::warn!(error = %e, "a withdrawn room's recent messages could not be dropped");
+    }
     if let Err(e) = super::room_own::forget(config_path, &room_id) {
         tracing::warn!(error = %e, "a withdrawn room's own record keys could not be dropped");
     }

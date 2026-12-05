@@ -59,18 +59,28 @@ pub fn introduction_path(config_path: &Path) -> PathBuf {
 
 /// What identifies the pairing `serve` is running on: the config and the granter and introduction files beside it, as
 /// their bytes. A new pairing rewrites them, so a changed value means the running owner is for a pairing that is gone.
-/// A file that is not there counts as empty.
+/// A file that is not there counts as empty. The config's `boundContexts` is left out: the memories a paired agent
+/// reads move with its grant on the same pairing ([`crate::bound`]), and that is not a new pairing.
 pub fn pairing_fingerprint(config_path: &Path) -> Vec<u8> {
-    let mut out = Vec::new();
-    for path in [
-        config_path.to_path_buf(),
-        granter_path(config_path),
-        introduction_path(config_path),
-    ] {
+    let mut out = config_without_bound(config_path);
+    out.push(0);
+    for path in [granter_path(config_path), introduction_path(config_path)] {
         out.extend(std::fs::read(&path).unwrap_or_default());
         out.push(0);
     }
     out
+}
+
+/// The config's bytes with its `boundContexts` taken out; a file that is not a JSON object, as it is.
+fn config_without_bound(config_path: &Path) -> Vec<u8> {
+    let raw = std::fs::read(config_path).unwrap_or_default();
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(Value::Object(mut fields)) => {
+            fields.remove("boundContexts");
+            serde_json::to_vec(&fields).unwrap_or(raw)
+        }
+        _ => raw,
+    }
 }
 
 /// The messages the owner has queued and not yet seen sent, kept so a restart sends them.

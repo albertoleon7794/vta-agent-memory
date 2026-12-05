@@ -449,3 +449,235 @@ async fn keyrings_vdc_grant_is_answered_over_the_chat_with_an_acceptance_keyring
         Ok(())
     );
 }
+
+/// A VTA for the agent's entry: `auth/whoami/0.1` answers the contexts the entry reaches now (changed by the test),
+/// and every memory call goes to the memory keyspace double.
+struct FakeVta {
+    reaches: std::sync::Mutex<Vec<String>>,
+    memory: std::sync::Arc<common::FakeMemoryKeyspace>,
+}
+
+impl vta_sdk::client::loopback::LoopbackSink for FakeVta {
+    fn dispatch(&self, type_uri: &str, payload: &Value) -> Result<Value, VtaError> {
+        if type_uri.ends_with("/auth/whoami/0.1") {
+            let scopes: Vec<String> = self
+                .reaches
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| format!("ctx:{c}"))
+                .collect();
+            return Ok(
+                json!({ "session": { "subject": "did:key:z6MkAgent" }, "roles": ["application"],
+                              "scopes": scopes, "capabilities": [] }),
+            );
+        }
+        self.memory.dispatch(type_uri, payload)
+    }
+}
+
+/// The owner's settings, as Keyring sends them (1.x), at second `n` before `now`.
+async fn settings_at(
+    keyring_chat: &Party,
+    agent: &str,
+    n: u32,
+    now: DateTime<Utc>,
+    payload: Value,
+) -> String {
+    from(
+        keyring_chat,
+        agent,
+        types::SETTINGS,
+        n,
+        now - Duration::seconds(i64::from(60 - n)),
+        payload,
+    )
+    .await
+}
+
+fn note(name: &str) -> vta_agent_memory::record::MemoryRecord {
+    vta_agent_memory::record::MemoryRecord::new(
+        vta_agent_memory::record::MemoryType::Project,
+        name,
+        format!("about {name}"),
+        "body",
+        vec![],
+    )
+}
+
+async fn recalled_from(store: &vta_agent_memory::store::Store) -> Vec<String> {
+    let mut got: Vec<String> = store
+        .recall_bound("trip", None, 10)
+        .await
+        .unwrap()
+        .hits
+        .iter()
+        .map(|(memory, _)| memory.clone())
+        .collect();
+    got.sort();
+    got
+}
+
+/// Pair -> settings with a second memory -> refresh -> recall reads it -> later settings without it -> recall drops it.
+/// `defaultMemory` only ever picks the save slot, never the set of memories read.
+#[tokio::test(flavor = "current_thread")]
+async fn a_second_memory_the_phone_names_is_recalled_after_a_refresh_and_dropped_when_later_settings_leave_it_out()
+ {
+    use vta_agent_memory::bound::refresh;
+    use vta_agent_memory::slots::Slots;
+    use vta_sdk::client::VtaClient;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    // A paired agent bound to memory `a`, as pairing writes it.
+    let cfg = json!({
+        "version": vta_agent_memory::config::CONFIG_VERSION,
+        "contextId": "a",
+        "identity": { "serviceName": "vta-agent-memory", "sessionKey": "agent:test",
+                      "sessionsDir": dir.path().join("sessions"), "vtaDid": VTA, "operatorLogin": false },
+        "recallLimit": 8,
+        "boundContexts": ["a"],
+    });
+    std::fs::write(&config, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    let bound_now = || {
+        vta_agent_memory::config::Config::load(&config)
+            .unwrap()
+            .bound_contexts
+    };
+
+    let (agent, granter, keyring_chat) = (party(), party(), party());
+    let now = Utc::now();
+    start_after_pairing(&config, now - Duration::minutes(2), Some(&granter.did)).unwrap();
+
+    // The VTA: the entry reaches `a`, a second memory `b`, and a room's persona context.
+    let memory = std::sync::Arc::new(common::FakeMemoryKeyspace::default());
+    let vta = std::sync::Arc::new(FakeVta {
+        reaches: std::sync::Mutex::new(vec!["a".into(), "b".into(), "room-persona".into()]),
+        memory: memory.clone(),
+    });
+    let client = VtaClient::loopback(vta.clone());
+    let store_for = |ids: Vec<String>| {
+        vta_agent_memory::store::Store::new(VtaClient::loopback(vta.clone()), "a")
+            .with_signer(common::signer(
+                vta_agent_memory::authorship::AuthorKind::Agent,
+            ))
+            .with_bound(ids)
+    };
+    // Saved into each memory directly, as the owner's wallet could.
+    for ctx in ["a", "b"] {
+        let s = vta_agent_memory::store::Store::new(VtaClient::loopback(vta.clone()), ctx)
+            .with_signer(common::signer(
+                vta_agent_memory::authorship::AuthorKind::Agent,
+            ));
+        s.save(&note(&format!("{ctx} trip"))).await.unwrap();
+    }
+
+    let mediator = FakeMediator::default();
+    let q = |m: String| mediator.to_agent.borrow_mut().push_back(m);
+    q(from(
+        &granter,
+        &agent.did,
+        INTRODUCTION,
+        1,
+        now - Duration::seconds(55),
+        json!({ "chatDid": keyring_chat.did, "ownerPersonaDid": "did:webvh:QmPersona:persona.example.org",
+                "mediatorDid": MEDIATOR_DID, "vtaDid": VTA }),
+    )
+    .await);
+    let mut owner = Owner::open(&config, &agent.did, VTA, now).unwrap();
+    let outbox = std::sync::Arc::new(std::sync::Mutex::new(Outbox::new()));
+    let mut refusals = Refusals(outbox);
+
+    // Before any settings name a second memory: the VTA reaches `b`, but the phone has not said, so nothing is added.
+    run_owner(&mediator, MEDIATOR_DID, &mut owner, &mut refusals, || {
+        mediator.to_agent.borrow().is_empty()
+    })
+    .await;
+    assert_eq!(refresh(&client, &config).await, None);
+    assert_eq!(bound_now(), vec!["a".to_string()]);
+    assert_eq!(recalled_from(&store_for(bound_now())).await, ["a"]);
+
+    // Settings 1.x name a second memory `b` and choose it as the default save slot.
+    q(settings_at(
+        &keyring_chat,
+        &agent.did,
+        10,
+        now,
+        json!({ "answersOthers": false, "memories": ["a", "b"], "defaultMemory": "b" }),
+    )
+    .await);
+    run_owner(&mediator, MEDIATOR_DID, &mut owner, &mut refusals, || {
+        mediator.to_agent.borrow().is_empty()
+    })
+    .await;
+    assert_eq!(
+        owner.inbox().settings().memories,
+        Some(vec!["a".to_string(), "b".to_string()])
+    );
+    assert_eq!(
+        refresh(&client, &config).await,
+        Some(vec!["a".to_string(), "b".to_string()])
+    );
+    assert_eq!(bound_now(), ["a", "b"]);
+    // Recall reads both memories, and the room's persona context is not one of them.
+    assert_eq!(recalled_from(&store_for(bound_now())).await, ["a", "b"]);
+    // The default only picks the save slot.
+    let settings = owner.inbox().settings().clone();
+    let bound = bound_now();
+    let ids: Vec<&str> = bound.iter().map(String::as_str).collect();
+    let slots = Slots::build(
+        &ids,
+        None::<&std::collections::BTreeMap<String, String>>,
+        settings.default_memory.as_deref(),
+    );
+    assert_eq!(slots.default_id(), "b");
+
+    // Control: a default naming a memory that is not bound picks no slot, and adds nothing to what is read.
+    q(settings_at(
+        &keyring_chat,
+        &agent.did,
+        20,
+        now,
+        json!({ "answersOthers": false, "memories": ["a", "b"], "defaultMemory": "room-persona" }),
+    )
+    .await);
+    run_owner(&mediator, MEDIATOR_DID, &mut owner, &mut refusals, || {
+        mediator.to_agent.borrow().is_empty()
+    })
+    .await;
+    assert_eq!(refresh(&client, &config).await, None);
+    assert_eq!(bound_now(), ["a", "b"]);
+    let ids: Vec<&str> = ["a", "b"].to_vec();
+    let slots = Slots::build(
+        &ids,
+        None::<&std::collections::BTreeMap<String, String>>,
+        owner.inbox().settings().default_memory.as_deref(),
+    );
+    assert_eq!(slots.default_id(), "a", "falls back to the agent's own");
+
+    // Later settings leave `b` out: the next refresh drops it and recall no longer returns its item.
+    q(settings_at(
+        &keyring_chat,
+        &agent.did,
+        30,
+        now,
+        json!({ "answersOthers": false, "memories": ["a"] }),
+    )
+    .await);
+    run_owner(&mediator, MEDIATOR_DID, &mut owner, &mut refusals, || {
+        mediator.to_agent.borrow().is_empty()
+    })
+    .await;
+    assert_eq!(
+        owner.inbox().settings().memories,
+        Some(vec!["a".to_string()])
+    );
+    // The entry still reaches `b`: the phone's list alone does not remove it (removals come from the VTA).
+    assert_eq!(refresh(&client, &config).await, None);
+    assert_eq!(bound_now(), ["a", "b"]);
+    // The VTA no longer reaches `b` (stopped on the phone): it is dropped, and recall returns only `a`.
+    *vta.reaches.lock().unwrap() = vec!["a".into(), "room-persona".into()];
+    assert_eq!(refresh(&client, &config).await, Some(vec!["a".to_string()]));
+    assert_eq!(bound_now(), ["a"]);
+    assert_eq!(recalled_from(&store_for(bound_now())).await, ["a"]);
+}

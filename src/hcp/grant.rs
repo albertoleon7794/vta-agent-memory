@@ -80,12 +80,21 @@ impl<T: HcpTransport> Agent<T> {
     /// Opens a grant request asking for `ask`, on a new thread. Nothing is sent yet: show the person
     /// [`GrantThread::match_number`] (and the link) first, then [`Agent::hold_through`].
     pub fn open_grant(&self, ask: &GrantRequest) -> Result<GrantThread, AgentError> {
+        self.open_grant_on(document::new_id()?, ask)
+    }
+
+    /// [`Agent::open_grant`] on a thread the caller chose (`urn:uuid:<uuid>`): the one-scan connect names the thread
+    /// in its code before the request is made.
+    pub fn open_grant_on(
+        &self,
+        thread_id: String,
+        ask: &GrantRequest,
+    ) -> Result<GrantThread, AgentError> {
         if ask.grant_type == Some(GrantType::Persistent) {
             return Err(AgentError::PersistentGrant);
         }
         let payload = serde_json::to_value(ask)
             .map_err(|e| AgentError::Protocol(format!("the grant request: {e}")))?;
-        let thread_id = document::new_id()?;
         let now = self.clock.now();
         self.prune_grant_threads(now);
         Self::lock(&self.grant_threads).insert(thread_id.clone(), (payload, now));

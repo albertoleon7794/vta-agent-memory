@@ -348,8 +348,16 @@ enum HcpAction {
 #[derive(clap::Args, Debug)]
 struct HcpConnectArgs {
     /// The VTA to ask (default: this machine's configured VTA).
-    #[arg(long, value_name = "DID")]
+    #[arg(long, value_name = "DID", conflicts_with = "await_vta")]
     vta_did: Option<String>,
+    /// One scan: do not name a VTA. Show one code; your phone says which VTA to ask, and the request goes to it. Gives
+    /// up when the code expires (10 minutes at most). Exit status 3 when your phone said no, 4 when no answer came in
+    /// time. Only for `connect`.
+    #[arg(long, conflicts_with = "from_site")]
+    await_vta: bool,
+    /// The site name your phone shows with the code of `--await-vta`.
+    #[arg(long, value_name = "NAME", default_value = "AI agent")]
+    label: String,
     /// The mediator the HCP identity connects through (default: the one the VTA's DID document names).
     #[arg(long, value_name = "DID")]
     mediator_did: Option<String>,
@@ -637,7 +645,10 @@ async fn hcp(config_path: &std::path::Path, action: HcpAction) -> anyhow::Result
             }
         }
         HcpAction::Connect { args } => hcp_owner(config_path, args, None).await,
-        HcpAction::Ask { args, questions } => hcp_owner(config_path, args, Some(questions)).await,
+        HcpAction::Ask { args, questions } => {
+            anyhow::ensure!(!args.await_vta, "`--await-vta` is for `hcp connect`");
+            hcp_owner(config_path, args, Some(questions)).await
+        }
     }
 }
 
@@ -651,12 +662,35 @@ async fn hcp_owner(
 ) -> anyhow::Result<()> {
     use vta_agent_memory::cli_hcp::{self, Ask, Paired, Qr, owner};
     let mut talk = std::io::stderr();
-    let mut owner = owner::open(
+    let qr = match (args.no_qr, args.light_terminal) {
+        (true, _) => Qr::None,
+        (false, true) => Qr::Light,
+        (false, false) => Qr::Dark,
+    };
+    // One scan: the phone names the VTA first, and the request goes on the thread the code named.
+    let mut vta_did = args.vta_did;
+    let mut identity = None;
+    let mut thread_id = None;
+    if args.await_vta {
+        let (vta, id, thread) = hcp_await_vta(
+            config_path,
+            args.mediator_did.as_deref(),
+            &args.label,
+            qr,
+            &mut talk,
+        )
+        .await?;
+        vta_did = Some(vta);
+        identity = Some(id);
+        thread_id = Some(thread);
+    }
+    let mut owner = owner::open_as(
         &owner::Options {
             config_path: config_path.to_path_buf(),
-            vta_did: args.vta_did,
+            vta_did,
             mediator_did: args.mediator_did,
         },
+        identity,
         &mut talk,
     )
     .await?;
@@ -665,11 +699,6 @@ async fn hcp_owner(
         purpose: args.purpose,
         purpose_description: args.purpose_description,
         expires_in: args.expires_in,
-    };
-    let qr = match (args.no_qr, args.light_terminal) {
-        (true, _) => Qr::None,
-        (false, true) => Qr::Light,
-        (false, false) => Qr::Dark,
     };
     let fancy = {
         use std::io::IsTerminal;
@@ -680,17 +709,33 @@ async fn hcp_owner(
     } else {
         Default::default()
     };
-    let paired = cli_hcp::pair_for(
-        &owner.agent,
-        &ask.request(),
-        qr,
-        fancy,
-        origin,
-        &mut talk,
-        &owner.paths,
-        &mut |_| {},
-    )
-    .await?;
+    let paired = match &thread_id {
+        Some(thread_id) => {
+            cli_hcp::pair_on_thread(
+                &owner.agent,
+                &ask.request(),
+                thread_id,
+                fancy,
+                &mut talk,
+                &owner.paths,
+                &mut |_| {},
+            )
+            .await?
+        }
+        None => {
+            cli_hcp::pair_for(
+                &owner.agent,
+                &ask.request(),
+                qr,
+                fancy,
+                origin,
+                &mut talk,
+                &owner.paths,
+                &mut |_| {},
+            )
+            .await?
+        }
+    };
     let grant_id = match paired {
         Paired::Granted { grant_id, .. } => grant_id,
         Paired::NotGranted { message, .. } => {
@@ -743,6 +788,66 @@ async fn hcp_owner(
         std::process::exit(0);
     }
     Ok(())
+}
+
+/// `hcp connect --await-vta`, the first half: a one-time peer address on the mediator, one code on stderr, and the
+/// phone's one answer. Answers the VTA it named, the HCP identity whose `did:key` the code carried (kept in memory:
+/// the request is signed by it), and the request's thread. A no or a code that expired ends the process with its
+/// documented status (3, 4) once the mailbox is shut.
+#[cfg(feature = "hcp")]
+async fn hcp_await_vta(
+    config_path: &std::path::Path,
+    mediator_did: Option<&str>,
+    label: &str,
+    qr: vta_agent_memory::cli_hcp::Qr,
+    talk: &mut (dyn std::io::Write + Send),
+) -> anyhow::Result<(
+    String,
+    vta_agent_memory::connect::hcp::identity::HcpIdentity,
+    String,
+)> {
+    use vta_agent_memory::connect::hcp::identity::HcpIdentity;
+    use vta_agent_memory::connect::hcp::vta_ask::{
+        AskCode, Awaited, EXIT_DECLINED, EXIT_EXPIRED, MAX_LIFETIME_SECS,
+    };
+    use vta_agent_memory::connect::hcp::vta_ask_mailbox::PeerMailbox;
+    let mediator = match mediator_did {
+        Some(m) => m.to_string(),
+        None => {
+            let vta =
+                vta_agent_memory::cli_hcp::owner::vta_did(config_path, None).map_err(|e| {
+                    anyhow::anyhow!(
+                        "no mediator to receive the answer on ({e}): pass one with --mediator-did"
+                    )
+                })?;
+            vta_agent_memory::setup::discover_didcomm_endpoint(&vta, None, None)
+                .await?
+                .0
+        }
+    };
+    let identity = HcpIdentity::mint_in_memory()?;
+    let mailbox = PeerMailbox::open(&mediator).await?;
+    let code = AskCode::new(
+        mailbox.did(),
+        &identity.did,
+        label,
+        chrono::Utc::now(),
+        MAX_LIFETIME_SECS,
+    )?;
+    let awaited = vta_agent_memory::cli_hcp::await_vta_answer(
+        &mailbox,
+        &code,
+        qr,
+        talk,
+        &vta_agent_memory::hcp::clock::SystemClock,
+    )
+    .await;
+    mailbox.shutdown().await;
+    match awaited? {
+        Awaited::Yes { vta_did } => Ok((vta_did, identity, code.thread_id())),
+        Awaited::Declined => std::process::exit(EXIT_DECLINED),
+        Awaited::Expired => std::process::exit(EXIT_EXPIRED),
+    }
 }
 
 /// Open the configured store. Every non-setup subcommand starts here.

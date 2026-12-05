@@ -9,6 +9,7 @@
 //! - [`plugin`]: what the MCP tool `context_query` does, and its one-owner front-end for `serve` (P7).
 //! - [`binding`]: the signed binding of the agent's chat identity to this identity, sent as one chat control message.
 //! - [`answers`]: "Answers on" as the room hook applies it (B8).
+//! - [`vta_ask`], [`vta_ask_mailbox`]: the one-scan connect, which asks the phone which VTA to use before asking it.
 
 pub mod answers;
 pub mod binding;
@@ -18,3 +19,5 @@ pub mod identity;
 pub mod link;
 pub mod plugin;
 pub mod tsp;
+pub mod vta_ask;
+pub mod vta_ask_mailbox;

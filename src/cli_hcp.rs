@@ -222,7 +222,40 @@ pub async fn pair_for<T: HcpTransport>(
     writeln!(out, "  agent         {}", agent.vid())?;
     write_number(out, &thread.match_number, fancy)?;
     out.flush()?;
+    hold_and_finish(agent, &thread.thread_id, paths, out, on_held).await
+}
 
+/// The one-scan connect's second half: the phone named the VTA, so ask it on the thread the code named
+/// (`thread_id`, `urn:uuid:<_id>`), show the match number (last), and wait through the hold as `pair_for` does.
+/// No second link is shown: the phone already has the request's thread from the code.
+pub async fn pair_on_thread<T: HcpTransport>(
+    agent: &Agent<T>,
+    request: &GrantRequest,
+    thread_id: &str,
+    fancy: bool,
+    out: &mut (dyn Write + Send),
+    paths: &HcpPaths,
+    on_held: &mut (dyn FnMut(&Held) + Send),
+) -> anyhow::Result<Paired> {
+    let thread = agent.open_grant_on(thread_id.to_string(), request)?;
+    note(
+        paths,
+        kinds::LINK_SHOWN,
+        json!({ "threadId": thread.thread_id, "matchNumber": thread.match_number }),
+    );
+    writeln!(out, "  agent         {}", agent.vid())?;
+    write_number(out, &thread.match_number, fancy)?;
+    out.flush()?;
+    hold_and_finish(agent, &thread.thread_id, paths, out, on_held).await
+}
+
+async fn hold_and_finish<T: HcpTransport>(
+    agent: &Agent<T>,
+    thread_id: &str,
+    paths: &HcpPaths,
+    out: &mut (dyn Write + Send),
+    on_held: &mut (dyn FnMut(&Held) + Send),
+) -> anyhow::Result<Paired> {
     let mut held = |h: &Held| {
         note(
             paths,
@@ -235,8 +268,45 @@ pub async fn pair_for<T: HcpTransport>(
         }
         on_held(h);
     };
-    let outcome = agent.hold_through(&thread.thread_id, &mut held).await?;
+    let outcome = agent.hold_through(thread_id, &mut held).await?;
     finish_pairing(outcome, paths, out)
+}
+
+/// The one-scan connect's first half: show `code` (a link and, unless `qr` is [`Qr::None`], its QR code) on `out`,
+/// then wait on `port` for the phone's one answer until the code expires. Says on `out` how a wait that did not
+/// lead to a request ended. Nothing in the code is secret.
+pub async fn await_vta_answer<P: crate::connect::hcp::vta_ask::AnswerPort>(
+    port: &P,
+    code: &crate::connect::hcp::vta_ask::AskCode,
+    qr: Qr,
+    out: &mut (dyn Write + Send),
+    clock: &dyn crate::hcp::clock::Clock,
+) -> anyhow::Result<crate::connect::hcp::vta_ask::Awaited> {
+    use crate::connect::hcp::vta_ask::{Awaited, DECLINED_WORDS, EXPIRED_WORDS, await_answer};
+    let link = code.link()?;
+    writeln!(
+        out,
+        "Scan this with your phone (AI agents, Connect) to say which VTA to ask:\n"
+    )?;
+    if matches!(qr, Qr::Dark | Qr::Light) {
+        writeln!(
+            out,
+            "{}",
+            crate::connect::pair::terminal_qr(&link, qr == Qr::Dark)?
+        )?;
+    }
+    writeln!(out, "  link          {link}")?;
+    writeln!(out, "  agent         {}", code.agent_did)?;
+    writeln!(out, "\nWaiting for your phone to answer…")?;
+    out.flush()?;
+    let awaited = await_answer(port, code, clock).await?;
+    match &awaited {
+        Awaited::Yes { vta_did } => writeln!(out, "Your phone named the VTA {vta_did}.")?,
+        Awaited::Declined => writeln!(out, "{DECLINED_WORDS}")?,
+        Awaited::Expired => writeln!(out, "{EXPIRED_WORDS}")?,
+    }
+    out.flush()?;
+    Ok(awaited)
 }
 
 /// The line the person reads when a pairing ended without a grant, by `code`. No code is shown. The provider answers
@@ -818,6 +888,16 @@ pub mod owner {
 
     /// Take the owner lock, then load or mint the identity, connect and relate, and start the receive loop.
     pub async fn open(opts: &Options, out: &mut (dyn Write + Send)) -> anyhow::Result<Owner> {
+        open_as(opts, None, out).await
+    }
+
+    /// [`open`], as `identity` when given (the one-scan connect's, minted before the VTA was known and never
+    /// stored), else the VTA's stored identity.
+    pub async fn open_as(
+        opts: &Options,
+        identity: Option<HcpIdentity>,
+        out: &mut (dyn Write + Send),
+    ) -> anyhow::Result<Owner> {
         let vta_did = vta_did(&opts.config_path, opts.vta_did.as_deref())?;
         let session_key = session_key_for_hcp(&vta_did);
         let paths = HcpPaths::beside(&opts.config_path);
@@ -836,7 +916,10 @@ pub mod owner {
             &session_key,
         )?);
         let store = vta_sdk::session::SessionStore::new(&service, sessions_dir);
-        let (hcp, minted): (HcpIdentity, bool) = identity::load_or_create(&store, &vta_did)?;
+        let (hcp, minted): (HcpIdentity, bool) = match identity {
+            Some(given) => (given, true),
+            None => identity::load_or_create(&store, &vta_did)?,
+        };
         writeln!(
             out,
             "HCP identity {}{}",

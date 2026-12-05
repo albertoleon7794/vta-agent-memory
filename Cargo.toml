@@ -105,7 +105,7 @@ affinidi-messaging-sdk = { version = "0.54", default-features = false, optional 
 # The mediator's `/.well-known/did.jsonl`, to address its did:webvh (`connect/pair_mailbox.rs`). Already in the graph
 # (the SDKs'), at this version.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
-affinidi-tdk = { version = "0.53", default-features = false, features = ["messaging"] }
+affinidi-tdk = { version = "0.53", default-features = false, features = ["messaging", "did-peer"] }
 # A mention is matched by Keyring's own pattern (`\p{L}`, `\p{M}`, `\p{N}`, Unicode simple case folding), so the
 # plugin and the app agree on every text. Already in the graph, at this version.
 regex = "1"

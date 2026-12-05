@@ -208,8 +208,8 @@ pub struct MailboxSession(pub DIDCommSession);
 /// The real [`AccountPort`]: an ATM of its own with `K_t`'s profile on the mediator, used for the two account tasks
 /// and then shut down ([`AtmAccount::shutdown`]) before the mailbox session takes the socket.
 pub struct AtmAccount {
-    atm: affinidi_tdk::messaging::ATM,
-    profile: Arc<affinidi_tdk::messaging::profiles::ATMProfile>,
+    pub(crate) atm: affinidi_tdk::messaging::ATM,
+    pub(crate) profile: Arc<affinidi_tdk::messaging::profiles::ATMProfile>,
 }
 
 const ACCOUNT_STEP_SECS: u64 = 20;
@@ -220,16 +220,30 @@ impl AtmAccount {
         private_key_multibase: &str,
         mediator_did: &str,
     ) -> anyhow::Result<Self> {
+        let seed = vta_sdk::did_key::decode_private_key_multibase(private_key_multibase)
+            .map_err(|e| anyhow!("{e}"))?;
+        let secrets =
+            vta_sdk::did_key::secrets_from_did_key(did, &seed).map_err(|e| anyhow!("{e}"))?;
+        Self::sign_in_with(
+            did,
+            vec![secrets.signing, secrets.key_agreement],
+            mediator_did,
+        )
+        .await
+    }
+
+    /// Signs in as `did` on `mediator_did` with `secrets` already in hand (a `did:peer`'s keys, say).
+    pub(crate) async fn sign_in_with(
+        did: &str,
+        secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
+        mediator_did: &str,
+    ) -> anyhow::Result<Self> {
         use affinidi_tdk::common::TDKSharedState;
         use affinidi_tdk::messaging::ATM;
         use affinidi_tdk::messaging::config::ATMConfig;
         use affinidi_tdk::messaging::profiles::ATMProfile;
         use affinidi_tdk::secrets_resolver::SecretsResolver;
 
-        let seed = vta_sdk::did_key::decode_private_key_multibase(private_key_multibase)
-            .map_err(|e| anyhow!("{e}"))?;
-        let secrets =
-            vta_sdk::did_key::secrets_from_did_key(did, &seed).map_err(|e| anyhow!("{e}"))?;
         let resolver = vta_sdk::resolver::shared_did_resolver(None)
             .await
             .map_err(|e| anyhow!("DID resolver: {e}"))?;
@@ -238,8 +252,9 @@ impl AtmAccount {
             .build()
             .map_err(|e| anyhow!("TDK config: {e}"))?;
         let tdk = Arc::new(TDKSharedState::new(tdk_config).await?);
-        tdk.secrets_resolver().insert(secrets.signing).await;
-        tdk.secrets_resolver().insert(secrets.key_agreement).await;
+        for secret in secrets {
+            tdk.secrets_resolver().insert(secret).await;
+        }
         let atm = ATM::new(ATMConfig::builder().build()?, tdk).await?;
         let profile =
             ATMProfile::new(&atm, None, did.to_string(), Some(mediator_did.to_string())).await?;

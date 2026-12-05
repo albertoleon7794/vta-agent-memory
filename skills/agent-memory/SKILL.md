@@ -245,6 +245,13 @@ Saving the memory again settles a dispute: the new version is active. A status
 change is a new version signed by you, so the memory's `author` becomes you; the
 original author's version is in its history.
 
+## Items managed by Keyring
+
+Recall and list may show an item whose key starts with `credential/` under "managed by Keyring", with
+a key and a label only. Keyring writes and changes these: `memory_save`, `memory_forget` and the status
+changes refuse them, so if the person wants one changed, tell them to do it in Keyring. Read one with
+`memory_get` on its key only when the person's request needs it; do not fetch it otherwise.
+
 ## Forgetting
 
 `memory_forget` is permanent: the memory *and its history* are deleted. There is

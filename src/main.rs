@@ -1589,12 +1589,17 @@ async fn recall(
         let recall = finish(store, result).await?;
         unreadable(&recall.unavailable, hook_mode);
         let entries: Vec<_> = recall.hits.iter().map(|(_, h)| &h.entry).collect();
-        let empty = entries.is_empty() && recall.refused.is_empty();
+        let empty =
+            entries.is_empty() && recall.refused.is_empty() && recall.credentials.is_empty();
         let cap = hook_mode.then_some(MAX_HOOK_CONTEXT_BYTES);
-        Ok::<_, anyhow::Error>((
-            render_memories(&memories, entries, &recall.refused, full, cap),
-            empty,
-        ))
+        let mut body =
+            if entries.is_empty() && recall.refused.is_empty() && !recall.credentials.is_empty() {
+                String::new()
+            } else {
+                render_memories(&memories, entries, &recall.refused, full, cap)
+            };
+        body.push_str(&render_credentials(&recall.credentials));
+        Ok::<_, anyhow::Error>((body, empty))
     }
     .await;
 
@@ -1632,15 +1637,17 @@ async fn list(config_path: &std::path::Path, kind: Option<String>) -> anyhow::Re
     let spanned = finish(store, result).await?;
     unreadable(&spanned.unavailable, false);
     // In bound order, each memory in key order.
-    let (mut entries, mut refused) = (Vec::new(), Vec::new());
+    let (mut entries, mut refused, mut credentials) = (Vec::new(), Vec::new(), Vec::new());
     for (_, mut listing) in spanned.found {
         listing.entries.sort_by_key(|e| e.key.to_string());
         entries.extend(listing.entries);
         refused.extend(listing.refused);
+        credentials.extend(listing.credentials);
     }
     println!(
-        "{}",
-        render_memories(&memories, entries.iter().collect(), &refused, false, None)
+        "{}{}",
+        render_memories(&memories, entries.iter().collect(), &refused, false, None),
+        render_credentials(&credentials)
     );
     Ok(())
 }
@@ -1659,6 +1666,9 @@ fn unreadable(unavailable: &[(String, String)], hook_mode: bool) {
 }
 
 async fn forget(config_path: &std::path::Path, key: &str) -> anyhow::Result<()> {
+    if vta_agent_memory::store::is_credential_key(key) {
+        anyhow::bail!(vta_agent_memory::store::CREDENTIAL_MANAGED);
+    }
     let (_cfg, store) = open(config_path).await?;
     let parsed = MemoryKey::parse(key)?;
     let result = store.forget(&parsed).await;
@@ -2094,6 +2104,26 @@ fn render_memories(
         ));
     }
     fence.wrap(&out)
+}
+
+/// The Keyring-managed items a recall or list found, by key and label only: never a body, which `memory_get` of
+/// the key returns on request. Empty when there are none. Fenced like every other listed text.
+fn render_credentials(items: &[vta_agent_memory::store::CredentialItem]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "# Items managed by Keyring\n\nRead one with `memory_get` when it is needed; they cannot be \
+         changed here.\n",
+    );
+    for c in items.iter().take(50) {
+        out.push_str(&format!("\n- `{}` — {}", c.key, c.label));
+    }
+    if items.len() > 50 {
+        out.push_str(&format!("\n- … and {} more", items.len() - 50));
+    }
+    out.push('\n');
+    format!("\n{}", Fence::new(Provenance::Context).wrap(&out))
 }
 
 /// The longest prefix of `s` that is at most `max` bytes and ends on a char
@@ -2728,6 +2758,18 @@ fn print_setup_outcome(o: &setup::SetupOutcome) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_render_as_key_and_label_inside_a_fence() {
+        use vta_agent_memory::store::CredentialItem;
+        assert_eq!(render_credentials(&[]), "");
+        let out = render_credentials(&[CredentialItem::of_key("credential/school%20id")]);
+        assert!(
+            out.contains("`credential/school%20id` — school id"),
+            "{out}"
+        );
+        assert!(out.contains("memory_get"), "{out}");
+    }
     use record::{Entry, MemoryRecord};
 
     fn entry(kind: MemoryType, name: &str, desc: &str, body: &str) -> Entry {

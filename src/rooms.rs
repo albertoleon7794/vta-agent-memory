@@ -670,6 +670,8 @@ pub struct Recalled {
     pub unavailable: Vec<(String, String)>,
     /// Bound memories that could not be read, with why, while others could.
     pub unavailable_memories: Vec<(String, String)>,
+    /// Keyring-managed items in the bound memories, by key and label only.
+    pub credentials: Vec<crate::store::CredentialItem>,
 }
 
 /// Recall `query` across `sources`, ranked on one scale.
@@ -712,6 +714,7 @@ pub async fn recall_with(
                 .map(|(memory, h)| Found::Memory(Box::new(h), memory)),
         );
         out.refused.extend(personal.refused);
+        out.credentials = personal.credentials;
         out.unavailable_memories = personal.unavailable;
     }
     if kind.is_none() {

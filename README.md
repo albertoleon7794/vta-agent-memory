@@ -175,7 +175,17 @@ Check it any time:
 
 ```bash
 bin/vta-agent-memory doctor
+vta-agent-memory hcp connect --await-fetch [--from-site] [--label NAME] [--mediator-did DID]   # one scan, the VTA fetching (needs the `hcp` feature)
 ```
+
+`hcp connect --await-fetch` is the one-scan way to get an HCP grant without naming a VTA. It shows one code (a link and
+a QR) that names this agent, and your phone asks your VTA to fetch the grant request from the agent; once you approve
+it on the phone (it shows a match number), the grant is pushed to the agent and used as any grant is. The code
+expires after 10 minutes at most (exit status 4 if nothing was fetched); if the request is declined or the approval
+lapses, the command ends as not approved ("held"). It does not combine with `--vta-did` or `--await-vta`, and
+`hcp ask` does not take it. The agent signs in on its mediator under a fresh `did:peer` that is made for the run and
+never stored; the mediator is the one `--mediator-did` names or the configured VTA's DID document names, so one of
+the two must be available. It needs a VTA that supports `hcp/grants/fetch-request` and a Keyring that reads the code.
 
 ```
 config      ~/.config/vta-agent-memory/config.json

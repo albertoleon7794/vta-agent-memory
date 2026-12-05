@@ -656,11 +656,13 @@ impl SiteSession {
     /// The same socket as the identity's link to `vta_did`: related to it (a no-op when the VTA's fetch already
     /// formed the relationship).
     pub async fn into_link(self, vta_did: &str) -> Result<SdkLink, String> {
-        if let Err(e) = self
-            .session
-            .relate(vta_did)
-            .await
-            .map_err(|e| e.to_string())
+        if let Err(e) = bounded_relate(CONNECT_TIMEOUT, async {
+            self.session
+                .relate(vta_did)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
         {
             self.shutdown().await;
             return Err(format!("relating to the VTA {vta_did}: {e}"));
@@ -677,6 +679,17 @@ impl SiteSession {
     pub async fn shutdown(self) {
         self.session.shutdown().await;
         self.hub.shutdown().await;
+    }
+}
+
+/// `relate`, given at most `limit`: a mediator or VTA that never completes it ends as an error, not a hang.
+async fn bounded_relate<F>(limit: Duration, relate: F) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    match tokio::time::timeout(limit, relate).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("relating took longer than {} s", limit.as_secs())),
     }
 }
 
@@ -699,6 +712,23 @@ impl crate::connect::hcp::fetch_code::SitePort for SiteSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `relate` that never completes ends as an error once the limit has passed; one that completes is passed on.
+    #[tokio::test]
+    async fn a_relate_that_never_completes_times_out() {
+        let started = std::time::Instant::now();
+        let err = bounded_relate(Duration::from_millis(50), std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(err.contains("took longer than"), "{err}");
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        let limit = Duration::from_secs(5);
+        assert_eq!(bounded_relate(limit, async { Ok(()) }).await, Ok(()));
+        assert_eq!(
+            bounded_relate(limit, async { Err("no".to_string()) }).await,
+            Err("no".to_string())
+        );
+    }
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicU32, Ordering};
 

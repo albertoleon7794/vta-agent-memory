@@ -2928,6 +2928,46 @@ mod tests {
         );
     }
 
+    /// The one-scan code can carry the site marker (#109): `--await-vta` and `--from-site` parse together, for both
+    /// `hcp connect` and `hcp ask`. `--await-vta` still names no VTA, so it conflicts with `--vta-did`.
+    #[cfg(feature = "hcp")]
+    #[test]
+    fn hcp_connect_takes_await_vta_with_from_site_and_not_with_a_vta_did() {
+        let base = ["vta-agent-memory", "hcp", "connect"];
+        let args = |extra: &[&'static str]| [&base[..], extra].concat();
+        assert!(
+            Cli::try_parse_from(args(&["--await-vta", "--from-site"])).is_ok(),
+            "--await-vta and --from-site must parse together"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "vta-agent-memory",
+                "hcp",
+                "ask",
+                "--await-vta",
+                "--from-site",
+                "q"
+            ])
+            .is_ok(),
+            "and for `hcp ask`"
+        );
+        // Controls: each alone parses; `--vta-did` with `--from-site` parses; `--vta-did` with `--await-vta` does not.
+        assert!(Cli::try_parse_from(args(&["--await-vta"])).is_ok());
+        assert!(Cli::try_parse_from(args(&["--from-site"])).is_ok());
+        assert!(Cli::try_parse_from(args(&["--vta-did", "did:key:zV", "--from-site"])).is_ok());
+        assert!(Cli::try_parse_from(args(&["--vta-did", "did:key:zV", "--await-vta"])).is_err());
+        assert!(
+            Cli::try_parse_from(args(&[
+                "--await-vta",
+                "--from-site",
+                "--vta-did",
+                "did:key:zV"
+            ]))
+            .is_err(),
+            "a VTA DID with --await-vta stays a conflict even with --from-site"
+        );
+    }
+
     #[test]
     fn the_cli_defaults_to_serving() {
         let cli = Cli::parse_from(["vta-agent-memory"]);

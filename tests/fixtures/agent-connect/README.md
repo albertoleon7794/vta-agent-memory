@@ -74,3 +74,9 @@ envelope and payload, and fourteen refusals each made by one change, with the ru
 members, the encoding and the type name are proposed here, so the wallet repository may adopt the file or correct it.
 `tests/connect_hcp_binding.rs` holds the plugin's builder and check to it, and rewrites it with
 `WRITE_HCP_BINDING_VECTOR=1 cargo test --features hcp --test connect_hcp_binding -- --ignored write_the_vector`.
+
+`settings-memories.json` is written in this repository (it is not copied from Keyring): the `memories` and
+`defaultMemory` members of the `settings` payload, each as present, absent, blank, not a string, not bound, and beside an
+unknown key, with what the plugin keeps and the slot a save goes to. Keyring copies it unchanged into its own vectors
+and checks its sender against it. `tests/connect_settings_vector.rs` drives this crate's settings parser and slot
+resolution from it.

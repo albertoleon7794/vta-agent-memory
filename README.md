@@ -412,7 +412,11 @@ and is stopped after three minutes. So you need no second terminal; `room-sessio
 no turn is started. A turn signs in with the room session folder's own login (run `room-session` once and log in), or
 with your own credential once you chose `--share-login`, which is remembered (it holds no credential) until
 `--no-share-login`. Turns are billed to that account. A turn that does not answer (not signed in, say) is tried again
-after five minutes, and the log says why once.
+after five minutes, and the log says why once. **At most 12 turns start in any hour**, counted across restarts
+(`room-session/turn-starts.json`); set `VTA_AGENT_MEMORY_ROOM_TURNS_PER_HOUR` in the shell Claude Code starts from to
+change it. Past the cap, mentions wait in the room inbox, are answered once the oldest turn of the hour ages out, and
+the log says so once. A room session started by hand waits for a turn already running to end, and a turn running when
+one starts is ended.
 
 `daemon` runs a paired agent with no terminal and no MCP host (agent connect step 7.19). It owns the agent's
 mediator session as `serve` does, so run one or the other for an agent, never both. Each message from your Keyring

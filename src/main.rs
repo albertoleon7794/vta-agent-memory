@@ -1149,11 +1149,28 @@ fn room_session(
         return Ok(());
     }
     // While this session runs, `serve` starts no background room turn, so the two never read the room inbox at once.
-    let _lock = vta_agent_memory::room_turns::SessionLock::try_acquire(
-        config_path,
-        vta_agent_memory::room_turns::SessionLock::INTERACTIVE,
-    )?
-    .ok_or_else(|| anyhow::anyhow!("another room session is already running for this agent"))?;
+    // Its own lock first (no new turn starts, and a turn in flight is ended by the runner), then the turn-running
+    // lock, held for the whole session: a turn that started first ends before this session reads anything.
+    use vta_agent_memory::room_turns::{SessionLock, TURN_TIMEOUT};
+    let _lock = SessionLock::try_acquire(config_path, SessionLock::INTERACTIVE)?
+        .ok_or_else(|| anyhow::anyhow!("another room session is already running for this agent"))?;
+    let deadline = std::time::Instant::now() + TURN_TIMEOUT + std::time::Duration::from_secs(30);
+    let mut said = false;
+    let _no_turn = loop {
+        if let Some(l) = SessionLock::try_acquire(config_path, SessionLock::TURN_RUNNING)? {
+            break l;
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("a background room turn is still running; try again in a minute");
+        }
+        if !said {
+            eprintln!(
+                "A background room turn is finishing; the room session starts when it has ended."
+            );
+            said = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
     let status = command.status().map_err(|e| {
         anyhow::anyhow!(
             "Claude Code (`claude`) could not be started: {e}. Run it yourself:\n  {text}"
@@ -1289,6 +1306,13 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
                     config_path,
                     timeout: vta_agent_memory::room_turns::TURN_TIMEOUT,
                     backoff: vta_agent_memory::room_turns::TURN_BACKOFF,
+                    // Every turn bills the account the room session signs in with: a rolling cap, kept across restarts.
+                    per_window: vta_agent_memory::room_turns::turns_per_hour(
+                        std::env::var(vta_agent_memory::room_turns::TURNS_PER_HOUR_ENV)
+                            .ok()
+                            .as_deref(),
+                    ),
+                    window: vta_agent_memory::room_turns::TURN_WINDOW,
                 };
                 vta_agent_memory::room_turns::keep_turns(
                     &runner,

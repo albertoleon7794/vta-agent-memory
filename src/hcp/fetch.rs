@@ -326,7 +326,15 @@ impl<T: HcpTransport> Agent<T> {
         if response.doc.type_uri != uris::GRANTS_REQUEST_RESPONSE {
             return self.unknown_request(doc).await;
         }
-        let granted = match self.checker.check(&response, &thread, None, now).await {
+        // The carried response must not predate the request handed over on its thread.
+        let handed_over = Self::lock(&self.grant_threads)
+            .get(&thread)
+            .map(|(_, opened)| *opened);
+        let granted = match self
+            .checker
+            .check(&response, &thread, handed_over, now)
+            .await
+        {
             Ok(()) => match self.grant_outcome(&thread, &response.doc) {
                 Ok(GrantOutcome::Granted(g)) => Some((g, true)),
                 _ => None,
@@ -344,6 +352,13 @@ impl<T: HcpTransport> Agent<T> {
             return self.unknown_request(doc).await;
         };
         let grant_id = granted.grant_id.clone();
+        // Recorded before the acknowledgement goes out: the grant is already in the wallet, so a failed
+        // acknowledgement must not strand it. The VTA's re-push is then recognised and acknowledged again.
+        if first {
+            self.pushed.send_modify(|m| {
+                m.insert(thread, granted);
+            });
+        }
         let acknowledged = self
             .answer(
                 doc,
@@ -352,11 +367,6 @@ impl<T: HcpTransport> Agent<T> {
                 true,
             )
             .await?;
-        if first {
-            self.pushed.send_modify(|m| {
-                m.insert(thread, granted);
-            });
-        }
         Ok(NoticeHandled::Issued {
             grant_id,
             first,

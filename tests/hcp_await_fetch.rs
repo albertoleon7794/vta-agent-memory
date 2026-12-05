@@ -396,6 +396,245 @@ async fn a_fetch_for_another_request_is_refused_and_silence_expires_the_code() {
     assert!(error.get("proof").is_some(), "a permissionDenied is signed");
 }
 
+// ---- leg B refusals and ignored documents -----------------------------------------------------------------------
+
+/// A fetch for `REQUEST_ID` to `site`, from a fresh `did:key` VTA, issued at `issued`; signed unless `sign` is false.
+async fn leg_b_text(to: &str, issued: DateTime<Utc>, sign: bool) -> String {
+    let (did, secret, _) = vta_sdk::did_key::generate_did_key().unwrap();
+    let key = vta_sdk::trust_task_sign::HolderKey::from_did_key(&did, secret).unwrap();
+    let doc = document::unsigned(
+        uris::GRANTS_FETCH_REQUEST,
+        json!({ "requestId": REQUEST_ID }),
+        &did,
+        to,
+        None,
+        issued,
+    )
+    .unwrap();
+    if sign {
+        document::sign(doc, &key).await.unwrap().text
+    } else {
+        serde_json::to_string(&doc).unwrap()
+    }
+}
+
+/// A fetch is read only when it is signed by its issuer, addressed to the site and issued within the window; every
+/// other fetch is dropped with no answer.
+#[tokio::test]
+async fn a_stale_future_misaddressed_or_unsigned_fetch_is_ignored() {
+    let now = at(1_800_000_000);
+    let skew = Duration::from_secs(60);
+    let site = "did:peer:2.site";
+    let resolver = TrustTaskVmResolver::did_key_only();
+    let read = |text: String, to: &'static str| {
+        let resolver = &resolver;
+        async move { read_leg_b(&text, to, REQUEST_ID, now, skew, resolver).await }
+    };
+
+    let ok = leg_b_text(site, now, true).await;
+    assert!(matches!(read(ok, site).await, LegBRead::Fetch(_)));
+
+    let stale = leg_b_text(site, now - chrono::Duration::seconds(3600), true).await;
+    assert!(matches!(read(stale, site).await, LegBRead::Ignore(_)));
+
+    let future = leg_b_text(site, now + chrono::Duration::seconds(3600), true).await;
+    assert!(matches!(read(future, site).await, LegBRead::Ignore(_)));
+
+    let elsewhere = leg_b_text("did:peer:2.other", now, true).await;
+    assert!(matches!(read(elsewhere, site).await, LegBRead::Ignore(_)));
+
+    let unsigned = leg_b_text(site, now, false).await;
+    assert!(matches!(read(unsigned, site).await, LegBRead::Ignore(_)));
+
+    // Signed, then changed: the proof no longer verifies.
+    let signed = leg_b_text(site, now, true).await;
+    let mut changed: Value = serde_json::from_str(&signed).unwrap();
+    changed["payload"]["requestId"] = json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    assert!(matches!(
+        read(changed.to_string(), site).await,
+        LegBRead::Ignore(_)
+    ));
+}
+
+// ---- the push: a lost acknowledgement, and a carried response that does not hold ----------------------------------
+
+/// The memory transport, whose sends of the acknowledgement fail while `failing` is set.
+struct Flaky {
+    inner: Arc<MemTransport>,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+impl HcpTransport for Flaky {
+    async fn send(
+        &self,
+        doc: &[u8],
+    ) -> Result<(), vta_agent_memory::hcp::transport::TransportError> {
+        let ack = String::from_utf8_lossy(doc).contains(uris::GRANTS_ISSUED_RESPONSE);
+        if ack && self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(vta_agent_memory::hcp::transport::TransportError::new(
+                "the socket dropped",
+            ));
+        }
+        self.inner.send(doc).await
+    }
+
+    async fn request(
+        &self,
+        doc: &[u8],
+        timeout: Duration,
+    ) -> Result<String, vta_agent_memory::hcp::transport::RequestError> {
+        self.inner.request(doc, timeout).await
+    }
+
+    async fn next(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<String>, vta_agent_memory::hcp::transport::TransportError> {
+        self.inner.next(timeout).await
+    }
+}
+
+/// The fetch, hand-over and one push on `transport`'s agent; returns the agent, the thread and the push attempt.
+async fn handed_over_and_pushed<T: HcpTransport + 'static>(
+    f: &Flow,
+    agent: Arc<Agent<T>>,
+) -> (Paired, String, vta_a9::PushAttempt) {
+    let fetching = {
+        let (vta, site, id) = (
+            f.vta.clone(),
+            f.identity.did.clone(),
+            f.code.request_id.clone(),
+        );
+        tokio::spawn(async move { vta.fetch(&site, &id).await })
+    };
+    let (Fetched::Fetch(leg_b), _) = await_fetch(f).await else {
+        panic!("not fetched")
+    };
+    let pushing = {
+        let vta = f.vta.clone();
+        tokio::spawn(async move {
+            let thread = fetching.await.unwrap().expect("the VTA holds the request");
+            vta.approve(&thread);
+            (thread.clone(), vta.push_issued(&thread).await)
+        })
+    };
+    let request = serde_json::from_value(a9_ask()).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let paired = cli_hcp::pair_fetched(&agent, &leg_b, &request, false, &mut out, &f.paths)
+        .await
+        .unwrap();
+    let (thread, attempt) = pushing.await.unwrap();
+    (paired, thread, attempt.expect("pushed"))
+}
+
+/// The acknowledgement fails to send: the grant stays held and used, the run does not end "held", and the VTA's
+/// re-push is acknowledged again.
+#[tokio::test]
+async fn a_failed_acknowledgement_keeps_the_grant_and_a_repush_is_acknowledged() {
+    let f = flow();
+    let flaky = Arc::new(Flaky {
+        inner: f.end.clone(),
+        failing: std::sync::atomic::AtomicBool::new(true),
+    });
+    let (agent, _revoked) = owner::build_agent_with(
+        f.identity.holder_key().unwrap(),
+        f.vta.vid.clone(),
+        flaky.clone(),
+        TrustTaskVmResolver::did_key_only(),
+        &f.paths,
+        Arc::new(f.clock.clone()),
+        AgentConfig::default(),
+    );
+    let serving = agent.clone();
+    tokio::spawn(async move { serving.serve(Duration::from_millis(20)).await });
+
+    let (paired, thread, attempt) = handed_over_and_pushed(&f, agent.clone()).await;
+    let Paired::Granted { grant_id, .. } = paired else {
+        panic!("a lost acknowledgement must not end the run as held: {paired:?}")
+    };
+    assert!(attempt.answer.is_none(), "the acknowledgement was lost");
+    assert_eq!(agent.grants().len(), 1, "the grant is kept");
+    assert_eq!(f.vta.fetched(&thread).unwrap().acknowledged, None);
+
+    flaky
+        .failing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let again = f
+        .vta
+        .push_raw(&f.identity.did, &attempt.text)
+        .await
+        .expect("answered");
+    assert_eq!(again.type_uri, uris::GRANTS_ISSUED_RESPONSE, "{again:?}");
+    assert_eq!(again.payload, json!({ "grantId": grant_id }));
+    assert_eq!(agent.grants().len(), 1);
+}
+
+/// A push whose carried response is signed by the VTA's key but is too old for the request handed over, or that
+/// names another issuer, is refused `unknownRequest` and takes no grant.
+#[tokio::test]
+async fn a_stale_or_wrong_issuer_response_on_a_handed_over_thread_is_refused() {
+    let f = flow();
+    let agent = agent(&f, AgentConfig::default());
+    let (paired, thread, attempt) = handed_over_and_pushed(&f, agent.clone()).await;
+    assert!(matches!(paired, Paired::Granted { .. }), "{paired:?}");
+    let real = attempt.push.payload["response"].clone();
+
+    let forged = |issuer: &str, issued: DateTime<Utc>, id: &str| {
+        let mut doc = document::unsigned(
+            uris::GRANTS_REQUEST_RESPONSE,
+            real["payload"].clone(),
+            issuer,
+            &f.identity.did,
+            Some(&thread),
+            issued,
+        )
+        .unwrap();
+        doc.id = id.to_string();
+        doc
+    };
+
+    // Too old: issued long before the request was handed over, properly signed by the VTA.
+    let old = forged(
+        &f.vta.vid,
+        f.clock.now() - chrono::Duration::seconds(3600),
+        "urn:uuid:old",
+    );
+    let old: Value = serde_json::from_str(&f.vta.sign_as_vta(old).await).unwrap();
+    let refused = f
+        .vta
+        .push_raw_issued(
+            &f.identity.did,
+            "urn:uuid:p-old",
+            json!({ "response": old }),
+        )
+        .await
+        .unwrap()
+        .answer
+        .expect("answered");
+    assert_eq!(refused.payload["code"], uris::ISSUED_UNKNOWN_REQUEST);
+
+    // Another issuer, signed by that issuer.
+    let (other, other_secret, _) = vta_sdk::did_key::generate_did_key().unwrap();
+    let other_key =
+        vta_sdk::trust_task_sign::HolderKey::from_did_key(&other, other_secret).unwrap();
+    let foreign = forged(&other, f.clock.now(), "urn:uuid:foreign");
+    let foreign: Value =
+        serde_json::from_str(&document::sign(foreign, &other_key).await.unwrap().text).unwrap();
+    let refused = f
+        .vta
+        .push_raw_issued(
+            &f.identity.did,
+            "urn:uuid:p-foreign",
+            json!({ "response": foreign }),
+        )
+        .await
+        .unwrap()
+        .answer
+        .expect("answered");
+    assert_eq!(refused.payload["code"], uris::ISSUED_UNKNOWN_REQUEST);
+    assert_eq!(agent.grants().len(), 1, "no grant taken");
+}
+
 // ---- the shared vector ------------------------------------------------------------------------------------------
 
 fn fixture() -> Value {

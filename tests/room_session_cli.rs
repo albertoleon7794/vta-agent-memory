@@ -224,3 +224,56 @@ fn share_login_with_no_token_set_refuses_and_starts_nothing() {
         "Claude Code was started"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn room_session_waits_out_a_brief_hold_of_its_lock_but_refuses_a_running_session() {
+    use vta_agent_memory::room_turns::SessionLock;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let path = fake_claude(dir.path());
+    // Run once first: macOS checks a new binary on its first run, which would outlast the hold below.
+    assert!(
+        bin(config.to_str().unwrap())
+            .arg("--help")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // The runner's once-a-second look holds the lock for an instant: a session started then still starts. Held here
+    // for 1.5 s, well past its first try and within its few seconds of trying.
+    let held = SessionLock::try_acquire(&config, SessionLock::INTERACTIVE)
+        .unwrap()
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        drop(held);
+    });
+    let out = bin(config.to_str().unwrap())
+        .env("PATH", &path)
+        .args(["room-session"])
+        .output()
+        .unwrap();
+    release.join().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("token:"),
+        "Claude Code was started"
+    );
+    // CONTROL: a session that really runs (the lock held throughout) is refused.
+    let _running = SessionLock::try_acquire(&config, SessionLock::INTERACTIVE)
+        .unwrap()
+        .unwrap();
+    let out = bin(config.to_str().unwrap())
+        .env("PATH", &path)
+        .args(["room-session"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already running"));
+}

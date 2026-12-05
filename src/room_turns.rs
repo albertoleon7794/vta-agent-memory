@@ -239,6 +239,11 @@ pub async fn keep_turns(
             if let Some(how) = ended {
                 let first = r.first;
                 running = None;
+                // A turn that ended cleanly read what it was shown: the cursor passes it. One killed or failed passes
+                // only the lines its replies answered (`room_server::advance_past_answered`), so the rest are shown again.
+                if how == "exit 0" {
+                    pass_what_was_read(&runner.config_path);
+                }
                 if first_waiting(&runner.config_path) == Some(first) {
                     paused_until = Some(Instant::now() + runner.backoff);
                     if !failing {
@@ -298,13 +303,22 @@ pub async fn keep_turns(
                         SessionLock::try_acquire(&runner.config_path, SessionLock::TURN_RUNNING)
                         && !SessionLock::interactive_running(&runner.config_path)
                     {
-                        match start_turn(runner, host_env()) {
-                            Ok(child) => {
-                                if let Err(e) =
-                                    record_turn_start(&runner.config_path, now_ms, runner.window)
-                                {
-                                    tracing::warn!(error = %e, "a room turn's start could not be recorded");
+                        // Counted before it runs: a turn whose start cannot be recorded is not started, so the cap
+                        // never misses a billed turn.
+                        let started = record_turn_start(&runner.config_path, now_ms, runner.window)
+                            .map_err(|e| e.context("its start could not be recorded"))
+                            .and_then(|()| {
+                                // What this turn reads is marked afresh: none yet.
+                                let seen = crate::room_server::turn_seen_path(&runner.config_path);
+                                match std::fs::remove_file(&seen) {
+                                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                                        Err(e.into())
+                                    }
+                                    _ => start_turn(runner, host_env()),
                                 }
+                            });
+                        match started {
+                            Ok(child) => {
                                 running = Some(Running {
                                     child,
                                     started: Instant::now(),
@@ -325,6 +339,19 @@ pub async fn keep_turns(
     }
     if let Some(mut r) = running {
         kill_turn(&mut r.child);
+    }
+}
+
+/// After a turn that ended cleanly: the room inbox's cursor passes the last line its `room_inbox` showed.
+fn pass_what_was_read(config_path: &Path) {
+    let seen = std::fs::read_to_string(crate::room_server::turn_seen_path(config_path))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("seq").and_then(serde_json::Value::as_u64));
+    if let Some(seq) = seen
+        && let Err(e) = crate::connect::inbox::advance_cursor(&Paths::room_beside(config_path), seq)
+    {
+        tracing::warn!(error = %e, "the room inbox could not be moved past a turn's reading");
     }
 }
 
@@ -875,5 +902,109 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(!alive, "the turn's child {pid} outlived the timeout");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_turn_whose_start_cannot_be_recorded_is_not_started() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = waiting(dir.path());
+        let (program, count) = fake(dir.path(), &answers(&config));
+        let record = turn_starts_path(&config);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "[]").unwrap();
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o400)).unwrap();
+        run_for(
+            &runner(
+                &program,
+                &config,
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+            ),
+            Duration::from_millis(2500),
+        )
+        .await;
+        assert_eq!(runs(&count), 0, "never a billed turn the cap did not count");
+        assert!(first_waiting(&config).is_some());
+        // CONTROL: once it can be written, the turn runs.
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        run_for(
+            &runner(
+                &program,
+                &config,
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+            ),
+            Duration::from_millis(2500),
+        )
+        .await;
+        assert_eq!(runs(&count), 1);
+    }
+
+    /// A body that reads like `room_inbox` in a turn: it marks every waiting line as shown, and answers none.
+    fn reads(config: &Path) -> String {
+        let paths = Paths::room_beside(config);
+        format!(
+            "n=$(wc -l < '{}' | tr -d ' '); printf '{{\"seq\": %s}}' \"$n\" > '{}'",
+            paths.inbox.display(),
+            crate::room_server::turn_seen_path(config).display()
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_turn_that_ends_cleanly_passes_what_it_read() {
+        let dir = tempfile::tempdir().unwrap();
+        // Ended with a failure after reading: what it read is shown again.
+        let config = waiting(dir.path());
+        let (program, _) = fake(dir.path(), &format!("{}; exit 1", reads(&config)));
+        run_for(
+            &runner(
+                &program,
+                &config,
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+            ),
+            Duration::from_millis(1500),
+        )
+        .await;
+        assert!(
+            first_waiting(&config).is_some(),
+            "a failed turn's reading is not passed"
+        );
+        // Killed at its timeout after reading: the same.
+        let other = tempfile::tempdir().unwrap();
+        let config = waiting(other.path());
+        let (program, _) = fake(other.path(), &format!("{}; sleep 20", reads(&config)));
+        run_for(
+            &runner(
+                &program,
+                &config,
+                Duration::from_secs(1),
+                Duration::from_secs(60),
+            ),
+            Duration::from_millis(3000),
+        )
+        .await;
+        assert!(
+            first_waiting(&config).is_some(),
+            "a killed turn loses no mention it read"
+        );
+        // CONTROL: ended cleanly after reading, with nothing to answer: passed.
+        let clean = tempfile::tempdir().unwrap();
+        let config = waiting(clean.path());
+        let (program, _) = fake(clean.path(), &reads(&config));
+        run_for(
+            &runner(
+                &program,
+                &config,
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+            ),
+            Duration::from_millis(1500),
+        )
+        .await;
+        assert_eq!(first_waiting(&config), None);
     }
 }

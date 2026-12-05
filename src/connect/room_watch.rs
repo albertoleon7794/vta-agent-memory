@@ -231,11 +231,13 @@ impl SharedMailbox {
         *self.address.lock().unwrap_or_else(|p| p.into_inner()) = address;
     }
 
+    /// Keep what arrived, at most [`MAX_ARRIVED`]: the room loop drains it only while it reads the rooms, and a signal
+    /// only wakes a read, so the oldest are dropped first and nothing is lost but a repeat wake.
     fn push(&self, got: impl IntoIterator<Item = (Value, Option<String>)>) {
-        self.arrived
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .extend(got);
+        let mut arrived = self.arrived.lock().unwrap_or_else(|p| p.into_inner());
+        arrived.extend(got);
+        let over = arrived.len().saturating_sub(MAX_ARRIVED);
+        arrived.drain(..over);
     }
 }
 
@@ -250,6 +252,9 @@ impl WatchMailbox for SharedMailbox {
         std::mem::take(&mut *self.arrived.lock().unwrap_or_else(|p| p.into_inner()))
     }
 }
+
+/// The most messages kept for the room loop between two of its reads.
+pub const MAX_ARRIVED: usize = 64;
 
 /// How long one live read of the mailbox waits.
 const READ_WAIT: Duration = Duration::from_secs(5);
@@ -596,6 +601,19 @@ mod tests {
             w.due(ROOM, ADDRESS, Some(4), t0 + RETRY_AFTER),
             "but is later"
         );
+    }
+
+    #[test]
+    fn the_mailbox_keeps_at_most_the_newest_64() {
+        let shared = SharedMailbox::default();
+        shared.push((0..100).map(|i| (json!({ "n": i }), None)));
+        let kept = shared.drain();
+        assert_eq!(kept.len(), MAX_ARRIVED);
+        assert_eq!(kept[0].0["n"], 36, "the oldest dropped first");
+        assert_eq!(kept[MAX_ARRIVED - 1].0["n"], 99);
+        // CONTROL: fewer than the cap are all kept.
+        shared.push((0..3).map(|i| (json!({ "n": i }), None)));
+        assert_eq!(shared.drain().len(), 3);
     }
 
     #[test]

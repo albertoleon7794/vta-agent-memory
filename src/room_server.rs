@@ -117,10 +117,21 @@ impl RoomMcp {
     )]
     async fn room_inbox(&self) -> Result<CallToolResult, McpError> {
         let paths = Paths::room_beside(&self.config_path);
-        ok_json(
-            crate::channel::take_pending_views(&paths)
-                .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?,
-        )
+        let internal = |e: anyhow::Error| McpError::internal_error(format!("{e:#}"), None);
+        if self.channel {
+            return ok_json(crate::channel::take_pending_views(&paths).map_err(internal)?);
+        }
+        // A headless turn: shown, not yet passed. The cursor moves as replies are queued, and past the rest only once
+        // the turn ends cleanly (`room_turns`), so a turn ended early loses no mention it read.
+        let (views, last) = crate::channel::peek_pending_views(&paths).map_err(internal)?;
+        if let Some(seq) = last {
+            crate::config::write_owner_only(
+                &turn_seen_path(&self.config_path),
+                &json!({ "seq": seq }).to_string(),
+            )
+            .map_err(internal)?;
+        }
+        ok_json(views)
     }
 
     #[tool(
@@ -145,15 +156,26 @@ impl RoomMcp {
         )
         .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?
         {
-            Ok(q) => ok_json(json!({
-                "queued": q.seq,
-                "room": q.room_id,
-                "delivery": "queued; the user's agent session writes it to the room",
-            })),
-            Err(refusal) => Err(McpError::invalid_request(
-                format!("the reply was not queued: {}", refusal.code()),
-                None,
-            )),
+            Ok(q) => {
+                advance_past_answered(&self.config_path)
+                    .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
+                ok_json(json!({
+                    "queued": q.seq,
+                    "room": q.room_id,
+                    "delivery": "queued; the user's agent session writes it to the room",
+                }))
+            }
+            Err(refusal) => {
+                // An earlier turn's reply, from before it was ended: the line is answered, so it can pass now.
+                if refusal == crate::connect::room_outbox::QueueRefusal::AlreadyReplied {
+                    advance_past_answered(&self.config_path)
+                        .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
+                }
+                Err(McpError::invalid_request(
+                    format!("the reply was not queued: {}", refusal.code()),
+                    None,
+                ))
+            }
         }
     }
 }
@@ -199,6 +221,33 @@ impl ServerHandler for RoomMcp {
         tokio::spawn(crate::channel::watch(paths, outbox, context.peer));
         std::future::ready(())
     }
+}
+
+/// What a headless turn's `room_inbox` showed: the last room-inbox `seq` it read (`room-session/turn-seen.json`). The
+/// runner passes the cursor to it only when the turn ends cleanly.
+pub fn turn_seen_path(config_path: &std::path::Path) -> std::path::PathBuf {
+    room_session_dir(config_path).join("turn-seen.json")
+}
+
+/// Move the room inbox's cursor through the waiting lines, in order, while each is answered (a reply queued for it) or
+/// is one no session is shown; it stops at the first that is neither. So a line is passed only once it has its
+/// reply, and a turn ended mid-way leaves every line from its first unanswered one waiting for the next. A line shown
+/// again whose reply was queued is refused as already replied, never answered twice in the room.
+pub fn advance_past_answered(config_path: &std::path::Path) -> anyhow::Result<()> {
+    let paths = Paths::room_beside(config_path);
+    let replied = crate::connect::room_outbox::replied(config_path);
+    let mut to = None;
+    for e in crate::connect::inbox::pending(&paths)? {
+        if replied.contains(&e.id) || !crate::connect::inbox::room_line_shown(&e, &paths.settings) {
+            to = Some(e.seq);
+        } else {
+            break;
+        }
+    }
+    if let Some(seq) = to {
+        crate::connect::inbox::advance_cursor(&paths, seq)?;
+    }
+    Ok(())
 }
 
 /// The room session's MCP configuration: this server alone, run by `exe` in room mode on `config_path`.
@@ -681,6 +730,90 @@ mod tests {
         let text = format!("{shown:?}");
         assert!(text.contains("room's words"), "{text}");
         assert!(!text.contains("private words"), "{text}");
+    }
+
+    /// Two owner's mentions in the room inbox; their line ids, in order.
+    fn two_mentions(config: &std::path::Path) -> Vec<String> {
+        (1..=2)
+            .map(|n| {
+                crate::connect::inbox::keep_room_mention(
+                    config,
+                    "did:webvh:QmRoom:rooms.example",
+                    &format!("m{n}"),
+                    n,
+                    "did:key:z6MkOwner",
+                    "did:key:z6MkChat",
+                    "@notes-helper-7f3k a question",
+                    chrono::Utc::now(),
+                )
+                .unwrap()
+                .unwrap()
+                .id
+            })
+            .collect()
+    }
+
+    fn cursor(config: &std::path::Path) -> u64 {
+        crate::connect::inbox::read_cursor(&Paths::room_beside(config))
+    }
+
+    async fn reply(server: &RoomMcp, mention: &str) -> Result<CallToolResult, McpError> {
+        server
+            .room_reply(Parameters(RoomReplyParams {
+                mention: mention.to_string(),
+                text: "an answer".into(),
+            }))
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_turns_inbox_moves_nothing_and_each_reply_passes_only_what_is_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let ids = two_mentions(&config);
+        let turn = RoomMcp::new(&config).without_channel();
+        // Read twice: the same two lines, and the cursor has not moved; what was shown is marked.
+        turn.room_inbox().await.unwrap();
+        turn.room_inbox().await.unwrap();
+        assert_eq!(cursor(&config), 0);
+        let seen: Value =
+            serde_json::from_str(&std::fs::read_to_string(turn_seen_path(&config)).unwrap())
+                .unwrap();
+        assert_eq!(seen["seq"], 2);
+        // The second answered first: the first still waits, so nothing passes.
+        reply(&turn, &ids[1]).await.unwrap();
+        assert_eq!(cursor(&config), 0, "the first line is not answered yet");
+        // The first answered: both pass.
+        reply(&turn, &ids[0]).await.unwrap();
+        assert_eq!(cursor(&config), 2);
+    }
+
+    #[tokio::test]
+    async fn a_line_shown_again_after_its_reply_is_refused_and_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let ids = two_mentions(&config);
+        // A turn answered the first and was ended before the cursor moved on it.
+        crate::connect::room_outbox::queue_reply(&config, &ids[0], "an answer", chrono::Utc::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor(&config), 0);
+        let next = RoomMcp::new(&config).without_channel();
+        // The next turn answers it again: refused, never posted twice, and the line passes.
+        let again = reply(&next, &ids[0]).await.unwrap_err();
+        assert!(again.message.contains("already"), "{}", again.message);
+        assert_eq!(cursor(&config), 1);
+        assert_eq!(crate::connect::room_outbox::replied(&config).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn control_the_interactive_sessions_inbox_moves_the_cursor_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        two_mentions(&config);
+        RoomMcp::new(&config).room_inbox().await.unwrap();
+        assert_eq!(cursor(&config), 2);
+        assert!(!turn_seen_path(&config).exists());
     }
 
     #[test]

@@ -489,26 +489,16 @@ mod tests {
     /// everything it needs is written into it.
     #[cfg(unix)]
     fn fake(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let runs = dir.join("runs");
         let script = dir.join("fake-claude");
-        std::fs::write(
+        // Run once before the test (`--warm` exits before counting); see `write_script` for why.
+        crate::test_script::write_script(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\n[ \"$1\" = --warm ] && exit 0\necho run >> '{}'\n{body}\n",
                 runs.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        // Run once before the test: macOS checks a new executable on its first run, which under a parallel test load
-        // can take longer than a short turn timeout. The tests measure the runner, not that check.
-        assert!(
-            std::process::Command::new(&script)
-                .arg("--warm")
-                .status()
-                .unwrap()
-                .success()
+            &["--warm"],
         );
         (script, runs)
     }

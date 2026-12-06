@@ -109,12 +109,22 @@ pub fn take_pending_views(paths: &Paths) -> anyhow::Result<Vec<Value>> {
 /// included), for a headless room turn, whose cursor moves as its replies are queued
 /// ([`crate::room_server::advance_past_answered`]) and, once it ends cleanly, past what it read.
 pub fn peek_pending_views(paths: &Paths) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
+    peek_pending_views_after(paths, 0)
+}
+
+/// [`peek_pending_views`] of the waiting lines after `after` only (a turn's second `room_inbox` shows what arrived
+/// since its first), and the last waiting line's `seq`.
+pub fn peek_pending_views_after(
+    paths: &Paths,
+    after: u64,
+) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
     let events = pending(paths)?;
     let last = events.last().map(|e| e.seq);
     // Another member's mention kept before "Answers other people" was turned off is passed over, never shown.
     Ok((
         events
             .iter()
+            .filter(|e| e.seq > after)
             .filter(|e| crate::connect::inbox::room_line_shown(e, &paths.settings))
             .map(event_view)
             .collect(),

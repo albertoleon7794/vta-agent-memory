@@ -418,7 +418,9 @@ change it. Past the cap, mentions wait in the room inbox, are answered once the 
 the log says so once. A room session started by hand waits for a turn already running to end, and a turn running when
 one starts is ended. An ended turn loses no mention: in a turn a room line passes only once its reply is queued (and
 the rest once the turn ends cleanly), so whatever it had not answered is shown to the next one; a reply it had already
-queued is written once, and answering it again is refused.
+queued is written once, and answering it again is refused. A line that every turn shown it ends on without answering is
+passed over after three such turns, with one log line naming its room and number (never its text), so one line cannot
+use up the hour's turns; a turn that never read it, one not signed in say, does not count against it.
 
 `daemon` runs a paired agent with no terminal and no MCP host (agent connect step 7.19). It owns the agent's
 mediator session as `serve` does, so run one or the other for an agent, never both. Each message from your Keyring

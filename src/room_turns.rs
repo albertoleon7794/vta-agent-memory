@@ -244,7 +244,19 @@ pub async fn keep_turns(
                 if how == "exit 0" {
                     pass_what_was_read(&runner.config_path);
                 }
-                if first_waiting(&runner.config_path) == Some(first) {
+                let still = first_waiting(&runner.config_path) == Some(first);
+                // A line shown to the turn and still first after it: one more try for that line. After
+                // [`LINE_TRIES`] it is passed over, so one line that ends every turn cannot use up the cap. A turn
+                // that never read it (not signed in, say) does not count against it.
+                let shown =
+                    crate::room_server::turn_seen(&runner.config_path).is_some_and(|s| s >= first);
+                if !still {
+                    clear_line_tries(&runner.config_path);
+                    failing = false;
+                } else if shown && note_failed_try(&runner.config_path, first) >= LINE_TRIES {
+                    skip_line(&runner.config_path, first);
+                    failing = false;
+                } else {
                     paused_until = Some(Instant::now() + runner.backoff);
                     if !failing {
                         // Only a failure's own words: a turn that exited 0 printed a reply, which stays out of the log.
@@ -263,8 +275,6 @@ pub async fn keep_turns(
                         );
                     }
                     failing = true;
-                } else {
-                    failing = false;
                 }
             }
         }
@@ -344,15 +354,69 @@ pub async fn keep_turns(
 
 /// After a turn that ended cleanly: the room inbox's cursor passes the last line its `room_inbox` showed.
 fn pass_what_was_read(config_path: &Path) {
-    let seen = std::fs::read_to_string(crate::room_server::turn_seen_path(config_path))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("seq").and_then(serde_json::Value::as_u64));
-    if let Some(seq) = seen
+    if let Some(seq) = crate::room_server::turn_seen(config_path)
         && let Err(e) = crate::connect::inbox::advance_cursor(&Paths::room_beside(config_path), seq)
     {
         tracing::warn!(error = %e, "the room inbox could not be moved past a turn's reading");
     }
+}
+
+/// How many turns may end without passing a line they were shown before that line is passed over.
+pub const LINE_TRIES: u32 = 3;
+
+fn line_tries_path(config_path: &Path) -> PathBuf {
+    crate::room_server::room_session_dir(config_path).join("line-tries.json")
+}
+
+/// One more turn that was shown line `seq` and did not pass it: the count for that line (a different line starts
+/// again at 1). Kept beside the configuration, so a restart does not reset it.
+fn note_failed_try(config_path: &Path, seq: u64) -> u32 {
+    let kept = std::fs::read_to_string(line_tries_path(config_path))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let before = kept
+        .filter(|v| v.get("seq").and_then(serde_json::Value::as_u64) == Some(seq))
+        .and_then(|v| v.get("tries").and_then(serde_json::Value::as_u64))
+        .unwrap_or(0) as u32;
+    let tries = before + 1;
+    if let Err(e) = crate::config::write_owner_only(
+        &line_tries_path(config_path),
+        &serde_json::json!({ "seq": seq, "tries": tries }).to_string(),
+    ) {
+        tracing::warn!(error = %e, "a room line's tries could not be kept");
+    }
+    tries
+}
+
+fn clear_line_tries(config_path: &Path) {
+    let _ = std::fs::remove_file(line_tries_path(config_path));
+}
+
+/// The log line for a line passed over: its room and its number only, never what it says.
+pub fn skip_message(room_id: &str, seq: u64) -> String {
+    format!(
+        "a room line was skipped after {LINE_TRIES} turns did not answer it: room {room_id}, line {seq}; it is not answered"
+    )
+}
+
+/// Pass over line `seq` after [`LINE_TRIES`] turns ended on it, and say so once.
+fn skip_line(config_path: &Path, seq: u64) {
+    let paths = Paths::room_beside(config_path);
+    let room = crate::connect::inbox::read_events(&paths.inbox)
+        .ok()
+        .and_then(|all| all.into_iter().find(|e| e.seq == seq))
+        .and_then(|e| e.payload)
+        .and_then(|p| {
+            p.get("roomId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    match crate::connect::inbox::advance_cursor(&paths, seq) {
+        Ok(()) => tracing::warn!("{}", skip_message(&room, seq)),
+        Err(e) => tracing::warn!(error = %e, "a room line could not be passed over"),
+    }
+    clear_line_tries(config_path);
 }
 
 /// The last turn's output, owner-only, replaced by each turn: what Claude Code said, for the log line of a failure.
@@ -1006,5 +1070,57 @@ mod tests {
         )
         .await;
         assert_eq!(first_waiting(&config), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_line_that_ends_every_turn_it_is_shown_to_is_passed_over_after_three() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = waiting(dir.path());
+        mention(&config, 2);
+        // Each turn reads the waiting lines and then fails.
+        let (program, count) = fake(dir.path(), &format!("{}; exit 1", reads(&config)));
+        run_for(
+            &runner(&program, &config, Duration::from_secs(10), Duration::ZERO),
+            Duration::from_millis(5500),
+        )
+        .await;
+        // Three turns on line 1, then it is passed over, and line 2 is tried.
+        assert!(runs(&count) >= 4, "{}", runs(&count));
+        assert_eq!(
+            first_waiting(&config),
+            Some(2),
+            "line 1 passed over, line 2 waiting"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_a_turn_that_never_reads_the_line_does_not_count_against_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = waiting(dir.path());
+        // Not signed in: it fails before reading anything.
+        let (program, count) = fake(dir.path(), "echo 'Not logged in'; exit 1");
+        run_for(
+            &runner(&program, &config, Duration::from_secs(10), Duration::ZERO),
+            Duration::from_millis(5500),
+        )
+        .await;
+        assert!(runs(&count) >= 4, "{}", runs(&count));
+        assert_eq!(
+            first_waiting(&config),
+            Some(1),
+            "never passed over: it was never shown"
+        );
+    }
+
+    #[test]
+    fn the_skip_log_line_names_the_room_and_line_and_not_what_it_says() {
+        let line = skip_message("did:webvh:QmRoom:rooms.example", 7);
+        assert!(
+            line.contains("did:webvh:QmRoom:rooms.example") && line.contains("line 7"),
+            "{line}"
+        );
+        assert!(!line.contains("question"), "{line}");
     }
 }

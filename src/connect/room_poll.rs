@@ -106,6 +106,13 @@ pub async fn poll_rooms_once(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Pass> {
     let mut pass = Pass::default();
+    // Other members' posts never outlive their room (plan D69): before anything is read, every window of a room that
+    // is not offered and on now is dropped, whatever took the room away.
+    if let Err(e) =
+        super::room_recent::keep_only(config_path, &super::room_offer::current(config_path))
+    {
+        tracing::warn!(error = %e, "the recent messages of rooms no longer offered could not be dropped");
+    }
     let introduction: Option<super::introduction::Introduction> =
         std::fs::read_to_string(super::owner::introduction_path(config_path))
             .ok()

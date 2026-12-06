@@ -169,6 +169,8 @@ pub fn start_after_pairing(
         // The agent's name records and the pair they carry (RM6).
         super::profile::delegation_path(config_path),
         super::profile::state_path(config_path),
+        // The rooms' recent posts (plan D69): other members' words, never kept past the pairing.
+        super::room_recent::path_beside(config_path),
     ] {
         std::fs::remove_file(path).ok();
     }

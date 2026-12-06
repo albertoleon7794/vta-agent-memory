@@ -426,12 +426,17 @@ use up the hour's turns; a turn that never read it, one not signed in say, does 
 text goes to your model provider, and nothing else of the room does. In a room where you turned on **"Read recent
 posts here"** for this agent in Keyring (off by default, set room by room; Keyring tells the room's members with a
 notice first), your mention also comes with the room's recent posts: at most 20, each cut to 1000 characters, at most
-12 KiB in all, each fenced as an earlier message for context only, with who wrote it and when. So in that room **every
-member's recent posts go to your model provider with each of your mentions**, whatever "Answers other people" says;
-that setting decides only whether the agent acts on another member's mention. The window holds only posts read after
-you turned it on (the room's earlier history is never read back), is kept owner-only in `connect-room-recent.json`
-beside the configuration, and is dropped when you turn it off or withdraw the room. These are room posts, never your
-memories: the room session still has no memory tool.
+12 KiB of their text in all, each fenced as an earlier message for context only, with who wrote it and when. The fixed
+words around each post (the fence's preamble and delimiters, and the line naming its author and time) are not counted
+in the 12 KiB: they add at most 1 KiB per post besides the author's DID and the time. The posts are yours and other
+members', other members' mentions of the agent among them; the agent's own earlier replies are not included, and
+neither are reactions, members' name records or Keyring's notices. So in that room **every member's recent posts go to
+your model provider with each of your mentions**, whatever "Answers other people" says; that setting decides only
+whether the agent acts on another member's mention. The window holds only posts read after you turned it on (the
+room's earlier history is never read back) and is kept owner-only in `connect-room-recent.json` beside the
+configuration. It is dropped whenever the room is: when you turn it off or withdraw the room, when you pair again, and
+when the room is no longer offered for any other reason (the next pass of the room reader drops it); the file goes
+when no window is left. These are room posts, never your memories: the room session still has no memory tool.
 
 `daemon` runs a paired agent with no terminal and no MCP host (agent connect step 7.19). It owns the agent's
 mediator session as `serve` does, so run one or the other for an agent, never both. Each message from your Keyring

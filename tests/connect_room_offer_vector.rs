@@ -180,3 +180,42 @@ fn every_recent_posts_case_is_on_or_off_as_the_vector_says() {
     }
     assert_eq!(on, 1, "exactly one case turns it on (control)");
 }
+
+#[test]
+fn a_registry_written_before_1_3_loads_with_recent_posts_off() {
+    let v = vectors_1_3();
+    let chat = v["chatDid"].as_str().unwrap();
+    let room = v["base"]["roomId"].as_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    introduce(&config, chat);
+    // As an older plugin wrote it: no recentPosts member at all.
+    let legacy = json!({
+        "version": 1,
+        "rooms": { room: {
+            "roomId": room,
+            "hostDid": v["base"]["hostDid"],
+            "tier": "open",
+            "issuedAt": "2026-12-01T10:00:00Z",
+            "offerId": "urn:uuid:00000000-0000-4000-8000-000000000001",
+            "offeredBy": chat
+        } }
+    });
+    std::fs::write(
+        room_offer::registry_path(&config),
+        serde_json::to_string_pretty(&legacy).unwrap(),
+    )
+    .unwrap();
+    let read = room_offer::current(&config);
+    assert_eq!(read.len(), 1, "the legacy room is read");
+    assert!(!read[0].recent_posts, "and is off");
+    // Control: the same room, written with the member on, reads as on.
+    let mut on = legacy.clone();
+    on["rooms"][room]["recentPosts"] = json!(true);
+    std::fs::write(
+        room_offer::registry_path(&config),
+        serde_json::to_string_pretty(&on).unwrap(),
+    )
+    .unwrap();
+    assert!(room_offer::current(&config)[0].recent_posts);
+}

@@ -260,7 +260,7 @@ pub fn apply(
     registry.rooms.insert(
         room_id.clone(),
         OfferedRoom {
-            room_id,
+            room_id: room_id.clone(),
             host_did,
             tier,
             handle_to_mention: payload
@@ -284,13 +284,10 @@ pub fn apply(
     write_replacing(&path, &serde_json::to_string_pretty(&registry)?)?;
     // Off, or just turned on: the room's recent window starts empty (plan D69). The window is read only while the room
     // is on, so a drop that fails sends nothing; it is logged.
-    if !recent_posts || !was_on {
-        let (OfferOutcome::Added { room_id }
-        | OfferOutcome::Updated { room_id }
-        | OfferOutcome::Ignored { room_id }) = &outcome;
-        if let Err(e) = super::room_recent::forget(config_path, room_id) {
-            tracing::warn!(room = %room_id, error = %e, "a room's recent messages could not be dropped");
-        }
+    if (!recent_posts || !was_on)
+        && let Err(e) = super::room_recent::forget(config_path, &room_id)
+    {
+        tracing::warn!(room = %room_id, error = %e, "a room's recent messages could not be dropped");
     }
     Ok(Ok(outcome))
 }

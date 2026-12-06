@@ -1,0 +1,84 @@
+{
+  "_note": "Room offer 1.3 `recentPosts` vector (plan D69). Written by the vta-agent-memory plugin, which owns it; Keyring copies this file unchanged and holds its own writer to the `expect` of every case. Each case applies the offer `base` plus `recentPosts` (omitted when the case has none; present as null when the case says null) as the room offer of `from`, and `expect.recentPosts` is whether the plugin keeps the room's recent posts and sends them with the owner's mentions: on only for the boolean true. `from` is `owner` (the paired Keyring chat) or `other`. Turning a room off, or on again, drops what was kept; nothing read before the offer that turned it on is kept.",
+  "chatDid": "did:key:z6MkmYfXi4nM8PKsWHzYSta1cwf4pXwXwFWjc8SpqEoRC8XA",
+  "otherDid": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBJ1Az8cn4vkQWjvq",
+  "base": {
+    "version": "1.3",
+    "roomId": "did:webvh:QmRoom:rooms.example",
+    "hostDid": "did:webvh:QmHost:community.example",
+    "tier": "open",
+    "handleToMention": "notes-helper-qvi7",
+    "contexts": [
+      "keyring-memory-abcde12345"
+    ],
+    "roomName": "Garden club"
+  },
+  "cases": [
+    {
+      "name": "no recentPosts (every offer before 1.3, and the add, since the switch starts off)",
+      "from": "owner",
+      "expect": {
+        "recentPosts": false
+      }
+    },
+    {
+      "name": "true turns it on",
+      "from": "owner",
+      "recentPosts": true,
+      "expect": {
+        "recentPosts": true
+      }
+    },
+    {
+      "name": "false is off",
+      "from": "owner",
+      "recentPosts": false,
+      "expect": {
+        "recentPosts": false
+      }
+    },
+    {
+      "name": "the string \"true\" is not a boolean, so off",
+      "from": "owner",
+      "recentPosts": "true",
+      "expect": {
+        "recentPosts": false
+      }
+    },
+    {
+      "name": "1 is not a boolean, so off",
+      "from": "owner",
+      "recentPosts": 1,
+      "expect": {
+        "recentPosts": false
+      }
+    },
+    {
+      "name": "null is off",
+      "from": "owner",
+      "recentPosts": null,
+      "expect": {
+        "recentPosts": false
+      }
+    },
+    {
+      "name": "an object is off",
+      "from": "owner",
+      "recentPosts": {
+        "on": true
+      },
+      "expect": {
+        "recentPosts": false
+      }
+    },
+    {
+      "name": "true from a sender that is not the paired Keyring chat is not read",
+      "from": "other",
+      "recentPosts": true,
+      "expect": {
+        "recentPosts": false
+      },
+      "why": "the offer is recorded under its sender and never read; only the current pairing's offers are"
+    }
+  ]
+}

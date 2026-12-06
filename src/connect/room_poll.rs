@@ -133,15 +133,11 @@ pub async fn poll_rooms_once(
                 continue;
             }
         };
-        // The room's recent window (plan D69): the baseline's newest messages and everything this pass read, so an
+        // The room's recent window (plan D69), only where the owner turned it on: everything this pass read, so an
         // owner's mention goes to the session with the conversation it was written in.
-        if let Err(e) = super::room_recent::remember(
-            config_path,
-            &room.room_id,
-            &room.offered_by,
-            polled.history.iter().chain(polled.records.iter()),
-            &polled.times,
-        ) {
+        if let Err(e) =
+            super::room_recent::remember(config_path, &room, &polled.records, &polled.times)
+        {
             tracing::warn!(room = %room.room_id, error = %e, "the room's recent messages could not be kept");
         }
         // The agent's own records the listing named, kept before anything is classified: a reply to one is a trigger.
@@ -177,12 +173,7 @@ pub async fn poll_rooms_once(
                 RoomEvent::OwnerMention {
                     key, version, text, ..
                 } => {
-                    let earlier = super::room_recent::earlier(
-                        config_path,
-                        &room.room_id,
-                        &room.offered_by,
-                        version,
-                    );
+                    let earlier = super::room_recent::earlier(config_path, &room, version);
                     match keep_room_mention_with(
                         config_path,
                         &room.room_id,

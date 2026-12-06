@@ -1,14 +1,24 @@
-//! The recent messages of each offered room, kept so a mention reaches the room session with the conversation it was
-//! written in (agent connect plan D69; Alberto's decision of 2026-12-05).
+//! The recent messages of a room where the owner turned on "Read recent posts here", kept so a mention reaches the room
+//! session with the conversation it was written in (agent connect plan D69).
 //!
 //! A mention alone is often not enough to answer: "what's due this week?" is answered by an earlier post in the room,
-//! not by the mention. So each pass of the room reader ([`super::room_poll`]) feeds every record it read into a
-//! per-room window here, and an owner's mention is kept with the window's records written before it
-//! ([`earlier`]), each fenced on its own as an earlier message, for context only ([`crate::fence::Provenance::RoomEarlier`]).
+//! not by the mention. So, **only in a room that is on** ([`OfferedRoom::recent_posts`], room offer 1.3's
+//! `recentPosts`), each pass of the room reader ([`super::room_poll`]) feeds every record it read into a per-room window
+//! here, and an owner's mention is kept with the window's records written before it ([`earlier`]), each fenced on its
+//! own as an earlier message, for context only ([`crate::fence::Provenance::RoomEarlier`]).
 //!
-//! **What this sends where.** Every member's recent posts in a room the owner offered go to the owner's model provider
-//! with each of the owner's mentions there, whatever "Answers other people" says: that setting decides whether the
-//! agent *acts* on another member's mention, not what it reads. The plan records this (D69).
+//! **Off by default.** The owner turns it on per agent and per room, and Keyring tells the room's members with a notice
+//! before the offer that turns it on is sent. A room that is off, or whose offer has no `recentPosts`, keeps no window:
+//! [`remember`] keeps nothing (and drops what is there) and [`earlier`] gives nothing, so a mention goes alone.
+//!
+//! **Where the window starts.** Only with posts read after the offer that turned the room on: the offer drops any older
+//! window ([`super::room_offer::apply`]), and nothing reads the room's earlier posts back, on a baseline or when the room
+//! is turned on. The plugin never reads Keyring's notice to decide anything (a room whose profile does not list `kind`
+//! cannot carry it as a record of its own); the notice records themselves ([`NOTICE_KIND`]) are not kept.
+//!
+//! **What this sends where.** While a room is on, every member's recent posts there go to the owner's model provider
+//! with each of the owner's mentions, whatever "Answers other people" says: that setting decides whether the agent
+//! *acts* on another member's mention, not what it reads.
 //!
 //! **Bounds.** At most [`MAX_RECENT`] records per room, the newest by version; each text cut to [`MAX_TEXT_CHARS`]
 //! characters; and the records handed with one mention cut, oldest first, to [`MAX_BLOCK_BYTES`] of text. A retracted
@@ -25,6 +35,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::room_events::RoomRecord;
+use super::room_offer::OfferedRoom;
+
+/// The kind of Keyring's notice to a room's members that an agent reads its recent posts (plan D69): a notice, not part
+/// of the conversation, so never kept.
+pub const NOTICE_KIND: &str = "agentRecentPosts";
 
 /// The most records kept per room.
 pub const MAX_RECENT: usize = 20;
@@ -81,11 +96,14 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 /// What a record adds to the window: `None` for one that is not a message (no open body, a reaction, a member's name
-/// record, no text, no author).
+/// record, Keyring's notice, no text, no author).
 fn recent_of(record: &RoomRecord, at: Option<&String>) -> Option<Recent> {
     let body = record.cleartext.as_ref()?;
     let kind = body.get("kind").and_then(Value::as_str);
-    if kind == Some("reaction") || kind == Some(super::others::names::KIND) {
+    if kind == Some("reaction")
+        || kind == Some(super::others::names::KIND)
+        || kind == Some(NOTICE_KIND)
+    {
         return None;
     }
     let text = body
@@ -104,15 +122,19 @@ fn recent_of(record: &RoomRecord, at: Option<&String>) -> Option<Recent> {
     })
 }
 
-/// Add what one pass read of `room_id` (offered by `offered_by`) to its window: a retracted record leaves it, an edited
-/// one replaces itself, and only the newest [`MAX_RECENT`] stay. `times` is the host's stored time by record key.
+/// Add what one pass read of `room` to its window: a retracted record leaves it, an edited one replaces itself, and
+/// only the newest [`MAX_RECENT`] stay. `times` is the host's stored time by record key. A room that is off keeps
+/// nothing, and any window it has is dropped.
 pub fn remember<'a>(
     config_path: &Path,
-    room_id: &str,
-    offered_by: &str,
+    room: &OfferedRoom,
     records: impl IntoIterator<Item = &'a RoomRecord>,
     times: &BTreeMap<String, String>,
 ) -> anyhow::Result<()> {
+    if !room.recent_posts {
+        return forget(config_path, &room.room_id);
+    }
+    let (room_id, offered_by) = (room.room_id.as_str(), room.offered_by.as_str());
     let mut windows = load(config_path);
     windows.version = 1;
     let window = windows.rooms.entry(room_id.to_string()).or_default();
@@ -145,14 +167,17 @@ pub fn remember<'a>(
     )
 }
 
-/// The window's records of `room_id` written before `version` (offered by `offered_by`), oldest first: at most
-/// [`MAX_RECENT`], and at most [`MAX_BLOCK_BYTES`] of text, the oldest dropped first.
-pub fn earlier(config_path: &Path, room_id: &str, offered_by: &str, version: u64) -> Vec<Recent> {
+/// The window's records of `room` written before `version`, oldest first: at most [`MAX_RECENT`], and at most
+/// [`MAX_BLOCK_BYTES`] of text, the oldest dropped first. Nothing for a room that is off.
+pub fn earlier(config_path: &Path, room: &OfferedRoom, version: u64) -> Vec<Recent> {
+    if !room.recent_posts {
+        return Vec::new();
+    }
     let windows = load(config_path);
     let Some(window) = windows
         .rooms
-        .get(room_id)
-        .filter(|w| w.offered_by == offered_by)
+        .get(&room.room_id)
+        .filter(|w| w.offered_by == room.offered_by)
     else {
         return Vec::new();
     };
@@ -170,7 +195,7 @@ pub fn earlier(config_path: &Path, room_id: &str, offered_by: &str, version: u64
     out
 }
 
-/// Forget `room_id`'s window (the room was withdrawn).
+/// Forget `room_id`'s window (the room was withdrawn, turned off, or turned on again).
 pub fn forget(config_path: &Path, room_id: &str) -> anyhow::Result<()> {
     let mut windows = load(config_path);
     if windows.rooms.remove(room_id).is_none() {
@@ -202,6 +227,28 @@ mod tests {
         }
     }
 
+    /// `ROOM` as offered by `CHAT`, with "Read recent posts here" on or off.
+    fn room(recent_posts: bool) -> OfferedRoom {
+        OfferedRoom {
+            room_id: ROOM.into(),
+            host_did: "did:webvh:QmHost:community.example".into(),
+            tier: "open".into(),
+            handle_to_mention: None,
+            contexts: vec![],
+            issued_at: chrono::Utc::now(),
+            offer_id: "urn:uuid:00000000-0000-4000-8000-000000000001".into(),
+            offered_by: CHAT.into(),
+            contexts_differ: false,
+            room_name: None,
+            record_members: None,
+            recent_posts,
+        }
+    }
+
+    fn on() -> OfferedRoom {
+        room(true)
+    }
+
     fn folder() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.json");
@@ -214,8 +261,7 @@ mod tests {
         let times = BTreeMap::from([("hw".to_string(), "2026-12-05T09:00:00Z".to_string())]);
         remember(
             &config,
-            ROOM,
-            CHAT,
+            &on(),
             &[
                 rec("hi", 1, "did:key:z6MkA", "hello all"),
                 rec("hw", 2, "did:key:z6MkOwner", "homework: essay due Friday"),
@@ -224,7 +270,7 @@ mod tests {
             &times,
         )
         .unwrap();
-        let got = earlier(&config, ROOM, CHAT, 3);
+        let got = earlier(&config, &on(), 3);
         assert_eq!(
             got.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
             vec!["hi", "hw"]
@@ -232,7 +278,17 @@ mod tests {
         assert_eq!(got[1].at.as_deref(), Some("2026-12-05T09:00:00Z"));
         assert_eq!(got[0].author, "did:key:z6MkA");
         // Control: another pairing's offer of the same room sees nothing of this one's.
-        assert!(earlier(&config, ROOM, "did:key:z6MkOther", 3).is_empty());
+        assert!(
+            earlier(
+                &config,
+                &OfferedRoom {
+                    offered_by: "did:key:z6MkOther".into(),
+                    ..on()
+                },
+                3
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -241,8 +297,7 @@ mod tests {
         let none = BTreeMap::new();
         remember(
             &config,
-            ROOM,
-            CHAT,
+            &on(),
             &[
                 rec("a", 1, "did:x", "first"),
                 rec("b", 2, "did:x", "second"),
@@ -256,19 +311,29 @@ mod tests {
         reaction.cleartext = json!({ "kind": "reaction", "body": "+1" })
             .as_object()
             .cloned();
+        let mut notice = rec("t", 7, "did:x", "");
+        notice.cleartext =
+            json!({ "kind": NOTICE_KIND, "body": "An agent reads this room's recent posts." })
+                .as_object()
+                .cloned();
         let mut name = rec("n", 5, "did:x", "");
         name.cleartext = json!({ "kind": "memberProfile", "title": "x", "body": "" })
             .as_object()
             .cloned();
         remember(
             &config,
-            ROOM,
-            CHAT,
-            &[gone, rec("b", 6, "did:x", "second, edited"), reaction, name],
+            &on(),
+            &[
+                gone,
+                rec("b", 6, "did:x", "second, edited"),
+                reaction,
+                name,
+                notice,
+            ],
             &none,
         )
         .unwrap();
-        let got = earlier(&config, ROOM, CHAT, 100);
+        let got = earlier(&config, &on(), 100);
         assert_eq!(got.len(), 1);
         assert_eq!(
             (got[0].key.as_str(), got[0].text.as_str()),
@@ -290,8 +355,8 @@ mod tests {
                 )
             })
             .collect();
-        remember(&config, ROOM, CHAT, &many, &none).unwrap();
-        let got = earlier(&config, ROOM, CHAT, 1000);
+        remember(&config, &on(), &many, &none).unwrap();
+        let got = earlier(&config, &on(), 1000);
         // Each text is cut to MAX_TEXT_CHARS characters plus the ellipsis, on a character boundary.
         assert!(
             got.iter()
@@ -306,8 +371,8 @@ mod tests {
         let short: Vec<RoomRecord> = (1..=30)
             .map(|v| rec(&format!("k{v}"), v, "did:x", "ok"))
             .collect();
-        remember(&config2, ROOM, CHAT, &short, &none).unwrap();
-        let kept = earlier(&config2, ROOM, CHAT, 1000);
+        remember(&config2, &on(), &short, &none).unwrap();
+        let kept = earlier(&config2, &on(), 1000);
         assert_eq!(kept.len(), MAX_RECENT);
         assert_eq!(kept[0].key, "k11");
     }
@@ -317,13 +382,41 @@ mod tests {
         let (_d, config) = folder();
         remember(
             &config,
-            ROOM,
-            CHAT,
+            &on(),
             &[rec("a", 1, "did:x", "hi")],
             &BTreeMap::new(),
         )
         .unwrap();
         forget(&config, ROOM).unwrap();
-        assert!(earlier(&config, ROOM, CHAT, 10).is_empty());
+        assert!(earlier(&config, &on(), 10).is_empty());
+    }
+
+    #[test]
+    fn a_room_that_is_off_keeps_nothing_gives_nothing_and_drops_its_window() {
+        let (_d, config) = folder();
+        let none = BTreeMap::new();
+        let read = [rec("hw", 1, "did:x", "homework: essay due Friday")];
+        // Off (absent or false in the offer): nothing is kept, and nothing is given.
+        remember(&config, &room(false), &read, &none).unwrap();
+        assert!(earlier(&config, &on(), 10).is_empty(), "nothing kept");
+        assert!(
+            !path_beside(&config).exists()
+                || !std::fs::read_to_string(path_beside(&config))
+                    .unwrap()
+                    .contains("homework")
+        );
+        // Control: on, the same read is kept and given.
+        remember(&config, &on(), &read, &none).unwrap();
+        assert_eq!(earlier(&config, &on(), 10).len(), 1);
+        // A room that is off gives nothing even with a window on disk.
+        assert!(earlier(&config, &room(false), 10).is_empty());
+        // And a pass while off drops the window.
+        remember(&config, &room(false), &[] as &[RoomRecord], &none).unwrap();
+        assert!(earlier(&config, &on(), 10).is_empty(), "dropped");
+        assert!(
+            !std::fs::read_to_string(path_beside(&config))
+                .unwrap()
+                .contains("homework")
+        );
     }
 }

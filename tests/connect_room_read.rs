@@ -358,24 +358,10 @@ async fn the_first_poll_is_a_baseline_and_later_polls_read_only_what_changed() {
         "history is not answered"
     );
     assert_eq!(first.through, 3);
-    // A baseline delivers no record. Read to its end, it reads the newest bodies once, for the room's recent window
-    // only (plan D69), newest first.
     assert_eq!(
         h.tasks(),
-        vec![
-            LIST.to_string(),
-            GET.to_string(),
-            GET.to_string(),
-            GET.to_string()
-        ],
-    );
-    assert_eq!(
-        first
-            .history
-            .iter()
-            .map(|r| r.key.as_str())
-            .collect::<Vec<_>>(),
-        vec!["c", "b", "a"]
+        vec![LIST.to_string()],
+        "a baseline asks for no bodies"
     );
     assert!(
         h.posts.borrow()[0].1["payload"]
@@ -547,9 +533,7 @@ async fn each_request_goes_to_the_named_endpoint_signed_as_the_agent_and_address
         "only the registered host's document"
     );
     let posts = h.posts.borrow().clone();
-    // The baseline's listing and its one read-back of the newest body (plan D69), then the poll's listing and its get:
-    // each held to the same bounds below.
-    assert_eq!(posts.len(), 4);
+    assert_eq!(posts.len(), 3);
     for (url, request) in posts.iter() {
         assert_eq!(url, ENDPOINT);
         assert_eq!(request["recipient"], host_did);
@@ -563,10 +547,8 @@ async fn each_request_goes_to_the_named_endpoint_signed_as_the_agent_and_address
             agent.did
         );
     }
-    assert_eq!(posts[1].1["type"], GET);
-    assert_eq!(posts[1].1["payload"]["key"], "a");
-    assert_eq!(posts[3].1["type"], GET);
-    assert_eq!(posts[3].1["payload"]["key"], "b");
+    assert_eq!(posts[2].1["type"], GET);
+    assert_eq!(posts[2].1["payload"]["key"], "b");
 }
 
 #[tokio::test]
@@ -2119,63 +2101,129 @@ mod recall_over_offered_rooms {
     }
 }
 
-// --- the room's recent messages go with the owner's mention (plan D69) ------------------------------------------------
+// --- the room's recent posts go with the owner's mention, only where the owner turned it on (plan D69) ----------------
 
 mod recent_with_the_mention {
     use super::*;
     use vta_agent_memory::connect::inbox::room_mention_text;
-    use vta_agent_memory::connect::room_recent::Recent;
+    use vta_agent_memory::connect::room_recent::{self, Recent};
+
+    /// Apply a newer offer of `ROOM` from `CHAT`, `secs` after [`now`], with `recentPosts` as given (`None`: absent).
+    fn offer(config: &Path, host_did: &str, recent_posts: Option<Value>, secs: i64) {
+        let mut offer =
+            json!({ "version": "1.3", "roomId": ROOM, "hostDid": host_did, "tier": "open" });
+        if let Some(v) = recent_posts {
+            offer["recentPosts"] = v;
+        }
+        vta_agent_memory::connect::room_offer::apply(
+            config,
+            offer.as_object().unwrap(),
+            CHAT,
+            now() + chrono::Duration::seconds(secs),
+            &format!("urn:uuid:00000000-0000-4000-8000-{secs:012}"),
+            Some(&[] as &[String]),
+        )
+        .unwrap()
+        .unwrap();
+    }
+
+    async fn pass(config: &Path, h: &FakeHost, agent: &Party) -> usize {
+        poll_rooms_once(
+            config,
+            &FakeVta::default(),
+            h,
+            &agent.key,
+            &agent.did,
+            now(),
+        )
+        .await
+        .unwrap()
+        .kept
+        .len()
+    }
+
+    /// The newest room line's text.
+    fn last_line(config: &Path) -> String {
+        pending(&Paths::room_beside(config))
+            .unwrap()
+            .last()
+            .unwrap()
+            .text
+            .clone()
+            .unwrap()
+    }
+
+    /// What the room's window file holds, empty when there is none.
+    fn window_file(config: &Path) -> String {
+        std::fs::read_to_string(room_recent::path_beside(config)).unwrap_or_default()
+    }
 
     #[tokio::test]
-    async fn a_post_from_before_the_agent_came_reaches_the_owners_mention_fenced_as_context() {
+    async fn with_recent_posts_absent_or_false_nothing_is_kept_and_the_mention_goes_alone() {
+        for flag in [None, Some(json!(false)), Some(json!("true"))] {
+            let (agent, host) = (party(), party());
+            let host_did = host.did.clone();
+            let (_dir, config) = offered_room(&host_did);
+            offer(&config, &host_did, flag.clone(), 1);
+            let h = FakeHost::new(host, &agent.did);
+            with_handle(&config);
+            assert_eq!(pass(&config, &h, &agent).await, 0, "the baseline");
+            h.records
+                .borrow_mut()
+                .push(held("hw", 1, STRANGER, "homework: essay due Friday"));
+            pass(&config, &h, &agent).await;
+            h.records.borrow_mut().push(held(
+                "q",
+                2,
+                OWNER,
+                "@notes-helper-7f3k what's due this week?",
+            ));
+            assert_eq!(pass(&config, &h, &agent).await, 1, "{flag:?}");
+            let text = last_line(&config);
+            assert!(text.contains("what's due this week?"), "{flag:?}: {text}");
+            // Nothing earlier was sent with it, and nothing of the room was kept.
+            assert!(!text.contains("EARLIER MESSAGE"), "{flag:?}: {text}");
+            assert!(!text.contains("homework"), "{flag:?}: {text}");
+            assert!(!window_file(&config).contains("homework"), "{flag:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn turned_on_a_post_read_after_the_offer_reaches_the_owners_mention_fenced_as_context() {
         let (agent, host) = (party(), party());
-        let (_dir, config) = offered_room(&host.did);
+        let host_did = host.did.clone();
+        let (_dir, config) = offered_room(&host_did);
+        offer(&config, &host_did, Some(json!(true)), 1);
         let h = FakeHost::new(host, &agent.did);
         with_handle(&config);
-        // Posted before the agent's first read: the baseline never answers it, but keeps it for context.
         h.records
             .borrow_mut()
-            .push(held("hw", 1, STRANGER, "homework: essay due Friday"));
-        let base = poll_rooms_once(
-            &config,
-            &FakeVta::default(),
-            &h,
-            &agent.key,
-            &agent.did,
-            now(),
-        )
-        .await
-        .unwrap();
-        assert!(base.kept.is_empty(), "the baseline delivers nothing");
+            .push(held("old", 1, STRANGER, "posted before the agent came"));
+        assert_eq!(pass(&config, &h, &agent).await, 0, "the baseline");
+        // On or off, a baseline reads no body: a room's history is not read back.
+        assert_eq!(h.tasks(), vec![LIST.to_string()]);
+        h.records
+            .borrow_mut()
+            .push(held("hw", 2, STRANGER, "homework: essay due Friday"));
+        pass(&config, &h, &agent).await;
         h.records.borrow_mut().extend([
-            held("q", 2, OWNER, "@notes-helper-7f3k what's due this week?"),
-            held("later", 3, STRANGER, "written after the question"),
+            held("q", 3, OWNER, "@notes-helper-7f3k what's due this week?"),
+            held("later", 4, STRANGER, "written after the question"),
         ]);
-        let pass = poll_rooms_once(
-            &config,
-            &FakeVta::default(),
-            &h,
-            &agent.key,
-            &agent.did,
-            now(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(pass.kept.len(), 1);
-        let lines = pending(&Paths::room_beside(&config)).unwrap();
-        let text = lines[0].text.as_deref().unwrap();
+        assert_eq!(pass(&config, &h, &agent).await, 1);
+        let text = last_line(&config);
         // The earlier post, in a fence of its own, said to be context and by another member, then the mention.
         assert!(text.contains("EARLIER MESSAGE IN THE ROOM"), "{text}");
         assert!(text.contains(&format!("From another member of the room ({STRANGER})")));
         assert!(text.contains("homework: essay due Friday"));
-        assert!(text.contains("what's due this week?"));
         assert!(
             text.find("homework: essay due Friday").unwrap()
                 < text.find("what's due this week?").unwrap(),
             "context first, the mention last"
         );
-        // Control: a message written after the mention is not part of its context.
+        // Controls: a message written after the mention is not part of its context, nor is the room's history.
         assert!(!text.contains("written after the question"));
+        assert!(!text.contains("posted before the agent came"));
         // Nothing anyone wrote stands outside a fence: outside them are only the fixed labels.
         let outside: String = text
             .split("<<<")
@@ -2187,6 +2235,75 @@ mod recent_with_the_mention {
             !outside.contains("homework") && !outside.contains("what's due"),
             "{outside}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_post_read_before_the_room_was_turned_on_is_not_in_its_window() {
+        let (agent, host) = (party(), party());
+        let host_did = host.did.clone();
+        let (_dir, config) = offered_room(&host_did);
+        let h = FakeHost::new(host, &agent.did);
+        with_handle(&config);
+        pass(&config, &h, &agent).await;
+        // Read while the room is off.
+        h.records
+            .borrow_mut()
+            .push(held("before", 1, STRANGER, "said before the notice"));
+        pass(&config, &h, &agent).await;
+        offer(&config, &host_did, Some(json!(true)), 1);
+        h.records
+            .borrow_mut()
+            .push(held("after", 2, STRANGER, "said after it was turned on"));
+        pass(&config, &h, &agent).await;
+        h.records
+            .borrow_mut()
+            .push(held("q", 3, OWNER, "@notes-helper-7f3k what did we say?"));
+        assert_eq!(pass(&config, &h, &agent).await, 1);
+        let text = last_line(&config);
+        assert!(text.contains("said after it was turned on"), "{text}");
+        assert!(!text.contains("said before the notice"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn turning_a_room_off_drops_its_window_and_the_next_mention_goes_alone() {
+        let (agent, host) = (party(), party());
+        let host_did = host.did.clone();
+        let (_dir, config) = offered_room(&host_did);
+        offer(&config, &host_did, Some(json!(true)), 1);
+        let h = FakeHost::new(host, &agent.did);
+        with_handle(&config);
+        pass(&config, &h, &agent).await;
+        h.records
+            .borrow_mut()
+            .push(held("hw", 1, STRANGER, "homework: essay due Friday"));
+        pass(&config, &h, &agent).await;
+        assert!(window_file(&config).contains("homework"), "kept while on");
+        offer(&config, &host_did, Some(json!(false)), 2);
+        assert!(
+            !window_file(&config).contains("homework"),
+            "dropped at once"
+        );
+        h.records.borrow_mut().push(held(
+            "q",
+            2,
+            OWNER,
+            "@notes-helper-7f3k what's due this week?",
+        ));
+        assert_eq!(pass(&config, &h, &agent).await, 1);
+        let text = last_line(&config);
+        assert!(
+            !text.contains("EARLIER MESSAGE") && !text.contains("homework"),
+            "{text}"
+        );
+        // Turned on again, the window starts empty: what was read before is not back.
+        offer(&config, &host_did, Some(json!(true)), 3);
+        h.records
+            .borrow_mut()
+            .push(held("q2", 3, OWNER, "@notes-helper-7f3k and now?"));
+        assert_eq!(pass(&config, &h, &agent).await, 1);
+        let text = last_line(&config);
+        assert!(text.contains("and now?"), "{text}");
+        assert!(!text.contains("homework"), "{text}");
     }
 
     #[test]

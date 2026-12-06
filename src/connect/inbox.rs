@@ -505,8 +505,9 @@ pub fn keep_room_mention(
     })
 }
 
-/// Whether `author` is a plain DID: `did:<method>:<id>`, the method lowercase letters and digits, the id not empty, no
-/// white space or control character anywhere, at most 256 bytes. Only such an author is named with an earlier post.
+/// Whether `author` is a plain DID: `did:<method>:<id>`, the method lowercase letters and digits, at most 256 bytes,
+/// and the id only the DID grammar's characters ([`plain_did_id`]). Only such an author is named with an earlier post.
+/// The rule bounds the characters, not the words: an id made of letters and hyphens is still named.
 pub fn well_formed_did(author: &str) -> bool {
     let Some(rest) = author.strip_prefix("did:") else {
         return false;
@@ -519,8 +520,29 @@ pub fn well_formed_did(author: &str) -> bool {
         && method
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        && !id.is_empty()
-        && !author.chars().any(|c| c.is_whitespace() || c.is_control())
+        && plain_did_id(id)
+}
+
+/// A DID's method-specific id as the DID grammar allows it: not empty, not ending in `:`, and only ASCII letters,
+/// digits, `.`, `-`, `_`, `:` and `%` followed by two hex digits. So no white space, control character, quote,
+/// bracket or parenthesis, and nothing outside ASCII.
+fn plain_did_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_hexdigit);
+                if !(hex(i + 1) && hex(i + 2)) {
+                    return false;
+                }
+                i += 3;
+            }
+            b if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':') => i += 1,
+            _ => return false,
+        }
+    }
+    !bytes.is_empty() && !id.ends_with(':')
 }
 
 /// The fixed words and fences that go before the owner's fenced mention when the room's earlier posts go with it (plan

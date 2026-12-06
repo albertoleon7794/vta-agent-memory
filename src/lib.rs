@@ -38,4 +38,6 @@ pub mod server;
 pub mod setup;
 pub mod slots;
 pub mod store;
+#[cfg(all(test, unix))]
+mod test_script;
 pub mod turn_memory;

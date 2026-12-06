@@ -151,7 +151,36 @@ fn fake_claude(dir: &std::path::Path) -> String {
     )
     .unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    warm(&claude);
     format!("{}:/usr/bin:/bin", bin.display())
+}
+
+/// Runs a script just written once, its output discarded, before a test relies on it. On Linux, a test running in
+/// parallel can fork while the write's file handle is open, and until its child execs, running the script fails with
+/// "Text file busy" (ETXTBSY); the handle refers to the file, not its name, so only waiting it out helps. On macOS, a
+/// new executable's first run is checked, which can outlast a test's own timing.
+#[cfg(unix)]
+fn warm(script: &std::path::Path) {
+    use std::process::{Command, Stdio};
+    let mut tries = 0;
+    loop {
+        match Command::new(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) => {
+                assert!(status.success(), "{} warm run: {status}", script.display());
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!("{}: {e}", script.display()),
+        }
+    }
 }
 
 const TOKEN: &str = "sk-ant-oat01-NEVER-PRINT-THIS-TOKEN";

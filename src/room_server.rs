@@ -998,12 +998,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_room_session_gets_a_cleared_environment_and_the_allowlist() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.json");
         let printer = dir.path().join("print-env");
-        std::fs::write(&printer, "#!/bin/sh\nexec /usr/bin/env\n").unwrap();
-        std::fs::set_permissions(&printer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_script::write_script(&printer, "#!/bin/sh\nexec /usr/bin/env\n", &[]);
         let host_env = vec![
             (
                 "PATH".to_string(),
@@ -1076,12 +1074,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_shown_command_run_through_a_shell_is_the_command_run() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.json");
         let printer = dir.path().join("print-env");
-        std::fs::write(&printer, "#!/bin/sh\nexec /usr/bin/env\n").unwrap();
-        std::fs::set_permissions(&printer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_script::write_script(&printer, "#!/bin/sh\nexec /usr/bin/env\n", &[]);
         let owner: Vec<(String, String)> = vec![
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
             ("HOME".into(), "/home/owner".into()),
@@ -1174,10 +1170,8 @@ mod tests {
 
     #[cfg(unix)]
     fn env_printer(dir: &std::path::Path) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let printer = dir.join("print-env");
-        std::fs::write(&printer, "#!/bin/sh\nexec /usr/bin/env\n").unwrap();
-        std::fs::set_permissions(&printer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_script::write_script(&printer, "#!/bin/sh\nexec /usr/bin/env\n", &[]);
         printer
     }
 
@@ -1462,12 +1456,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_name_that_is_not_an_identifier_is_neither_passed_nor_shown() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.json");
         let printer = dir.path().join("print-env");
-        std::fs::write(&printer, "#!/bin/sh\nexec /usr/bin/env\n").unwrap();
-        std::fs::set_permissions(&printer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_script::write_script(&printer, "#!/bin/sh\nexec /usr/bin/env\n", &[]);
         let marker = dir.path().join("RAN");
         let name = format!("LC_X$(touch {})", marker.display());
         let host: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![

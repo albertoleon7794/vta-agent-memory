@@ -691,7 +691,7 @@ impl MemoryMcp {
     }
 
     /// The memory the owner chose as the default in Keyring's settings (`defaultMemory`), if one was sent.
-    fn preferred_default(&self) -> Option<String> {
+    pub(crate) fn preferred_default(&self) -> Option<String> {
         let side = self.connect.as_ref()?;
         crate::connect::settings::Settings::load(&crate::connect::settings::path_beside(
             &side.config_path,
@@ -739,7 +739,7 @@ impl MemoryMcp {
     /// What reading the offered rooms from their hosts needs (D53): a host port, and `K_a`'s key and DID from the
     /// session store, read on each call so a key the VTA rotated is used at once. `None` for an agent that is not
     /// paired or was offered no room; `Some(Err)` when one of them is missing, which each offered room reports.
-    async fn offered_room_parts(
+    pub(crate) async fn offered_room_parts(
         &self,
     ) -> Option<Result<(crate::connect::room_write::NetworkHost, HolderKey, String), String>> {
         let side = self.connect.as_ref()?;

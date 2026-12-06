@@ -1427,6 +1427,11 @@ async fn daemon(
         memory_socket = Some(tokio::spawn(vta_agent_memory::turn_memory::serve_socket(
             listener,
             lazy.clone(),
+            // The daemon is paired (checked above): the turn's memory server is a paired agent's, as in `serve`.
+            Some(Arc::new(vta_agent_memory::server::ConnectSide {
+                config_path: config_path.to_path_buf(),
+                outbox: outbox.clone(),
+            })),
         )));
         turn_env.push((
             vta_agent_memory::room_server::ROLE_ENV.to_string(),

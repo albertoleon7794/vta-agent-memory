@@ -57,17 +57,31 @@ pub fn introduction_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("connect-introduction.json")
 }
 
-/// What identifies the pairing `serve` is running on: the config and the granter and introduction files beside it, as
-/// their bytes. A new pairing rewrites them, so a changed value means the running owner is for a pairing that is gone.
-/// A file that is not there counts as empty. The config's `boundContexts` is left out: the memories a paired agent
-/// reads move with its grant on the same pairing ([`crate::bound`]), and that is not a new pairing.
+/// What identifies the pairing `serve` is running on: the config and the granter file as their bytes, and the chat
+/// identity the introduction names. A new pairing rewrites the first two, and a re-pair to another chat identity
+/// changes the third, so a changed value means the running owner is for a pairing that is gone. A file that is not
+/// there counts as empty. The config's `boundContexts` is left out: the memories a paired agent reads move with its
+/// grant on the same pairing ([`crate::bound`]), and that is not a new pairing.
+///
+/// The introduction counts by its `chatDid` only, not its bytes: the running owner writes that file itself whenever
+/// Keyring introduces itself again, and a byte compare made every such re-introduction look like a new pairing, which
+/// tore the session down and reset the store under memory calls in flight.
 pub fn pairing_fingerprint(config_path: &Path) -> Vec<u8> {
     let mut out = config_without_bound(config_path);
     out.push(0);
-    for path in [granter_path(config_path), introduction_path(config_path)] {
-        out.extend(std::fs::read(&path).unwrap_or_default());
-        out.push(0);
-    }
+    out.extend(std::fs::read(granter_path(config_path)).unwrap_or_default());
+    out.push(0);
+    let chat_did = std::fs::read(introduction_path(config_path))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("chatDid")
+                .and_then(|d| d.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    out.extend(chat_did.into_bytes());
+    out.push(0);
     out
 }
 
@@ -1482,5 +1496,25 @@ mod pairing_fingerprint_tests {
         );
         std::fs::write(granter_path(&cfg), "{}").unwrap();
         assert_ne!(first, pairing_fingerprint(&cfg));
+    }
+
+    #[test]
+    fn keyring_introducing_itself_again_is_not_a_new_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        std::fs::write(
+            introduction_path(&cfg),
+            "{\"chatDid\":\"did:example:a\",\"issuedAt\":\"2026-12-05T00:00:00Z\"}",
+        )
+        .unwrap();
+        let before = pairing_fingerprint(&cfg);
+        // The owner rewrites the file for the same chat identity: same pairing.
+        std::fs::write(
+            introduction_path(&cfg),
+            "{\"chatDid\":\"did:example:a\",\"issuedAt\":\"2026-12-06T00:00:00Z\"}",
+        )
+        .unwrap();
+        assert_eq!(before, pairing_fingerprint(&cfg));
     }
 }

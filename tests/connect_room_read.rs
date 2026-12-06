@@ -2306,6 +2306,96 @@ mod recent_with_the_mention {
         assert!(!text.contains("homework"), "{text}");
     }
 
+    /// A configuration whose room is on, with a post in its window.
+    async fn a_window_kept(agent: &Party, host: Party) -> (tempfile::TempDir, PathBuf, FakeHost) {
+        let host_did = host.did.clone();
+        let (dir, config) = offered_room(&host_did);
+        offer(&config, &host_did, Some(json!(true)), 1);
+        let h = FakeHost::new(host, &agent.did);
+        with_handle(&config);
+        pass(&config, &h, agent).await;
+        h.records
+            .borrow_mut()
+            .push(held("hw", 1, STRANGER, "homework: essay due Friday"));
+        pass(&config, &h, agent).await;
+        assert!(window_file(&config).contains("homework"), "kept while on");
+        (dir, config, h)
+    }
+
+    #[tokio::test]
+    async fn a_re_pair_deletes_the_windows() {
+        let agent = party();
+        let (_dir, config, _h) = a_window_kept(&agent, party()).await;
+        vta_agent_memory::connect::owner::start_after_pairing(&config, now(), None).unwrap();
+        assert!(!room_recent::path_beside(&config).exists());
+    }
+
+    #[tokio::test]
+    async fn another_pairings_introduction_drops_the_windows_at_the_next_pass() {
+        let agent = party();
+        let (_dir, config, h) = a_window_kept(&agent, party()).await;
+        // Control: a pass under the same pairing keeps the window.
+        pass(&config, &h, &agent).await;
+        assert!(window_file(&config).contains("homework"));
+        introduce(
+            &config,
+            "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBJ1Az8cn4vkQWjvq",
+            "urn:uuid:00000000-0000-4000-8000-000000000302",
+        );
+        pass(&config, &h, &agent).await;
+        assert!(!room_recent::path_beside(&config).exists());
+    }
+
+    #[tokio::test]
+    async fn a_lost_or_unreadable_registry_drops_the_windows_at_the_next_pass() {
+        for lose in ["deleted", "unreadable"] {
+            let agent = party();
+            let (_dir, config, h) = a_window_kept(&agent, party()).await;
+            let registry = vta_agent_memory::connect::room_offer::registry_path(&config);
+            match lose {
+                "deleted" => std::fs::remove_file(&registry).unwrap(),
+                _ => std::fs::write(&registry, "{ not a registry").unwrap(),
+            }
+            pass(&config, &h, &agent).await;
+            assert!(!room_recent::path_beside(&config).exists(), "{lose}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_drops_the_window() {
+        let agent = party();
+        let (_dir, config, _h) = a_window_kept(&agent, party()).await;
+        vta_agent_memory::connect::room_offer::withdraw(
+            &config,
+            json!({ "roomId": ROOM }).as_object().unwrap(),
+            CHAT,
+            now() + chrono::Duration::seconds(10),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!room_recent::path_beside(&config).exists());
+    }
+
+    #[test]
+    fn the_fixed_words_around_an_earlier_post_stay_within_their_bound() {
+        let at = "2026-12-05T09:00:00Z";
+        let post = |key: &str| Recent {
+            key: key.into(),
+            version: 1,
+            author: STRANGER.into(),
+            at: Some(at.into()),
+            text: "x".into(),
+        };
+        let one = room_mention_text(OWNER, &[post("a")], "m").len();
+        let two = room_mention_text(OWNER, &[post("a"), post("b")], "m").len();
+        // What one more post adds, less its text, its author and its time.
+        let fixed = two - one - 1 - STRANGER.len() - at.len();
+        eprintln!("fixed words around one earlier post: {fixed} bytes");
+        assert!(fixed <= room_recent::MAX_FENCE_BYTES_PER_POST, "{fixed}");
+        // Control: the bound is not loose by an order of magnitude.
+        assert!(fixed * 4 > room_recent::MAX_FENCE_BYTES_PER_POST, "{fixed}");
+    }
+
     #[test]
     fn with_no_earlier_message_the_line_is_the_mention_alone() {
         let text = room_mention_text(OWNER, &[], "@notes-helper-7f3k hello");

@@ -25,8 +25,16 @@
 //! record leaves the window; an edited one replaces itself by key. Reactions and members' name records are not
 //! messages and are not kept.
 //!
+//! **What a window holds.** The posts the reader read in the room: the owner's and other members' posts, other members'
+//! mentions of the agent among them. Never the agent's own replies (the reader does not ask for the bodies of the
+//! agent's own records, [`super::room_read`]), reactions, members' name records or Keyring's notices.
+//!
 //! **File:** `connect-room-recent.json`, owner-only, beside the configuration, per room with the `chatDid` that offered
-//! it: a room offered again under another pairing starts empty.
+//! it: a room offered again under another pairing starts empty. **A room dropped in any way drops its window**: a
+//! withdrawal or an offer that turns it off ([`super::room_offer`]), a re-pair (which deletes the file,
+//! [`super::owner::start_after_pairing`]), and anything else that takes a room out of the current pairing's registry
+//! (another pairing's introduction, a lost or unreadable registry): each pass of the room reader first keeps only the
+//! windows of rooms that are offered and on now ([`keep_only`]). The file is deleted when no window is left.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -45,8 +53,14 @@ pub const NOTICE_KIND: &str = "agentRecentPosts";
 pub const MAX_RECENT: usize = 20;
 /// The most characters (Unicode scalar values) of one record's text kept.
 pub const MAX_TEXT_CHARS: usize = 1000;
-/// The most bytes of text handed with one mention, the oldest records dropped first.
+/// The most bytes of the posts' own text handed with one mention, the oldest records dropped first. The fixed words
+/// around each post are not counted here: see [`MAX_FENCE_BYTES_PER_POST`].
 pub const MAX_BLOCK_BYTES: usize = 12 * 1024;
+/// The most bytes the fixed words around one earlier post add besides its author's DID and its time
+/// ([`super::inbox::room_mention_text`]: the fence's preamble, its two delimiters and the "From …" line). Not counted in
+/// [`MAX_BLOCK_BYTES`], so one mention carries at most `MAX_BLOCK_BYTES` of posts plus, for each of at most
+/// [`MAX_RECENT`] posts, this and its author and time, plus the block's two fixed lines. A test holds the fence to it.
+pub const MAX_FENCE_BYTES_PER_POST: usize = 1024;
 
 pub fn path_beside(config_path: &Path) -> PathBuf {
     config_path.with_file_name("connect-room-recent.json")
@@ -201,11 +215,48 @@ pub fn forget(config_path: &Path, room_id: &str) -> anyhow::Result<()> {
     if windows.rooms.remove(room_id).is_none() {
         return Ok(());
     }
+    save(config_path, windows)
+}
+
+/// Keep only the windows of `rooms` (the current pairing's offered rooms) that are on, under the pairing that offered
+/// them; every other window is dropped, and the file with it when none is left. A file that cannot be read is deleted:
+/// it holds nothing this can use, and other members' posts must not stay behind.
+pub fn keep_only(config_path: &Path, rooms: &[OfferedRoom]) -> anyhow::Result<()> {
+    let path = path_beside(config_path);
+    if !path.exists() {
+        return Ok(());
+    }
+    let Some(mut windows) = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Windows>(&raw).ok())
+    else {
+        std::fs::remove_file(&path)?;
+        return Ok(());
+    };
+    let before = windows.rooms.len();
+    windows.rooms.retain(|room_id, window| {
+        rooms
+            .iter()
+            .any(|r| r.recent_posts && &r.room_id == room_id && r.offered_by == window.offered_by)
+    });
+    if windows.rooms.len() == before && before > 0 {
+        return Ok(());
+    }
+    save(config_path, windows)
+}
+
+/// Write `windows`, or delete the file when it holds none.
+fn save(config_path: &Path, mut windows: Windows) -> anyhow::Result<()> {
+    let path = path_beside(config_path);
+    if windows.rooms.is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
     windows.version = 1;
-    crate::config::write_owner_only(
-        &path_beside(config_path),
-        &serde_json::to_string_pretty(&windows)?,
-    )
+    crate::config::write_owner_only(&path, &serde_json::to_string_pretty(&windows)?)
 }
 
 #[cfg(test)]
@@ -418,5 +469,63 @@ mod tests {
                 .unwrap()
                 .contains("homework")
         );
+    }
+
+    #[test]
+    fn keep_only_keeps_the_windows_of_rooms_offered_and_on_and_deletes_the_file_when_none_is_left()
+    {
+        let (_d, config) = folder();
+        let none = BTreeMap::new();
+        let other_room = OfferedRoom {
+            room_id: "did:webvh:QmOther:rooms.example".into(),
+            ..on()
+        };
+        remember(&config, &on(), &[rec("a", 1, "did:x", "kept")], &none).unwrap();
+        remember(&config, &other_room, &[rec("b", 1, "did:x", "gone")], &none).unwrap();
+        // Control: the room offered and on keeps its window; the room no longer offered loses its own.
+        keep_only(&config, &[on()]).unwrap();
+        assert_eq!(earlier(&config, &on(), 10).len(), 1);
+        assert!(earlier(&config, &other_room, 10).is_empty());
+        let raw = std::fs::read_to_string(path_beside(&config)).unwrap();
+        assert!(raw.contains("kept") && !raw.contains("gone"), "{raw}");
+        // Offered but off, or offered by another pairing: dropped, and with nothing left the file goes.
+        keep_only(
+            &config,
+            &[OfferedRoom {
+                offered_by: "did:key:z6MkOther".into(),
+                ..on()
+            }],
+        )
+        .unwrap();
+        assert!(!path_beside(&config).exists());
+        remember(&config, &on(), &[rec("a", 1, "did:x", "kept")], &none).unwrap();
+        keep_only(&config, &[room(false)]).unwrap();
+        assert!(!path_beside(&config).exists());
+        // No room at all (a lost registry): dropped too.
+        remember(&config, &on(), &[rec("a", 1, "did:x", "kept")], &none).unwrap();
+        keep_only(&config, &[]).unwrap();
+        assert!(!path_beside(&config).exists());
+        // A file that cannot be read is deleted, not kept.
+        std::fs::write(path_beside(&config), "not json, but someone's words").unwrap();
+        keep_only(&config, &[on()]).unwrap();
+        assert!(!path_beside(&config).exists());
+        // With no file, nothing is written.
+        keep_only(&config, &[on()]).unwrap();
+        assert!(!path_beside(&config).exists());
+    }
+
+    #[test]
+    fn forgetting_the_last_window_deletes_the_file() {
+        let (_d, config) = folder();
+        remember(
+            &config,
+            &on(),
+            &[rec("a", 1, "did:x", "hi")],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(path_beside(&config).exists());
+        forget(&config, ROOM).unwrap();
+        assert!(!path_beside(&config).exists());
     }
 }

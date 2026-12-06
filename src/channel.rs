@@ -81,6 +81,39 @@ pub fn event_view(event: &Event) -> Value {
     view
 }
 
+/// [`event_view`] of a line of the room inbox `paths`: for the owner's mention, the room's earlier posts go before it
+/// (plan D69), composed **now**, when the line is shown, from the room's window
+/// ([`crate::connect::room_recent::earlier_in`]): only while the room is on in the registry at this moment, so a
+/// mention queued before the room was turned off is shown alone. The line itself holds the mention alone, so no other
+/// member's words are kept in the inbox.
+pub fn room_event_view(paths: &Paths, event: &Event) -> Value {
+    let mut view = event_view(event);
+    if event.kind != crate::connect::inbox::ROOM_MENTION {
+        return view;
+    }
+    let (Some(text), Some(payload)) = (&event.text, &event.payload) else {
+        return view;
+    };
+    let (Some(room_id), Some(offered_by), Some(version)) = (
+        payload.get("roomId").and_then(Value::as_str),
+        payload.get("offeredBy").and_then(Value::as_str),
+        payload.get("version").and_then(Value::as_u64),
+    ) else {
+        return view;
+    };
+    // Every connect file sits beside the configuration (`with_file_name`), so the room inbox's own path names them.
+    let earlier =
+        crate::connect::room_recent::earlier_in(&paths.inbox, room_id, offered_by, version);
+    if !earlier.is_empty() {
+        view["content"] = json!(format!(
+            "{}{}",
+            crate::connect::inbox::earlier_block(&event.issuer, &earlier),
+            text
+        ));
+    }
+    view
+}
+
 /// One inbox line as a channel notification: [`event_view`]'s `content`, and its identifiers in `meta`.
 pub fn notification_for(event: &Event) -> CustomNotification {
     let view = event_view(event);
@@ -126,7 +159,7 @@ pub fn peek_pending_views_after(
             .iter()
             .filter(|e| e.seq > after)
             .filter(|e| crate::connect::inbox::room_line_shown(e, &paths.settings))
-            .map(event_view)
+            .map(|e| room_event_view(paths, e))
             .collect(),
         last,
     ))

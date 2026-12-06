@@ -169,10 +169,13 @@ pub fn start_after_pairing(
         // The agent's name records and the pair they carry (RM6).
         super::profile::delegation_path(config_path),
         super::profile::state_path(config_path),
-        // The rooms' recent posts (plan D69): other members' words, never kept past the pairing.
-        super::room_recent::path_beside(config_path),
     ] {
         std::fs::remove_file(path).ok();
+    }
+    // The rooms' recent posts (plan D69): other members' words, never kept past the pairing. Under the window file's
+    // lock, so a write already under way cannot put the last pairing's window back.
+    if let Err(e) = super::room_recent::delete_all(config_path) {
+        tracing::warn!(error = %e, "the rooms' recent messages could not be deleted at the re-pair");
     }
     super::seen::SeenIds::ensure(
         &super::seen::path_beside(config_path),

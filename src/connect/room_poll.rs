@@ -20,7 +20,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use vta_sdk::trust_task_sign::HolderKey;
 
-use super::inbox::{Paths, keep_room_mention_with};
+use super::inbox::{Paths, keep_room_mention};
 use super::room_events::{Reader, RoomEvent, on_record};
 use super::room_read::{self, ReadRefusal, ReadVta, commit, poll};
 use super::room_write::HostPort;
@@ -141,7 +141,7 @@ pub async fn poll_rooms_once(
             }
         };
         // The room's recent window (plan D69), only where the owner turned it on: everything this pass read, so an
-        // owner's mention goes to the session with the conversation it was written in.
+        // owner's mention is shown with the conversation it was written in (added when the line is shown).
         if let Err(e) =
             super::room_recent::remember(config_path, &room, &polled.records, &polled.times)
         {
@@ -180,8 +180,9 @@ pub async fn poll_rooms_once(
                 RoomEvent::OwnerMention {
                     key, version, text, ..
                 } => {
-                    let earlier = super::room_recent::earlier(config_path, &room, version);
-                    match keep_room_mention_with(
+                    // The mention alone: the room's earlier posts are added when the line is shown, and only if the
+                    // room is still on then (plan D69, `channel::room_event_view`).
+                    match keep_room_mention(
                         config_path,
                         &room.room_id,
                         &key,
@@ -189,7 +190,6 @@ pub async fn poll_rooms_once(
                         &introduction.owner_persona_did,
                         &room.offered_by,
                         &text,
-                        &earlier,
                         now,
                     ) {
                         Ok(Some(line)) => pass.kept.push(line.seq),

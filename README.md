@@ -432,7 +432,8 @@ in the 12 KiB: they add at most 1 KiB per post besides the author's DID and the 
 members', other members' mentions of the agent among them; the agent's own earlier replies are not included, and
 neither are reactions, members' name records or Keyring's notices. So in that room **every member's recent posts go to
 your model provider with each of your mentions**, whatever "Answers other people" says; that setting decides only
-whether the agent acts on another member's mention. The window holds only posts read after you turned it on (the
+whether the agent acts on another member's mention. The earlier posts are added when the agent is shown your mention, not when it is queued, so a mention
+waiting when you turn the room off is answered alone. The window holds only posts read after you turned it on (the
 room's earlier history is never read back) and is kept owner-only in `connect-room-recent.json` beside the
 configuration. It is dropped whenever the room is: when you turn it off or withdraw the room, when you pair again, and
 when the room is no longer offered for any other reason (the next pass of the room reader drops it); the file goes

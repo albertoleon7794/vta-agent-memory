@@ -146,11 +146,15 @@ pub fn bind(config_path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
 /// The server for one turn's connection: the same wiring as the plugin's own `serve` for a paired agent. With `side`
 /// (the daemon's configuration path and outbox) the paired tools work (`suggest_note`, `inbox`, `reply`), recall
 /// reads the rooms Keyring offered, and the memory Keyring chose as the default is used. No channel is declared: the
-/// turn's host does not take channel events, so `inbox` lists them. Without it the agent is unpaired.
+/// turn's host takes no channel events, and `reply` and `inbox` are hidden: the daemon sends the turn's answer and
+/// reads the inbox itself. Without it the agent is unpaired.
 pub fn memory_server(lazy: Arc<LazyStore>, side: Option<Arc<ConnectSide>>) -> MemoryMcp {
     let mcp = MemoryMcp::new(lazy);
     match side {
-        Some(side) => mcp.with_connect(side).without_channel(),
+        Some(side) => mcp
+            .with_connect(side)
+            .without_channel()
+            .without_chat_tools(),
         None => mcp,
     }
 }
@@ -436,5 +440,78 @@ mod tests {
         let unpaired = memory_server(lazy, None);
         assert!(unpaired.offered_room_parts().await.is_none());
         assert_eq!(unpaired.preferred_default(), None);
+    }
+
+    /// The tool names a memory socket lists.
+    #[cfg(unix)]
+    async fn tools_over_socket(sock: &Path) -> Vec<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let c = tokio::net::UnixStream::connect(sock).await.unwrap();
+        let (r, mut w) = c.into_split();
+        let mut lines = tokio::io::BufReader::new(r).lines();
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+        let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        for m in [init, ready, list] {
+            w.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+        }
+        loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .expect("the server answers")
+                .unwrap()
+                .expect("the connection stays open");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == 2 {
+                return v["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["name"].as_str().unwrap().to_string())
+                    .collect();
+            }
+        }
+    }
+
+    /// A paired daemon's turn lists `suggest_note` but not `reply` or `inbox` (the daemon sends the answer and reads
+    /// the inbox itself); the plugin's own `serve` still lists all three.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_turn_hides_reply_and_inbox_but_serve_lists_them() {
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("config.json");
+        let lazy = Arc::new(LazyStore::new(&config));
+        let side = Arc::new(ConnectSide {
+            config_path: config.clone(),
+            outbox: Arc::new(std::sync::Mutex::new(
+                crate::connect::mediator::Outbox::new(),
+            )),
+        });
+        let sock = d.path().join("t.sock");
+        let task = tokio::spawn(serve_socket(
+            tokio::net::UnixListener::bind(&sock).unwrap(),
+            lazy.clone(),
+            Some(side.clone()),
+        ));
+        let turn = tools_over_socket(&sock).await;
+        task.abort();
+        assert!(turn.iter().any(|t| t == "suggest_note"), "{turn:?}");
+        assert!(turn.iter().any(|t| t == "memory_recall"), "{turn:?}");
+        assert!(
+            !turn.iter().any(|t| t == "reply" || t == "inbox"),
+            "{turn:?}"
+        );
+
+        // `serve`'s wiring: the paired side without the hiding.
+        let serve = MemoryMcp::new(lazy).with_connect(side).without_channel();
+        let names: Vec<String> = serve
+            .routes()
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        for t in ["suggest_note", "reply", "inbox"] {
+            assert!(names.iter().any(|n| n == t), "{t} missing: {names:?}");
+        }
     }
 }

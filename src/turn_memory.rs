@@ -19,6 +19,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::lazy::LazyStore;
+use crate::server::{ConnectSide, MemoryMcp};
 
 /// The memory server's name in the turn's MCP configuration: the plugin's own, so the tools keep their
 /// `mcp__vta-memory__*` names.
@@ -142,19 +143,39 @@ pub fn bind(config_path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
     Ok(listener)
 }
 
+/// The server for one turn's connection: the same wiring as the plugin's own `serve` for a paired agent. With `side`
+/// (the daemon's configuration path and outbox) the paired tools work (`suggest_note`, `inbox`, `reply`), recall
+/// reads the rooms Keyring offered, and the memory Keyring chose as the default is used. No channel is declared: the
+/// turn's host takes no channel events, and `reply` and `inbox` are hidden: the daemon sends the turn's answer and
+/// reads the inbox itself. Without it the agent is unpaired.
+pub fn memory_server(lazy: Arc<LazyStore>, side: Option<Arc<ConnectSide>>) -> MemoryMcp {
+    let mcp = MemoryMcp::new(lazy);
+    match side {
+        Some(side) => mcp
+            .with_connect(side)
+            .without_channel()
+            .without_chat_tools(),
+        None => mcp,
+    }
+}
+
 /// Serve the memory tools on `listener`, each connection its own MCP session over the one `lazy` store, until the
-/// task is aborted.
+/// task is aborted. `side` is the paired daemon's [`ConnectSide`], see [`memory_server`].
 #[cfg(unix)]
-pub async fn serve_socket(listener: tokio::net::UnixListener, lazy: Arc<LazyStore>) {
+pub async fn serve_socket(
+    listener: tokio::net::UnixListener,
+    lazy: Arc<LazyStore>,
+    side: Option<Arc<ConnectSide>>,
+) {
     use rmcp::ServiceExt;
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
-        let lazy = lazy.clone();
+        let mcp = memory_server(lazy.clone(), side.clone());
         tokio::spawn(async move {
             let (r, w) = stream.into_split();
-            match crate::server::MemoryMcp::new(lazy).serve((r, w)).await {
+            match mcp.serve((r, w)).await {
                 Ok(service) => {
                     let _ = service.waiting().await;
                 }
@@ -295,7 +316,7 @@ mod tests {
         let sock = d.path().join("m.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let lazy = Arc::new(LazyStore::new("/nonexistent/config.toml"));
-        let task = tokio::spawn(serve_socket(listener, lazy));
+        let task = tokio::spawn(serve_socket(listener, lazy, None));
 
         // The probe: connect, send nothing, close.
         drop(tokio::net::UnixStream::connect(&sock).await.unwrap());
@@ -318,5 +339,179 @@ mod tests {
         task.abort();
         let out = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert!(!out.contains("WARN"), "a warning was logged: {out}");
+    }
+
+    /// Call `suggest_note` on a turn's memory socket and return the text it answers with.
+    #[cfg(unix)]
+    async fn suggest_over_socket(sock: &Path) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let c = tokio::net::UnixStream::connect(sock).await.unwrap();
+        let (r, mut w) = c.into_split();
+        let mut lines = tokio::io::BufReader::new(r).lines();
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+        let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"suggest_note","arguments":{"text":"I run on Fridays"}}}"#;
+        for m in [init, ready, call] {
+            w.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+        }
+        loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .expect("the server answers")
+                .unwrap()
+                .expect("the connection stays open");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == 2 {
+                return v["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+            }
+        }
+    }
+
+    /// A daemon given its paired side serves `suggest_note` as a paired agent (it gets as far as asking for Keyring's
+    /// introduction, which this config lacks); an unpaired one is still refused with "not paired".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_paired_daemon_turn_is_a_paired_agent_and_an_unpaired_one_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("config.json");
+        let lazy = Arc::new(LazyStore::new(&config));
+        let side = Arc::new(ConnectSide {
+            config_path: config.clone(),
+            outbox: Arc::new(std::sync::Mutex::new(
+                crate::connect::mediator::Outbox::new(),
+            )),
+        });
+        for (name, side) in [("paired.sock", Some(side)), ("unpaired.sock", None)] {
+            let sock = d.path().join(name);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let task = tokio::spawn(serve_socket(listener, lazy.clone(), side.clone()));
+            let said = suggest_over_socket(&sock).await;
+            task.abort();
+            if side.is_some() {
+                assert!(said.contains("has not introduced"), "{said}");
+                assert!(!said.contains("not paired"), "{said}");
+            } else {
+                assert!(said.contains("not paired with a Keyring app"), "{said}");
+            }
+        }
+    }
+
+    /// The daemon-turn server of a paired agent has the paired side's other effects too: the rooms Keyring offered
+    /// are read, and the memory Keyring chose as the default is the one used. Unpaired, neither applies.
+    #[tokio::test]
+    async fn a_paired_daemon_turn_reads_offered_rooms_and_the_chosen_default() {
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("config.json");
+        let chat = "did:key:z6MkChat";
+        std::fs::write(
+            crate::connect::owner::introduction_path(&config),
+            json!({"id":"i1","issuedAt":"2026-12-06T00:00:00Z","chatDid":chat,
+                   "ownerPersonaDid":"did:key:z6MkOwner","mediatorDid":"did:key:z6MkMed",
+                   "vtaDid":"did:key:z6MkVta"})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            crate::connect::room_offer::registry_path(&config),
+            json!({"version":1,"rooms":{"r1":{"roomId":"r1","hostDid":"did:key:z6MkHost",
+                   "tier":"open","issuedAt":"2026-12-06T00:00:00Z","offerId":"o1","offeredBy":chat}},
+                   "withdrawn":{}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("connect-settings.json"),
+            json!({"answersOthers":false,"locale":"en","defaultMemory":"mem-2"}).to_string(),
+        )
+        .unwrap();
+        let lazy = Arc::new(LazyStore::new(&config));
+        let side = Arc::new(ConnectSide {
+            config_path: config.clone(),
+            outbox: Arc::new(std::sync::Mutex::new(
+                crate::connect::mediator::Outbox::new(),
+            )),
+        });
+        let paired = memory_server(lazy.clone(), Some(side));
+        assert!(paired.offered_room_parts().await.is_some());
+        assert_eq!(paired.preferred_default().as_deref(), Some("mem-2"));
+        let unpaired = memory_server(lazy, None);
+        assert!(unpaired.offered_room_parts().await.is_none());
+        assert_eq!(unpaired.preferred_default(), None);
+    }
+
+    /// The tool names a memory socket lists.
+    #[cfg(unix)]
+    async fn tools_over_socket(sock: &Path) -> Vec<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let c = tokio::net::UnixStream::connect(sock).await.unwrap();
+        let (r, mut w) = c.into_split();
+        let mut lines = tokio::io::BufReader::new(r).lines();
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+        let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        for m in [init, ready, list] {
+            w.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+        }
+        loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .expect("the server answers")
+                .unwrap()
+                .expect("the connection stays open");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == 2 {
+                return v["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["name"].as_str().unwrap().to_string())
+                    .collect();
+            }
+        }
+    }
+
+    /// A paired daemon's turn lists `suggest_note` but not `reply` or `inbox` (the daemon sends the answer and reads
+    /// the inbox itself); the plugin's own `serve` still lists all three.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_turn_hides_reply_and_inbox_but_serve_lists_them() {
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("config.json");
+        let lazy = Arc::new(LazyStore::new(&config));
+        let side = Arc::new(ConnectSide {
+            config_path: config.clone(),
+            outbox: Arc::new(std::sync::Mutex::new(
+                crate::connect::mediator::Outbox::new(),
+            )),
+        });
+        let sock = d.path().join("t.sock");
+        let task = tokio::spawn(serve_socket(
+            tokio::net::UnixListener::bind(&sock).unwrap(),
+            lazy.clone(),
+            Some(side.clone()),
+        ));
+        let turn = tools_over_socket(&sock).await;
+        task.abort();
+        assert!(turn.iter().any(|t| t == "suggest_note"), "{turn:?}");
+        assert!(turn.iter().any(|t| t == "memory_recall"), "{turn:?}");
+        assert!(
+            !turn.iter().any(|t| t == "reply" || t == "inbox"),
+            "{turn:?}"
+        );
+
+        // `serve`'s wiring: the paired side without the hiding.
+        let serve = MemoryMcp::new(lazy).with_connect(side).without_channel();
+        let names: Vec<String> = serve
+            .routes()
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        for t in ["suggest_note", "reply", "inbox"] {
+            assert!(names.iter().any(|n| n == t), "{t} missing: {names:?}");
+        }
     }
 }

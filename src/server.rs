@@ -311,6 +311,9 @@ pub struct MemoryMcp {
     /// Whether a paired agent's events are pushed as channel events (the Claude Code front-end), or only listed by
     /// `inbox` for a host that polls it (any other MCP host, plan §3.18).
     channel: bool,
+    /// Whether `reply` and `inbox` are offered. Off for a daemon's turn, whose own answer the daemon sends and whose
+    /// inbox the daemon reads: the model calling them would send a second message or take a line from the daemon.
+    chat_tools: bool,
     /// The HCP Context Client behind `context_query` (feature `hcp`; never in the room session).
     #[cfg(feature = "hcp")]
     hcp: Option<Arc<dyn crate::connect::hcp::plugin::ContextQuery>>,
@@ -421,6 +424,7 @@ impl MemoryMcp {
             slot_names: Arc::new(SlotNames::default()),
             connect: None,
             channel: true,
+            chat_tools: true,
             #[cfg(feature = "hcp")]
             hcp: None,
         }
@@ -438,6 +442,23 @@ impl MemoryMcp {
     pub fn without_channel(mut self) -> Self {
         self.channel = false;
         self
+    }
+
+    /// Hide `reply` and `inbox` from the model (a daemon's turn): the paired side stays for `suggest_note`, the
+    /// offered rooms and the chosen default memory.
+    pub fn without_chat_tools(mut self) -> Self {
+        self.chat_tools = false;
+        self
+    }
+
+    /// The tools this server lists and answers: all of them, less `reply` and `inbox` when they are hidden.
+    pub(crate) fn routes(&self) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
+        let mut router = Self::full_tool_router();
+        if !self.chat_tools {
+            router.remove_route("reply");
+            router.remove_route("inbox");
+        }
+        router
     }
 
     /// Whether this server pushes a paired agent's events as channel events.
@@ -691,7 +712,7 @@ impl MemoryMcp {
     }
 
     /// The memory the owner chose as the default in Keyring's settings (`defaultMemory`), if one was sent.
-    fn preferred_default(&self) -> Option<String> {
+    pub(crate) fn preferred_default(&self) -> Option<String> {
         let side = self.connect.as_ref()?;
         crate::connect::settings::Settings::load(&crate::connect::settings::path_beside(
             &side.config_path,
@@ -739,7 +760,7 @@ impl MemoryMcp {
     /// What reading the offered rooms from their hosts needs (D53): a host port, and `K_a`'s key and DID from the
     /// session store, read on each call so a key the VTA rotated is used at once. `None` for an agent that is not
     /// paired or was offered no room; `Some(Err)` when one of them is missing, which each offered room reports.
-    async fn offered_room_parts(
+    pub(crate) async fn offered_room_parts(
         &self,
     ) -> Option<Result<(crate::connect::room_write::NetworkHost, HolderKey, String), String>> {
         let side = self.connect.as_ref()?;
@@ -1338,7 +1359,7 @@ impl MemoryMcp {
     }
 }
 
-#[tool_handler(router = Self::full_tool_router())]
+#[tool_handler(router = self.routes())]
 impl ServerHandler for MemoryMcp {
     fn get_info(&self) -> ServerConfig {
         // `Implementation` / `InitializeResult` are `#[non_exhaustive]`, so

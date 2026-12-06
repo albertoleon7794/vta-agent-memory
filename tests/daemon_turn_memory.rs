@@ -22,6 +22,7 @@ async fn the_bridge_reaches_the_daemons_memory_tools_and_opens_no_session_of_its
     let server = tokio::spawn(turn_memory::serve_socket(
         listener,
         Arc::new(LazyStore::new(&config)),
+        None,
     ));
 
     let (config2,) = (config.clone(),);

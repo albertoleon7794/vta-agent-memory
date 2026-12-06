@@ -58,6 +58,9 @@ pub const TAKEN: [&str; 6] = [
 /// The inbox's files, beside the configuration.
 #[derive(Debug, Clone)]
 pub struct Paths {
+    /// The configuration these files sit beside, for the other connect files beside it (the room registry, a room's
+    /// recent window).
+    pub config: PathBuf,
     pub inbox: PathBuf,
     pub cursor: PathBuf,
     pub seen: PathBuf,
@@ -67,6 +70,7 @@ pub struct Paths {
 impl Paths {
     pub fn beside(config_path: &Path) -> Self {
         Self {
+            config: config_path.to_path_buf(),
             inbox: config_path.with_file_name("connect-inbox.jsonl"),
             cursor: config_path.with_file_name("connect-inbox.cursor"),
             seen: super::seen::path_beside(config_path),
@@ -78,6 +82,7 @@ impl Paths {
     /// `settings` are the chat's, which nothing here writes through these paths.
     pub fn room_beside(config_path: &Path) -> Self {
         Self {
+            config: config_path.to_path_buf(),
             inbox: config_path.with_file_name("connect-room-inbox.jsonl"),
             cursor: config_path.with_file_name("connect-room-inbox.cursor"),
             seen: super::seen::path_beside(config_path),

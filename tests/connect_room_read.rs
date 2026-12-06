@@ -2444,6 +2444,63 @@ mod recent_with_the_mention {
     }
 
     #[tokio::test]
+    async fn the_room_sessions_channel_push_carries_the_earlier_posts_while_the_room_is_on() {
+        for turn_off in [false, true] {
+            let agent = party();
+            let host = party();
+            let host_did = host.did.clone();
+            let (_dir, config, h) = a_window_kept(&agent, host).await;
+            h.records.borrow_mut().push(held(
+                "q",
+                2,
+                OWNER,
+                "@notes-helper-7f3k what's due this week?",
+            ));
+            assert_eq!(pass(&config, &h, &agent).await, 1);
+            if turn_off {
+                offer(&config, &host_did, Some(json!(false)), 2);
+            }
+            // The terminal room session's channel: what it pushes is what `room_inbox` would show.
+            let paths = Paths::room_beside(&config);
+            let shown = last_line(&config);
+            let sent = std::cell::RefCell::new(Vec::new());
+            let n = vta_agent_memory::channel::deliver_pending(&paths, |note| {
+                sent.borrow_mut().push(
+                    note.params.unwrap()["content"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                );
+                async { Ok::<(), anyhow::Error>(()) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(n, 1);
+            let pushed = sent.borrow()[0].clone();
+            assert!(pushed.contains("what's due this week?"), "{pushed}");
+            if turn_off {
+                assert!(
+                    !pushed.contains("homework") && !pushed.contains("EARLIER MESSAGE"),
+                    "{pushed}"
+                );
+            } else {
+                // Control: on, the push carries the earlier post, as `room_inbox` shows it.
+                assert!(
+                    pushed.contains("EARLIER MESSAGE IN THE ROOM") && pushed.contains("homework"),
+                    "{pushed}"
+                );
+            }
+            // The same words both ways, up to the fences' random delimiters.
+            let strip = |t: &str| {
+                t.split("<<<")
+                    .map(|p| p.split_once(">>>").map(|(_, rest)| rest).unwrap_or(p))
+                    .collect::<String>()
+            };
+            assert_eq!(strip(&pushed), strip(&shown), "{turn_off}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_agents_own_reply_never_enters_the_window() {
         let (agent, host) = (party(), party());
         let host_did = host.did.clone();

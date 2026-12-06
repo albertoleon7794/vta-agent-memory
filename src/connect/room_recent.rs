@@ -4,8 +4,10 @@
 //! A mention alone is often not enough to answer: "what's due this week?" is answered by an earlier post in the room,
 //! not by the mention. So, **only in a room that is on** ([`OfferedRoom::recent_posts`], room offer 1.3's
 //! `recentPosts`), each pass of the room reader ([`super::room_poll`]) feeds every record it read into a per-room window
-//! here, and an owner's mention is kept with the window's records written before it ([`earlier`]), each fenced on its
-//! own as an earlier message, for context only ([`crate::fence::Provenance::RoomEarlier`]).
+//! here, and an owner's mention is shown to the room session with the window's records written before it ([`earlier_in`]),
+//! each fenced on its own as an earlier message, for context only ([`crate::fence::Provenance::RoomEarlier`]). The
+//! queued line holds the mention alone; the earlier posts are added when it is shown ([`crate::channel::room_event_view`]),
+//! and only if the room is still on then, so a mention queued before the room was turned off is shown alone.
 //!
 //! **Off by default.** The owner turns it on per agent and per room, and Keyring tells the room's members with a notice
 //! before the offer that turns it on is sent. A room that is off, or whose offer has no `recentPosts`, keeps no window:
@@ -60,8 +62,8 @@ pub const NOTICE_KIND: &str = "agentRecentPosts";
 pub const MAX_RECENT: usize = 20;
 /// The most characters (Unicode scalar values) of one record's text kept.
 pub const MAX_TEXT_CHARS: usize = 1000;
-/// The most bytes of the posts' own text handed with one mention, the oldest records dropped first. The fixed words
-/// around each post are not counted here: see [`MAX_FENCE_BYTES_PER_POST`].
+/// The most bytes of the posts' own text handed with one mention, as the fence shows it (sanitized), the oldest records
+/// dropped first. The fixed words around each post are not counted here: see [`MAX_FENCE_BYTES_PER_POST`].
 pub const MAX_BLOCK_BYTES: usize = 12 * 1024;
 /// The most bytes the fixed words around one earlier post add besides its author's DID and its time
 /// ([`super::inbox::room_mention_text`]: the fence's preamble, its two delimiters and the "From …" line). Not counted in
@@ -217,21 +219,33 @@ pub fn remember<'a>(
     )
 }
 
-/// The window's records of `room` written before `version`, oldest first: at most [`MAX_RECENT`], and at most
-/// [`MAX_BLOCK_BYTES`] of text, the oldest dropped first. Nothing for a room that is not on in the registry now
-/// ([`on_now`]), and nothing when the window file's lock cannot be taken.
+/// [`earlier_in`] for `room`, which names the room only.
 pub fn earlier(config_path: &Path, room: &OfferedRoom, version: u64) -> Vec<Recent> {
+    earlier_in(config_path, &room.room_id, &room.offered_by, version)
+}
+
+/// The window's records of `room_id` (offered by `offered_by`) written before `version`, oldest first: at most
+/// [`MAX_RECENT`], and at most [`MAX_BLOCK_BYTES`] of their text as the fence will show it (after
+/// [`crate::fence::Fence::sanitize`], which can lengthen a text), the oldest dropped first. Nothing for a room that is
+/// not on in the registry now ([`on_now`]), and nothing when the window file's lock cannot be taken. Called when a
+/// mention is shown, not when it is queued, so a room turned off in between shows the mention alone.
+pub fn earlier_in(
+    config_path: &Path,
+    room_id: &str,
+    offered_by: &str,
+    version: u64,
+) -> Vec<Recent> {
     let Ok(_lock) = locked(config_path) else {
         return Vec::new();
     };
-    if !on_now(config_path, &room.room_id, &room.offered_by) {
+    if !on_now(config_path, room_id, offered_by) {
         return Vec::new();
     }
     let windows = load(config_path);
     let Some(window) = windows
         .rooms
-        .get(&room.room_id)
-        .filter(|w| w.offered_by == room.offered_by)
+        .get(room_id)
+        .filter(|w| w.offered_by == offered_by)
     else {
         return Vec::new();
     };
@@ -243,7 +257,8 @@ pub fn earlier(config_path: &Path, room: &OfferedRoom, version: u64) -> Vec<Rece
         .collect();
     let over = out.len().saturating_sub(MAX_RECENT);
     out.drain(..over);
-    while out.iter().map(|r| r.text.len()).sum::<usize>() > MAX_BLOCK_BYTES {
+    let shown = |r: &Recent| crate::fence::Fence::sanitize(&r.text).len();
+    while out.iter().map(shown).sum::<usize>() > MAX_BLOCK_BYTES {
         out.remove(0);
     }
     out
@@ -253,6 +268,15 @@ pub fn earlier(config_path: &Path, room: &OfferedRoom, version: u64) -> Vec<Rece
 pub fn forget(config_path: &Path, room_id: &str) -> anyhow::Result<()> {
     let _lock = locked(config_path)?;
     forget_held(config_path, room_id)
+}
+
+/// Delete the window file, under its lock (a re-pair: every window belonged to the last pairing).
+pub fn delete_all(config_path: &Path) -> anyhow::Result<()> {
+    let _lock = locked(config_path)?;
+    match std::fs::remove_file(path_beside(config_path)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// [`forget`], with the lock already held.
@@ -646,5 +670,53 @@ mod tests {
         assert!(path_beside(&config).exists());
         forget(&config, ROOM).unwrap();
         assert!(!path_beside(&config).exists());
+    }
+
+    #[test]
+    fn the_cap_counts_the_text_as_the_fence_shows_it() {
+        let (_d, config) = folder();
+        // Each text is delimiter-shaped, which the fence's sanitize lengthens (19 bytes become 20).
+        let shaped = "<<<UNTRUSTED-MEMORY".repeat(52);
+        let many: Vec<RoomRecord> = (1..=MAX_RECENT as u64)
+            .map(|v| rec(&format!("k{v}"), v, "did:x", &shaped))
+            .collect();
+        remember(&config, &on(), &many, &BTreeMap::new()).unwrap();
+        let got = earlier(&config, &on(), 1000);
+        let raw: usize = got.iter().map(|r| r.text.len()).sum();
+        let shown: usize = got
+            .iter()
+            .map(|r| crate::fence::Fence::sanitize(&r.text).len())
+            .sum();
+        assert!(shown <= MAX_BLOCK_BYTES, "{shown}");
+        // Control: sanitize did lengthen them, so a cap on the raw text would not have held.
+        assert!(shown > raw, "{shown} {raw}");
+        assert!(!got.is_empty());
+    }
+
+    #[test]
+    fn deleting_every_window_waits_for_the_lock() {
+        let (_d, config) = folder();
+        remember(
+            &config,
+            &on(),
+            &[rec("a", 1, "did:x", "hi")],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let held = locked(&config).unwrap();
+        let deleter = {
+            let config = config.clone();
+            std::thread::spawn(move || delete_all(&config).unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            path_beside(&config).exists(),
+            "the delete waits for the lock"
+        );
+        drop(held);
+        deleter.join().unwrap();
+        assert!(!path_beside(&config).exists());
+        // With no file, it is a no-op.
+        delete_all(&config).unwrap();
     }
 }

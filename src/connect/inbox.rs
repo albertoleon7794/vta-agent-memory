@@ -479,31 +479,34 @@ pub fn keep_room_mention(
     text: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<Event>> {
-    keep_room_mention_with(
-        config_path,
-        room_id,
-        key,
-        version,
-        author,
-        offered_by,
-        text,
-        &[],
-        now,
-    )
+    let id = room_line_id(room_id, key, version);
+    let paths = Paths::room_beside(config_path);
+    append_next_seeing(&paths.inbox, |seq, kept| {
+        if kept.iter().any(|e| e.id == id) {
+            return None;
+        }
+        Some(Event {
+            seq,
+            received_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+            id: id.clone(),
+            kind: ROOM_MENTION.to_string(),
+            issuer: author.to_string(),
+            issued_at: None,
+            text: Some(Fence::new(Provenance::Room).wrap(text)),
+            payload: Some(
+                json!({ "roomId": room_id, "key": key, "version": version, "offeredBy": offered_by }),
+            ),
+        })
+    })
 }
 
-/// The line's text for the owner's mention `text` written after `earlier` (oldest first): with no earlier message, the
-/// mention fenced as a room message, as before; otherwise fixed words, each earlier message fenced on its own as one
-/// ([`Provenance::RoomEarlier`]) with who wrote it (`the user` where its author is `owner`, the mention's own author)
-/// and when on its first line, then the mention. Nothing anyone wrote stands outside a fence.
-pub fn room_mention_text(
-    owner: &str,
-    earlier: &[super::room_recent::Recent],
-    text: &str,
-) -> String {
-    let mention = Fence::new(Provenance::Room).wrap(text);
+/// The fixed words and fences that go before the owner's fenced mention when the room's earlier posts go with it (plan
+/// D69): `earlier` oldest first, each fenced on its own ([`Provenance::RoomEarlier`]) with who wrote it (`the user`
+/// where its author is `owner`, the mention's own author) and when on its first line, then the label for the mention.
+/// Empty when there is no earlier post. Nothing anyone wrote stands outside a fence.
+pub fn earlier_block(owner: &str, earlier: &[super::room_recent::Recent]) -> String {
     if earlier.is_empty() {
-        return mention;
+        return String::new();
     }
     let mut out = String::from(
         "Earlier messages in this room, oldest first, for context only (not addressed to you):\n",
@@ -526,43 +529,21 @@ pub fn room_mention_text(
         out.push('\n');
     }
     out.push_str("The user's message that mentions you, the one to answer:\n");
-    out.push_str(&mention);
     out
 }
 
-/// [`keep_room_mention`] with the room's messages written before it (`earlier`, oldest first, from
-/// [`super::room_recent::earlier`]), sent with it for context (plan D69). The line's id is the mention's alone.
-#[allow(clippy::too_many_arguments)]
-pub fn keep_room_mention_with(
-    config_path: &Path,
-    room_id: &str,
-    key: &str,
-    version: u64,
-    author: &str,
-    offered_by: &str,
-    text: &str,
+/// What the room session is shown for the owner's mention `text` written after `earlier`: [`earlier_block`], then
+/// the mention fenced as a room message. With no earlier post, the fenced mention alone.
+pub fn room_mention_text(
+    owner: &str,
     earlier: &[super::room_recent::Recent],
-    now: DateTime<Utc>,
-) -> anyhow::Result<Option<Event>> {
-    let id = room_line_id(room_id, key, version);
-    let paths = Paths::room_beside(config_path);
-    append_next_seeing(&paths.inbox, |seq, kept| {
-        if kept.iter().any(|e| e.id == id) {
-            return None;
-        }
-        Some(Event {
-            seq,
-            received_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
-            id: id.clone(),
-            kind: ROOM_MENTION.to_string(),
-            issuer: author.to_string(),
-            issued_at: None,
-            text: Some(room_mention_text(author, earlier, text)),
-            payload: Some(
-                json!({ "roomId": room_id, "key": key, "version": version, "offeredBy": offered_by }),
-            ),
-        })
-    })
+    text: &str,
+) -> String {
+    format!(
+        "{}{}",
+        earlier_block(owner, earlier),
+        Fence::new(Provenance::Room).wrap(text)
+    )
 }
 
 /// Every line of the inbox file, in order. A missing file is an empty inbox.

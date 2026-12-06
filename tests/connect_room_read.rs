@@ -2142,8 +2142,18 @@ mod recent_with_the_mention {
         .len()
     }
 
-    /// The newest room line's text.
+    /// What the room session is shown for the newest room line, as `room_inbox` shows it.
     fn last_line(config: &Path) -> String {
+        let (views, _) =
+            vta_agent_memory::channel::peek_pending_views(&Paths::room_beside(config)).unwrap();
+        views.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The newest room line as queued in the room inbox.
+    fn queued_line(config: &Path) -> String {
         pending(&Paths::room_beside(config))
             .unwrap()
             .last()
@@ -2394,6 +2404,71 @@ mod recent_with_the_mention {
         assert!(fixed <= room_recent::MAX_FENCE_BYTES_PER_POST, "{fixed}");
         // Control: the bound is not loose by an order of magnitude.
         assert!(fixed * 4 > room_recent::MAX_FENCE_BYTES_PER_POST, "{fixed}");
+    }
+
+    #[tokio::test]
+    async fn a_mention_queued_while_on_is_shown_alone_once_the_room_is_turned_off() {
+        for turn_off in [false, true] {
+            let agent = party();
+            let host = party();
+            let host_did = host.did.clone();
+            let (_dir, config, h) = a_window_kept(&agent, host).await;
+            h.records.borrow_mut().push(held(
+                "q",
+                2,
+                OWNER,
+                "@notes-helper-7f3k what's due this week?",
+            ));
+            assert_eq!(pass(&config, &h, &agent).await, 1, "queued while on");
+            // The queued line holds the mention alone: no other member's words are kept in the inbox.
+            assert!(!queued_line(&config).contains("homework"), "{turn_off}");
+            if turn_off {
+                offer(&config, &host_did, Some(json!(false)), 2);
+            }
+            // The turn runs now: what it is shown follows the room as it is now.
+            let shown = last_line(&config);
+            assert!(shown.contains("what's due this week?"), "{shown}");
+            if turn_off {
+                assert!(
+                    !shown.contains("EARLIER MESSAGE") && !shown.contains("homework"),
+                    "{shown}"
+                );
+            } else {
+                // Control: still on, the earlier post is shown with it.
+                assert!(
+                    shown.contains("EARLIER MESSAGE IN THE ROOM") && shown.contains("homework"),
+                    "{shown}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agents_own_reply_never_enters_the_window() {
+        let (agent, host) = (party(), party());
+        let host_did = host.did.clone();
+        let (_dir, config) = offered_room(&host_did);
+        offer(&config, &host_did, Some(json!(true)), 1);
+        let h = FakeHost::new(host, &agent.did);
+        with_handle(&config);
+        pass(&config, &h, &agent).await;
+        h.records.borrow_mut().extend([
+            held("mine", 1, &agent.did, "my own earlier reply"),
+            held("hw", 2, STRANGER, "homework: essay due Friday"),
+        ]);
+        pass(&config, &h, &agent).await;
+        h.records.borrow_mut().push(held(
+            "q",
+            3,
+            OWNER,
+            "@notes-helper-7f3k what's due this week?",
+        ));
+        assert_eq!(pass(&config, &h, &agent).await, 1);
+        let shown = last_line(&config);
+        // Control: another member's post read in the same pass is there.
+        assert!(shown.contains("homework"), "{shown}");
+        assert!(!shown.contains("my own earlier reply"), "{shown}");
+        assert!(!window_file(&config).contains("my own earlier reply"));
     }
 
     #[test]

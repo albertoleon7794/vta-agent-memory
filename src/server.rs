@@ -1480,8 +1480,43 @@ impl MemoryMcp {
     }
 }
 
+/// Tools that only a paired agent can use. An agent that is not paired does not list them: they could only answer
+/// "not paired", and `reply` is always loaded, so listing it puts a tool that cannot work in every session.
+const PAIRED_ONLY_TOOLS: &[&str] = &["reply", "inbox"];
+
+impl MemoryMcp {
+    /// The tools this server lists: every tool it answers for a paired agent or a standby (whose chat tools say why
+    /// they wait, and work once it takes the chat over), the memory tools alone otherwise.
+    fn visible_tools(&self) -> Vec<rmcp::model::Tool> {
+        let paired = self.connect.get().is_some() || self.standby_claim.is_some();
+        self.routes()
+            .list_all()
+            .into_iter()
+            .filter(|t| paired || !PAIRED_ONLY_TOOLS.contains(&t.name.as_ref()))
+            .collect()
+    }
+}
+
 #[tool_handler(router = self.routes())]
 impl ServerHandler for MemoryMcp {
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, McpError> {
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools: self.visible_tools(),
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+        })
+    }
+
     fn get_info(&self) -> ServerConfig {
         // `Implementation` / `InitializeResult` are `#[non_exhaustive]`, so
         // build them via constructors plus field assignment.
@@ -1811,6 +1846,32 @@ mod tests {
         }
         let store = Store::new(VtaClient::loopback(Arc::new(keyspace)), "ctx").with_signer(signer);
         MemoryMcp::new(Arc::new(LazyStore::connected(store)))
+    }
+
+    #[test]
+    fn an_agent_that_is_not_paired_does_not_list_the_paired_only_tools() {
+        let listed = |server: &MemoryMcp| -> Vec<String> {
+            server
+                .visible_tools()
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .collect()
+        };
+        let unpaired = listed(&unconfigured_server());
+        for name in PAIRED_ONLY_TOOLS {
+            assert!(!unpaired.iter().any(|n| n == name), "{name} is listed");
+        }
+        // The memory tools are all still there.
+        assert!(unpaired.iter().any(|n| n == "memory_recall"));
+        assert!(unpaired.iter().any(|n| n == "memory_save"));
+        // Control: a standby lists them, since they say why they wait and work once it takes the chat over.
+        let standby = listed(&unconfigured_server().as_standby(Default::default()));
+        for name in PAIRED_ONLY_TOOLS {
+            assert!(
+                standby.iter().any(|n| n == name),
+                "{name} is not listed for a standby"
+            );
+        }
     }
 
     /// A server with no config at all, so any call that reaches the store fails

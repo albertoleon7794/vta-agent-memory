@@ -540,7 +540,8 @@ pub fn earlier_block(owner: &str, earlier: &[super::room_recent::Recent]) -> Str
         } else if well_formed_did(&recent.author) {
             format!("another member of the room ({})", recent.author)
         } else {
-            // The host's `createdBy`, unsigned in an open room: anything that is not a plain DID is not repeated.
+            // The host's `createdBy`: the writer it authenticated, but the record carries no signature of its own,
+            // so anything that is not a plain DID is not repeated.
             "another member of the room".to_string()
         };
         let when = recent

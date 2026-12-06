@@ -98,16 +98,38 @@ pub fn notification_for(event: &Event) -> CustomNotification {
 /// What the `inbox` tool answers: every line after the cursor as [`event_view`] shows it, the cursor moved past them.
 /// The same view the channel sends, so the tool can never hand the model more than a notification would.
 pub fn take_pending_views(paths: &Paths) -> anyhow::Result<Vec<Value>> {
-    let events = pending(paths)?;
-    if let Some(last) = events.last() {
-        advance_cursor(paths, last.seq)?;
+    let (views, last) = peek_pending_views(paths)?;
+    if let Some(last) = last {
+        advance_cursor(paths, last)?;
     }
+    Ok(views)
+}
+
+/// [`take_pending_views`] without moving the cursor: the views, and the last pending line's `seq` (a hidden one
+/// included), for a headless room turn, whose cursor moves as its replies are queued
+/// ([`crate::room_server::advance_past_answered`]) and, once it ends cleanly, past what it read.
+pub fn peek_pending_views(paths: &Paths) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
+    peek_pending_views_after(paths, 0)
+}
+
+/// [`peek_pending_views`] of the waiting lines after `after` only (a turn's second `room_inbox` shows what arrived
+/// since its first), and the last waiting line's `seq`.
+pub fn peek_pending_views_after(
+    paths: &Paths,
+    after: u64,
+) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
+    let events = pending(paths)?;
+    let last = events.last().map(|e| e.seq);
     // Another member's mention kept before "Answers other people" was turned off is passed over, never shown.
-    Ok(events
-        .iter()
-        .filter(|e| crate::connect::inbox::room_line_shown(e, &paths.settings))
-        .map(event_view)
-        .collect())
+    Ok((
+        events
+            .iter()
+            .filter(|e| e.seq > after)
+            .filter(|e| crate::connect::inbox::room_line_shown(e, &paths.settings))
+            .map(event_view)
+            .collect(),
+        last,
+    ))
 }
 
 /// The kind a refusal of one of this agent's sends is told to the session as.

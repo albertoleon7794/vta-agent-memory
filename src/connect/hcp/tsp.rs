@@ -224,6 +224,25 @@ impl<C: TspConnect> TspTransport<C> {
         })
     }
 
+    /// A transport over `link`, a session already open (the one-scan fetch's site session, once it knows the VTA),
+    /// rebuilt by `connect` when it fails, holding `lock` as [`Self::open_holding`] does.
+    pub fn adopt(
+        connect: C,
+        link: C::Link,
+        rebuild: Rebuild,
+        lock: Option<Arc<OwnerLock>>,
+    ) -> Self {
+        Self {
+            connect: Arc::new(connect),
+            link: RwLock::new(Some(Arc::new(link))),
+            generation: Mutex::new(0),
+            rebuild,
+            on_state: None,
+            closed: watch::Sender::new(false),
+            lock: std::sync::Mutex::new(lock),
+        }
+    }
+
     /// Be told when the socket is rebuilt or given up on.
     pub fn on_state(mut self, f: impl Fn(&LinkState) + Send + Sync + 'static) -> Self {
         self.on_state = Some(Box::new(f));
@@ -492,6 +511,9 @@ pub struct SdkConnect {
     pub private_key_multibase: String,
     pub mediator_did: String,
     pub vta_did: String,
+    /// A `did:peer` identity's secrets (the one-scan fetch's); `None` for a `did:key`, whose the SDK derives from
+    /// `private_key_multibase`.
+    pub secrets: Option<Vec<affinidi_tdk::secrets_resolver::secrets::Secret>>,
 }
 
 impl std::fmt::Debug for SdkConnect {
@@ -515,17 +537,27 @@ impl TspConnect for SdkConnect {
             .await
             .map_err(|_| late("starting the messaging hub"))?
             .map_err(|e| format!("starting the messaging hub: {e}"))?;
-        let attached = tokio::time::timeout_at(
-            deadline,
-            TspSession::connect_on(
-                &hub,
-                &self.client_did,
-                &self.private_key_multibase,
-                &self.mediator_did,
-            ),
-        )
-        .await
-        .map(|r| r.map_err(|e| e.to_string()));
+        let attached = tokio::time::timeout_at(deadline, async {
+            match &self.secrets {
+                Some(secrets) => TspSession::connect_with_secrets_on(
+                    &hub,
+                    &self.client_did,
+                    secrets.clone(),
+                    &self.mediator_did,
+                )
+                .await
+                .map_err(|e| e.to_string()),
+                None => TspSession::connect_on(
+                    &hub,
+                    &self.client_did,
+                    &self.private_key_multibase,
+                    &self.mediator_did,
+                )
+                .await
+                .map_err(|e| e.to_string()),
+            }
+        })
+        .await;
         let session = match attached {
             Ok(Ok(session)) => session,
             Ok(Err(e)) => {
@@ -565,9 +597,138 @@ impl TspConnect for SdkConnect {
     }
 }
 
+/// The one-scan fetch's session before the VTA is known: the `did:peer` identity's own TSP socket on its mediator,
+/// related to nobody yet. The VTA that fetches relates to it; [`SiteSession::into_link`] then makes it the
+/// identity's [`SdkLink`] to that VTA, so the grant is pushed to, and the questions asked over, the same socket.
+pub struct SiteSession {
+    session: TspSession,
+    hub: Arc<SessionHub>,
+    mediator_did: String,
+}
+
+impl SiteSession {
+    /// Signs in as `connect`'s identity on its mediator (bounded by [`CONNECT_TIMEOUT`]), without relating to a VTA.
+    pub async fn open(connect: &SdkConnect) -> Result<Self, String> {
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let hub = tokio::time::timeout_at(deadline, SessionHub::new())
+            .await
+            .map_err(|_| "starting the messaging hub took too long".to_string())?
+            .map_err(|e| format!("starting the messaging hub: {e}"))?;
+        let secrets = connect
+            .secrets
+            .clone()
+            .ok_or_else(|| "the site session is for a did:peer identity".to_string())?;
+        let attached = tokio::time::timeout_at(deadline, async {
+            TspSession::connect_with_secrets_on(
+                &hub,
+                &connect.client_did,
+                secrets,
+                &connect.mediator_did,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })
+        .await;
+        match attached {
+            Ok(Ok(session)) => Ok(Self {
+                session,
+                hub,
+                mediator_did: connect.mediator_did.clone(),
+            }),
+            Ok(Err(e)) => {
+                hub.shutdown().await;
+                Err(format!(
+                    "connecting to the mediator {}: {e}",
+                    connect.mediator_did
+                ))
+            }
+            Err(_) => {
+                hub.shutdown().await;
+                Err(format!(
+                    "connecting to the mediator {} took longer than {} s",
+                    connect.mediator_did,
+                    CONNECT_TIMEOUT.as_secs()
+                ))
+            }
+        }
+    }
+
+    /// The same socket as the identity's link to `vta_did`: related to it (a no-op when the VTA's fetch already
+    /// formed the relationship).
+    pub async fn into_link(self, vta_did: &str) -> Result<SdkLink, String> {
+        if let Err(e) = bounded_relate(CONNECT_TIMEOUT, async {
+            self.session
+                .relate(vta_did)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+        {
+            self.shutdown().await;
+            return Err(format!("relating to the VTA {vta_did}: {e}"));
+        }
+        Ok(SdkLink {
+            session: self.session,
+            hub: self.hub,
+            vta_did: vta_did.to_string(),
+            mediator_did: self.mediator_did,
+        })
+    }
+
+    /// Shuts the socket.
+    pub async fn shutdown(self) {
+        self.session.shutdown().await;
+        self.hub.shutdown().await;
+    }
+}
+
+/// `relate`, given at most `limit`: a mediator or VTA that never completes it ends as an error, not a hang.
+async fn bounded_relate<F>(limit: Duration, relate: F) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    match tokio::time::timeout(limit, relate).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("relating took longer than {} s", limit.as_secs())),
+    }
+}
+
+impl crate::connect::hcp::fetch_code::SitePort for SiteSession {
+    async fn next(&self, wait: Duration) -> anyhow::Result<Option<String>> {
+        self.session
+            .receive_next(wait.as_secs().max(1))
+            .await
+            .map_err(|e| anyhow::anyhow!("reading the site session: {e}"))
+    }
+
+    async fn send_to(&self, vta_did: &str, doc: &[u8]) -> anyhow::Result<()> {
+        self.session
+            .send_document(vta_did, &self.mediator_did, doc)
+            .await
+            .map_err(|e| anyhow::anyhow!("answering {vta_did}: {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `relate` that never completes ends as an error once the limit has passed; one that completes is passed on.
+    #[tokio::test]
+    async fn a_relate_that_never_completes_times_out() {
+        let started = std::time::Instant::now();
+        let err = bounded_relate(Duration::from_millis(50), std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(err.contains("took longer than"), "{err}");
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        let limit = Duration::from_secs(5);
+        assert_eq!(bounded_relate(limit, async { Ok(()) }).await, Ok(()));
+        assert_eq!(
+            bounded_relate(limit, async { Err("no".to_string()) }).await,
+            Err("no".to_string())
+        );
+    }
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicU32, Ordering};
 

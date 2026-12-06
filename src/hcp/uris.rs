@@ -37,6 +37,22 @@ pub const GRANTS_REVOKED: &str = "https://trusttasks.org/spec/hcp/grants/revoked
 pub const GRANTS_REVOKED_RESPONSE: &str =
     "https://trusttasks.org/spec/hcp/grants/revoked/0.1#response";
 
+/// The VTA's push of a grant the person approved, with its token, to the client whose request it fetched
+/// (hcp/grants/issued 0.1, VTI #3030): the signed grant answer, whole, in `payload.response`.
+pub const GRANTS_ISSUED: &str = "https://trusttasks.org/spec/hcp/grants/issued/0.1";
+/// The agent's acknowledgement of that push, on the push's thread, naming the grant it took into use.
+pub const GRANTS_ISSUED_RESPONSE: &str =
+    "https://trusttasks.org/spec/hcp/grants/issued/0.1#response";
+/// The agent's refusal of a push answering no request of its own (`hcp/grants/issued` 0.1, Errors).
+pub const ISSUED_UNKNOWN_REQUEST: &str = "hcp/grants/issued:unknownRequest";
+
+/// The VTA asks the site for the signed grant request its one-scan code offers (hcp/grants/fetch-request 0.1, leg
+/// B; VTI #3030). The VTA sends it bare; the spec's examples add `#request`.
+pub const GRANTS_FETCH_REQUEST: &str = "https://trusttasks.org/spec/hcp/grants/fetch-request/0.1";
+/// The site's answer: `{ request }`, its whole signed grant request.
+pub const GRANTS_FETCH_REQUEST_RESPONSE: &str =
+    "https://trusttasks.org/spec/hcp/grants/fetch-request/0.1#response";
+
 /// The Management Client's revoke (hcp/grants/revoke 0.1). The agent never sends it; it is named so the golden's
 /// §10 can be read.
 pub const GRANTS_REVOKE: &str = "https://trusttasks.org/spec/hcp/grants/revoke/0.1";
@@ -98,6 +114,8 @@ mod tests {
             (GRANTS_READ_OWN, GRANTS_READ_OWN_RESPONSE),
             (GRANTS_RELINQUISH, GRANTS_RELINQUISH_RESPONSE),
             (DIRECTIVES_SET, DIRECTIVES_SET_RESPONSE),
+            (GRANTS_ISSUED, GRANTS_ISSUED_RESPONSE),
+            (GRANTS_FETCH_REQUEST, GRANTS_FETCH_REQUEST_RESPONSE),
         ] {
             assert_eq!(response, format!("{request}#response"));
             assert_eq!(base(response), request);

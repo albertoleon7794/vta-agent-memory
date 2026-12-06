@@ -137,3 +137,172 @@ fn the_plugins_hooks_name_the_gate_and_the_recall() {
         .unwrap();
     assert!(start.ends_with("recall --format json"), "{start}");
 }
+
+/// A stand-in `claude` that says only whether a sign-in variable reached it, never its value.
+#[cfg(unix)]
+fn fake_claude(dir: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\nif [ -n \"$CLAUDE_CODE_OAUTH_TOKEN\" ]; then echo 'token: set'; else echo 'token: unset'; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    warm(&claude);
+    format!("{}:/usr/bin:/bin", bin.display())
+}
+
+/// Runs a script just written once, its output discarded, before a test relies on it. On Linux, a test running in
+/// parallel can fork while the write's file handle is open, and until its child execs, running the script fails with
+/// "Text file busy" (ETXTBSY); the handle refers to the file, not its name, so only waiting it out helps. On macOS, a
+/// new executable's first run is checked, which can outlast a test's own timing.
+#[cfg(unix)]
+fn warm(script: &std::path::Path) {
+    use std::process::{Command, Stdio};
+    let mut tries = 0;
+    loop {
+        match Command::new(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) => {
+                assert!(status.success(), "{} warm run: {status}", script.display());
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!("{}: {e}", script.display()),
+        }
+    }
+}
+
+const TOKEN: &str = "sk-ant-oat01-NEVER-PRINT-THIS-TOKEN";
+
+#[cfg(unix)]
+#[test]
+fn share_login_passes_the_token_and_it_never_reaches_a_log_line_or_the_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let path = fake_claude(dir.path());
+    let run = |args: &[&str], path: &str| {
+        let out = bin(config.to_str().unwrap())
+            .env("PATH", path)
+            .env("RUST_LOG", "trace")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    };
+    // Started: the room session gets the token, and nothing this binary prints or logs holds it.
+    let (ok, text) = run(&["room-session", "--share-login"], &path);
+    assert!(ok, "{text}");
+    assert!(text.contains("token: set"), "{text}");
+    assert!(!text.contains("NEVER-PRINT"), "{text}");
+    // Shown: by name only.
+    let (ok, text) = run(&["room-session", "--print", "--share-login"], &path);
+    assert!(ok, "{text}");
+    assert!(text.contains("${CLAUDE_CODE_OAUTH_TOKEN+"), "{text}");
+    assert!(!text.contains("NEVER-PRINT"), "{text}");
+    // Claude Code not found: the message with the command to run by hand does not hold it either.
+    let (ok, text) = run(&["room-session", "--share-login"], "/nonexistent");
+    assert!(!ok);
+    assert!(text.contains("could not be started"), "{text}");
+    assert!(!text.contains("NEVER-PRINT"), "{text}");
+    // The room session's files hold no token.
+    for f in ["mcp.json", "settings.json"] {
+        let written = std::fs::read_to_string(dir.path().join("room-session").join(f)).unwrap();
+        assert!(!written.contains("NEVER-PRINT"), "{f}");
+    }
+    // CONTROL: without --share-login, the token does not reach the room session, as before.
+    let (ok, text) = run(&["room-session"], &path);
+    assert!(ok, "{text}");
+    assert!(text.contains("token: unset"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn share_login_with_no_token_set_refuses_and_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let path = fake_claude(dir.path());
+    let out = bin(config.to_str().unwrap())
+        .env("PATH", &path)
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(["room-session", "--share-login"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("claude setup-token"), "{text}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("token:"),
+        "Claude Code was started"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn room_session_waits_out_a_brief_hold_of_its_lock_but_refuses_a_running_session() {
+    use vta_agent_memory::room_turns::SessionLock;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let path = fake_claude(dir.path());
+    // Run once first: macOS checks a new binary on its first run, which would outlast the hold below.
+    assert!(
+        bin(config.to_str().unwrap())
+            .arg("--help")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // The runner's once-a-second look holds the lock for an instant: a session started then still starts. Held here
+    // for 1.5 s, well past its first try and within its few seconds of trying.
+    let held = SessionLock::try_acquire(&config, SessionLock::INTERACTIVE)
+        .unwrap()
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        drop(held);
+    });
+    let out = bin(config.to_str().unwrap())
+        .env("PATH", &path)
+        .args(["room-session"])
+        .output()
+        .unwrap();
+    release.join().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("token:"),
+        "Claude Code was started"
+    );
+    // CONTROL: a session that really runs (the lock held throughout) is refused.
+    let _running = SessionLock::try_acquire(&config, SessionLock::INTERACTIVE)
+        .unwrap()
+        .unwrap();
+    let out = bin(config.to_str().unwrap())
+        .env("PATH", &path)
+        .args(["room-session"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already running"));
+}

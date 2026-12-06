@@ -130,6 +130,17 @@ fn to_mcp(e: anyhow::Error) -> McpError {
 }
 
 /// Parse a caller-supplied type string into a [`MemoryType`].
+/// Refuse, in plain words, a key that names a Keyring-managed item.
+fn refuse_managed(key: &str) -> Result<(), McpError> {
+    if crate::store::is_credential_key(key) {
+        return Err(McpError::invalid_params(
+            crate::store::CREDENTIAL_MANAGED,
+            None,
+        ));
+    }
+    Ok(())
+}
+
 fn parse_type(raw: &str) -> Result<MemoryType, McpError> {
     MemoryType::parse(raw).ok_or_else(|| {
         McpError::invalid_params(
@@ -538,6 +549,14 @@ impl MemoryMcp {
         Parameters(p): Parameters<SuggestNoteParams>,
     ) -> Result<CallToolResult, McpError> {
         use crate::connect::{envelope, owner};
+        if p.memory_key
+            .as_deref()
+            .is_some_and(crate::store::is_credential_key)
+        {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                crate::store::CREDENTIAL_MANAGED,
+            )]));
+        }
         let (text, memory_key) = match envelope::check_suggestion(&p.text, p.memory_key.as_deref())
         {
             Ok(v) => v,
@@ -686,6 +705,7 @@ impl MemoryMcp {
         p: StatusParams,
         status: Status,
     ) -> Result<CallToolResult, McpError> {
+        refuse_managed(&p.key)?;
         let key =
             MemoryKey::parse(&p.key).map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         crate::lifecycle::check_reason(&p.reason).map_err(|e| McpError::invalid_params(e, None))?;
@@ -774,7 +794,8 @@ impl MemoryMcp {
                        body over 16 KiB, or there are more than 32 links or a link over 120 \
                        characters. Saves into the default memory (the one the person chose in Keyring, else the one named General if there is one); an \
                        agent bound to several names another as `memory`, by the name the person \
-                       gave it. Always refer to memories by name, never print an id, and tell the \
+                       gave it. Items whose key starts with `credential/` are managed by Keyring \
+                       and cannot be saved over. Always refer to memories by name, never print an id, and tell the \
                        person which memory a save went to (the result's `message`). If they name \
                        a memory that does not exist, ask which one they mean.",
         annotations(
@@ -787,6 +808,17 @@ impl MemoryMcp {
         &self,
         Parameters(p): Parameters<SaveParams>,
     ) -> Result<CallToolResult, McpError> {
+        // Deliberately strict: a name starting `credential/` is refused too, although it would otherwise be
+        // slugified to an ordinary `project/credential-...` key. The prefix belongs to Keyring, and one clear
+        // refusal is better than a note that looks like a managed item.
+        if p.kind.trim().eq_ignore_ascii_case("credential")
+            || crate::store::is_credential_key(&p.name)
+        {
+            return Err(McpError::invalid_params(
+                crate::store::CREDENTIAL_MANAGED,
+                None,
+            ));
+        }
         let kind = parse_type(&p.kind)?;
         let basis = Basis::parse(&p.basis).ok_or_else(|| {
             McpError::invalid_params(
@@ -941,6 +973,9 @@ impl MemoryMcp {
             "memories": items,
             "refused": refused,
         });
+        if !recall.credentials.is_empty() {
+            out["managedByKeyring"] = recall.credentials.iter().map(|c| c.to_json()).collect();
+        }
         if !recall.unavailable.is_empty() || !recall.unavailable_memories.is_empty() {
             let rooms = recall
                 .unavailable
@@ -959,7 +994,9 @@ impl MemoryMcp {
         description = "Read one memory in full, by the key `memory_recall` returned. Use after \
                        recall when a summary is not enough. `history: true` adds the earlier \
                        versions it superseded, each with its own author. For a room record, \
-                       pass its `source.roomId` as `room`.",
+                       pass its `source.roomId` as `room`. Items Keyring manages \
+                       (`credential/…`) are listed by key and label only; this call alone returns \
+                       their body.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn memory_get(
@@ -997,6 +1034,26 @@ impl MemoryMcp {
                 )),
             };
         }
+        if crate::store::is_credential_key(&p.key) {
+            let (store, slots) = self.store_for(p.memory.as_deref()).await?;
+            return match store.get_credential(p.key.trim()).await.map_err(to_mcp)? {
+                Some((body, version)) => {
+                    let mut v = crate::store::CredentialItem::of_key(p.key.trim()).to_json();
+                    v["body"] = serde_json::Value::String(body);
+                    v["version"] = serde_json::json!(version);
+                    slots.stamp(&mut v, store.context_id());
+                    fenced_json(v)
+                }
+                None => Err(McpError::invalid_params(
+                    format!(
+                        "no item `{}` in {}",
+                        p.key,
+                        slots.phrase(store.context_id())
+                    ),
+                    None,
+                )),
+            };
+        }
         let key =
             MemoryKey::parse(&p.key).map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let (store, slots) = self.store_for(p.memory.as_deref()).await?;
@@ -1019,7 +1076,8 @@ impl MemoryMcp {
     }
 
     #[tool(
-        description = "Permanently delete one memory by key. Not reversible — there is no undo and \
+        description = "Permanently delete one memory by key. Items whose key starts with \
+                       `credential/` are managed by Keyring and are refused. Not reversible — there is no undo and \
                        no grace window. Only call this when the user has asked for it, or when a \
                        memory has been superseded by one you just saved.",
         annotations(
@@ -1032,6 +1090,7 @@ impl MemoryMcp {
         &self,
         Parameters(p): Parameters<ForgetParams>,
     ) -> Result<CallToolResult, McpError> {
+        refuse_managed(&p.key)?;
         let key =
             MemoryKey::parse(&p.key).map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let (store, slots) = self.store_for(p.memory.as_deref()).await?;
@@ -1074,6 +1133,7 @@ impl MemoryMcp {
         let slots = self.slots_of(&store).await;
         // In bound order, each memory in key order.
         let (mut entries, mut refused) = (Vec::new(), Vec::new());
+        let mut credentials: Vec<serde_json::Value> = Vec::new();
         for (memory, listing) in spanned.found {
             let mut of_memory = listing.entries;
             if p.stale {
@@ -1082,6 +1142,7 @@ impl MemoryMcp {
             of_memory.sort_by_key(|e| e.key.to_string());
             entries.extend(of_memory.into_iter().map(|e| (memory.clone(), e)));
             refused.extend(listing.refused.iter().map(|r| r.to_json()));
+            credentials.extend(listing.credentials.iter().map(|c| c.to_json()));
         }
         let total = entries.len();
         let items: Vec<_> = entries
@@ -1107,6 +1168,9 @@ impl MemoryMcp {
             "memories": items,
             "refused": refused,
         });
+        if !credentials.is_empty() {
+            out["managedByKeyring"] = serde_json::Value::Array(credentials);
+        }
         if !spanned.unavailable.is_empty() {
             out["unavailable"] = spanned
                 .unavailable
@@ -1446,6 +1510,9 @@ mod tests {
             unpaired.contains("Nothing was suggested or saved"),
             "{unpaired}"
         );
+        // A Keyring-managed item is never a place for a suggestion.
+        let managed = call("I run on Fridays".into(), Some("credential/abc".into())).await;
+        assert!(managed.contains("managed by Keyring"), "{managed}");
     }
 
     /// The exposed tool set is the product surface — a tool silently dropped or
@@ -1738,6 +1805,178 @@ mod tests {
         let recalled = unfence(&result);
         assert_eq!(recalled["count"], 1);
         assert_eq!(recalled["memories"][0]["key"], "user/prefers-rust");
+    }
+
+    const CRED_BODY: &str = "{\"presentation\":\"SECRET-CREDENTIAL-BODY\"}";
+
+    /// A server holding one ordinary memory and one Keyring-written `credential/` item.
+    async fn server_with_credential() -> MemoryMcp {
+        let signer = crate::authorship::test_signer(crate::authorship::AuthorKind::Agent);
+        let keyspace = Keyspace::default();
+        let r = memory(MemoryType::User, "prefers rust", "x", vec![]);
+        let key = MemoryKey::new(r.kind, &r.name).unwrap();
+        let value = signer.sign(&r, "ctx", &key).await.unwrap();
+        keyspace.0.lock().unwrap().insert(key.to_string(), value);
+        keyspace
+            .0
+            .lock()
+            .unwrap()
+            .insert("credential/school%20id%2F1".into(), CRED_BODY.into());
+        let store = Store::new(VtaClient::loopback(Arc::new(keyspace)), "ctx").with_signer(signer);
+        MemoryMcp::new(Arc::new(LazyStore::connected(store)))
+    }
+
+    fn text_of(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn recall_and_list_show_a_credential_by_key_and_label_only() {
+        let mcp = server_with_credential().await;
+        let recalled = mcp
+            .memory_recall(Parameters(RecallParams {
+                query: Some("rust".into()),
+                kind: None,
+                limit: None,
+                sources: None,
+            }))
+            .await
+            .unwrap();
+        assert!(!text_of(&recalled).contains("SECRET-CREDENTIAL-BODY"));
+        let v = unfence(&recalled);
+        assert_eq!(v["count"], 1);
+        assert_eq!(
+            v["managedByKeyring"][0]["key"],
+            "credential/school%20id%2F1"
+        );
+        assert_eq!(v["managedByKeyring"][0]["label"], "school id/1");
+
+        let listed = mcp
+            .memory_list(Parameters(ListParams {
+                kind: None,
+                limit: None,
+                offset: None,
+                stale: false,
+            }))
+            .await
+            .unwrap();
+        assert!(!text_of(&listed).contains("SECRET-CREDENTIAL-BODY"));
+        let v = unfence(&listed);
+        assert_eq!(v["count"], 1, "the credential is not a memory");
+        assert_eq!(v["managedByKeyring"][0]["label"], "school id/1");
+    }
+
+    #[tokio::test]
+    async fn memory_get_of_the_key_returns_the_credential_body() {
+        let mcp = server_with_credential().await;
+        let got = mcp
+            .memory_get(Parameters(GetParams {
+                key: "credential/school%20id%2F1".into(),
+                history: false,
+                room: None,
+                memory: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(unfence(&got)["body"], CRED_BODY);
+    }
+
+    #[tokio::test]
+    async fn save_forget_and_status_changes_refuse_a_credential_key() {
+        let mcp = server_with_credential().await;
+        let said = |e: McpError| {
+            assert_eq!(e.code, ErrorCode::INVALID_PARAMS);
+            assert_eq!(
+                e.message,
+                "This item is managed by Keyring; ask the person to change it in Keyring."
+            );
+        };
+        said(
+            mcp.memory_forget(Parameters(ForgetParams {
+                key: "credential/school%20id%2F1".into(),
+                memory: None,
+            }))
+            .await
+            .unwrap_err(),
+        );
+        said(
+            mcp.memory_retract(Parameters(StatusParams {
+                key: "credential/school%20id%2F1".into(),
+                reason: "r".into(),
+                expected_version: None,
+                memory: None,
+            }))
+            .await
+            .unwrap_err(),
+        );
+        for status_call in 0..2 {
+            let params = StatusParams {
+                key: "credential/school%20id%2F1".into(),
+                reason: "r".into(),
+                expected_version: None,
+                memory: None,
+            };
+            said(if status_call == 0 {
+                mcp.memory_dispute(Parameters(params)).await.unwrap_err()
+            } else {
+                mcp.memory_deprecate(Parameters(params)).await.unwrap_err()
+            });
+        }
+        let as_name = SaveParams {
+            name: "credential/school%20id%2F1".into(),
+            ..save_params("n", "d", CRED_BODY, vec![])
+        };
+        said(mcp.memory_save(Parameters(as_name)).await.unwrap_err());
+        let as_kind = SaveParams {
+            kind: "credential".into(),
+            ..save_params("school", "d", CRED_BODY, vec![])
+        };
+        said(mcp.memory_save(Parameters(as_kind)).await.unwrap_err());
+        // Nothing was removed, and an ordinary key still works.
+        let again = mcp
+            .memory_get(Parameters(GetParams {
+                key: "credential/school%20id%2F1".into(),
+                history: false,
+                room: None,
+                memory: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(unfence(&again)["body"], CRED_BODY);
+        // An ordinary key is not refused as managed (this stand-in has no delete, so it fails for that reason).
+        let ordinary = mcp
+            .memory_forget(Parameters(ForgetParams {
+                key: "user/prefers-rust".into(),
+                memory: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(!ordinary.message.contains("managed by Keyring"));
+    }
+
+    #[tokio::test]
+    async fn memory_get_of_a_missing_credential_key_says_so() {
+        let mcp = server_with_credential().await;
+        let err = mcp
+            .memory_get(Parameters(GetParams {
+                key: "credential/absent".into(),
+                history: false,
+                room: None,
+                memory: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("no item `credential/absent`"),
+            "{}",
+            err.message
+        );
     }
 
     fn save_params(name: &str, description: &str, body: &str, links: Vec<String>) -> SaveParams {

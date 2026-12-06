@@ -313,8 +313,24 @@ impl Config {
     pub async fn connect_rest_only(
         &self,
     ) -> Result<vta_sdk::client::VtaClient, vta_sdk::error::VtaError> {
+        self.connect_rest_only_with(|attempt| async move { attempt.connect().await })
+            .await
+    }
+
+    /// [`connect_rest_only`](Self::connect_rest_only) with the connect itself supplied, so a test can see which
+    /// attempts the hook makes without a VTA. It makes the REST attempt and no other, whatever that returns.
+    pub async fn connect_rest_only_with<F, Fut>(
+        &self,
+        mut connect: F,
+    ) -> Result<vta_sdk::client::VtaClient, vta_sdk::error::VtaError>
+    where
+        F: FnMut(vta_sdk::agent_connect::AgentConnect) -> Fut,
+        Fut: std::future::Future<
+                Output = Result<vta_sdk::client::VtaClient, vta_sdk::error::VtaError>,
+            >,
+    {
         let [rest, _] = self.mailbox_free_attempts();
-        rest.connect().await
+        connect(rest).await
     }
 
     /// The key this identity signs the memory records it saves with: the
@@ -399,6 +415,34 @@ mod tests {
             rooms: Vec::new(),
             bound_contexts: Vec::new(),
         }
+    }
+
+    /// The hook must not reach a mediator when only REST is on offer: the one attempt it makes is pinned to REST,
+    /// and its failure is the hook's result, not a cue to try the mediator session.
+    #[tokio::test]
+    async fn the_hook_connect_makes_one_rest_attempt_and_never_falls_back() {
+        use vta_sdk::session::TransportChoice;
+        let mut attempts = Vec::new();
+        let result = agent_config()
+            .connect_rest_only_with(|attempt| {
+                attempts.push(attempt.transport);
+                async {
+                    Err(vta_sdk::error::VtaError::Validation(
+                        "no REST endpoint".into(),
+                    ))
+                }
+            })
+            .await;
+        assert!(result.is_err(), "no REST endpoint is the hook's error");
+        assert_eq!(
+            attempts,
+            vec![TransportChoice::Rest],
+            "exactly one attempt, over REST; a second would be the mediator session"
+        );
+
+        // Control: the attempt the hook makes is the REST one the command path tries first, not its mediator rung.
+        let [rest, _didcomm] = agent_config().mailbox_free_attempts();
+        assert_eq!(rest.transport, TransportChoice::Rest);
     }
 
     #[test]

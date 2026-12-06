@@ -175,7 +175,17 @@ Check it any time:
 
 ```bash
 bin/vta-agent-memory doctor
+vta-agent-memory hcp connect --await-fetch [--from-site] [--label NAME] [--mediator-did DID]   # one scan, the VTA fetching (needs the `hcp` feature)
 ```
+
+`hcp connect --await-fetch` is the one-scan way to get an HCP grant without naming a VTA. It shows one code (a link and
+a QR) that names this agent, and your phone asks your VTA to fetch the grant request from the agent; once you approve
+it on the phone (it shows a match number), the grant is pushed to the agent and used as any grant is. The code
+expires after 10 minutes at most (exit status 4 if nothing was fetched); if the request is declined or the approval
+lapses, the command ends as not approved ("held"). It does not combine with `--vta-did` or `--await-vta`, and
+`hcp ask` does not take it. The agent signs in on its mediator under a fresh `did:peer` that is made for the run and
+never stored; the mediator is the one `--mediator-did` names or the configured VTA's DID document names, so one of
+the two must be available. It needs a VTA that supports `hcp/grants/fetch-request` and a Keyring that reads the code.
 
 ```
 config      ~/.config/vta-agent-memory/config.json
@@ -374,7 +384,7 @@ vta-agent-memory daemon [--turn-timeout S] -- <turn command> [args]   # headless
 vta-agent-memory daemon --provider NAME [--model M]   # headless, with a model CLI as the turn: claude, codex, ollama, llm
 vta-agent-memory pair [--force | --name NAME]  # with a pairing already working for this VTA, stops unless --force (replace it; the old entry is removed on the VTA once the new one is confirmed) or a new --name (a second agent)
 vta-agent-memory pair --notice-file FILE     # also write the pairing link and its outcome to FILE (owner-only), for a headless host
-vta-agent-memory room-session [--print] [-- <claude args>]   # start the room-only session (a paired agent's rooms)
+vta-agent-memory room-session [--print] [--share-login | --no-share-login] [-- <claude args>]   # the room-only session, by hand (optional: serve answers rooms in the background)
 vta-agent-memory recall [--query Q] [--type T] [--limit N] [--full] [--format text|json]
 vta-agent-memory list [--type T]
 vta-agent-memory forget <key>
@@ -387,7 +397,30 @@ vta-agent-memory doctor
 `room-session` starts a second Claude Code session that answers the owner's mentions in rooms, and nothing else: no
 memory tools, no memories loaded, room events only. **It signs in on its own.** It has a Claude Code configuration
 folder of its own, so its first run asks you to log in. A sign-in held in your environment (an `ANTHROPIC_*` key or
-an OAuth token variable) is not passed to it. `--print` shows the command, starting with `env -i`, without running it.
+an OAuth token variable) is not passed to it, unless you add `--share-login`: then `CLAUDE_CODE_OAUTH_TOKEN` (make one
+with `claude setup-token`) or `ANTHROPIC_API_KEY` is passed from your shell, so there is no second login, and the room
+session's use is billed to that account. Only the credential is passed; the room session keeps its own configuration
+folder, so your CLAUDE.md, plugins, hooks and history stay out. The token is never printed, `--print` included.
+`--print` shows the command, starting with `env -i`, without running it. With an API key, Claude Code may keep a short
+part of it in the room session's own configuration folder, separate from yours.
+
+**Room mentions are answered in the background.** While a paired agent has rooms, its `serve` (the plugin, started
+with your Claude Code session) answers each new room mention with one headless turn: `claude -p` with the room
+session's isolation (the room server alone and without its channel, no built-in tool, only `room_inbox` and
+`room_reply` allowed, the hook gate, its own configuration folder and a cleared environment). One turn runs at a time
+and is stopped after three minutes. So you need no second terminal; `room-session` stays available, and while it runs
+no turn is started. A turn signs in with the room session folder's own login (run `room-session` once and log in), or
+with your own credential once you chose `--share-login`, which is remembered (it holds no credential) until
+`--no-share-login`. Turns are billed to that account. A turn that does not answer (not signed in, say) is tried again
+after five minutes, and the log says why once. **At most 12 turns start in any hour**, counted across restarts
+(`room-session/turn-starts.json`); set `VTA_AGENT_MEMORY_ROOM_TURNS_PER_HOUR` in the shell Claude Code starts from to
+change it. Past the cap, mentions wait in the room inbox, are answered once the oldest turn of the hour ages out, and
+the log says so once. A room session started by hand waits for a turn already running to end, and a turn running when
+one starts is ended. An ended turn loses no mention: in a turn a room line passes only once its reply is queued (and
+the rest once the turn ends cleanly), so whatever it had not answered is shown to the next one; a reply it had already
+queued is written once, and answering it again is refused. A line that every turn shown it ends on without answering is
+passed over after three such turns, with one log line naming its room and number (never its text), so one line cannot
+use up the hour's turns; a turn that never read it, one not signed in say, does not count against it.
 
 `daemon` runs a paired agent with no terminal and no MCP host (agent connect step 7.19). It owns the agent's
 mediator session as `serve` does, so run one or the other for an agent, never both. Each message from your Keyring

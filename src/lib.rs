@@ -32,9 +32,12 @@ pub mod provenance;
 pub mod provider;
 pub mod record;
 pub mod room_server;
+pub mod room_turns;
 pub mod rooms;
 pub mod server;
 pub mod setup;
 pub mod slots;
 pub mod store;
+#[cfg(all(test, unix))]
+mod test_script;
 pub mod turn_memory;

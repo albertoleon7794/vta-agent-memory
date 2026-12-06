@@ -104,6 +104,63 @@ pub struct Listing {
     pub entries: Vec<Entry>,
     /// Entries that are not returned as memory, with why.
     pub refused: Vec<Refused>,
+    /// Items Keyring manages (`credential/…`), by key and label only; a body is read by `memory_get` alone.
+    pub credentials: Vec<CredentialItem>,
+}
+
+/// The key prefix of the items Keyring writes and manages: a credential presented to this agent.
+pub const CREDENTIAL_PREFIX: &str = "credential/";
+
+/// What the person is told when this agent tries to change a Keyring-managed item.
+pub const CREDENTIAL_MANAGED: &str =
+    "This item is managed by Keyring; ask the person to change it in Keyring.";
+
+/// Whether `key` names a Keyring-managed credential item.
+pub fn is_credential_key(key: &str) -> bool {
+    key.trim_start().starts_with(CREDENTIAL_PREFIX)
+}
+
+/// A Keyring-managed item as an automatic listing shows it: its key and a label, never its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialItem {
+    pub key: String,
+    /// The key's id, percent-decoded and cut to a short single line.
+    pub label: String,
+}
+
+impl CredentialItem {
+    pub fn of_key(key: &str) -> Self {
+        let id = key.strip_prefix(CREDENTIAL_PREFIX).unwrap_or(key);
+        let mut bytes = Vec::with_capacity(id.len());
+        let raw = id.as_bytes();
+        let mut i = 0;
+        while i < raw.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            if raw[i] == b'%'
+                && i + 2 < raw.len()
+                && let (Some(h), Some(l)) = (hex(raw[i + 1]), hex(raw[i + 2]))
+            {
+                bytes.push((h * 16 + l) as u8);
+                i += 3;
+            } else {
+                bytes.push(raw[i]);
+                i += 1;
+            }
+        }
+        let label: String = String::from_utf8_lossy(&bytes)
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(120)
+            .collect();
+        Self {
+            key: key.to_string(),
+            label,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({ "key": self.key, "label": self.label, "managedBy": "Keyring" })
+    }
 }
 
 /// What a recall found: ranked hits, and every entry in scope that was refused.
@@ -114,6 +171,8 @@ pub struct Recall {
     /// Entries in the recalled scope that were refused, whether or not they
     /// would have matched — a refused record is worth knowing about either way.
     pub refused: Vec<Refused>,
+    /// Keyring-managed items in scope, by key and label only.
+    pub credentials: Vec<CredentialItem>,
 }
 
 /// What a read across every bound memory found.
@@ -135,6 +194,8 @@ pub struct BoundRecall {
     pub refused: Vec<Refused>,
     /// Memories that could not be read, with why.
     pub unavailable: Vec<(String, String)>,
+    /// Keyring-managed items in any memory read, by key and label only.
+    pub credentials: Vec<CredentialItem>,
 }
 
 impl Store {
@@ -276,6 +337,7 @@ impl Store {
             out.hits
                 .extend(recall.hits.into_iter().map(|h| (memory.clone(), h)));
             out.refused.extend(recall.refused);
+            out.credentials.extend(recall.credentials);
         }
         out.hits.sort_by(|a, b| best_first(&a.1, &b.1));
         out.hits.truncate(limit);
@@ -730,6 +792,11 @@ impl Store {
             // One level down from the envelope, tolerance is right: a key that
             // is not `<type>/<slug>` belongs to something else writing into the
             // same context, and skipping it keeps `list` total.
+            if is_credential_key(&raw) {
+                // Key and label only: the body is never read into a listing.
+                listing.credentials.push(CredentialItem::of_key(&raw));
+                continue;
+            }
             let Ok(key) = MemoryKey::parse(&raw) else {
                 tracing::debug!(key = %raw, "skipping entry with an unrecognised key shape");
                 continue;
@@ -792,7 +859,11 @@ impl Store {
         kind: Option<MemoryType>,
         limit: usize,
     ) -> anyhow::Result<Recall> {
-        let Listing { entries, refused } = self.list_of_type(kind).await?;
+        let Listing {
+            entries,
+            refused,
+            credentials,
+        } = self.list_of_type(kind).await?;
         let entries = entries
             .into_iter()
             .filter(|e| e.standing.recallable())
@@ -805,7 +876,21 @@ impl Store {
             hits.retain(|h| h.score > 0);
         }
         hits.truncate(limit);
-        Ok(Recall { hits, refused })
+        Ok(Recall {
+            hits,
+            refused,
+            credentials,
+        })
+    }
+
+    /// A Keyring-managed item's body, as stored (UTF-8 text), or `None` if absent. Only an explicit `memory_get` of
+    /// the key reads it: no listing or recall does.
+    pub async fn get_credential(&self, key: &str) -> anyhow::Result<Option<(String, u64)>> {
+        anyhow::ensure!(
+            is_credential_key(key),
+            "`{key}` is not a Keyring-managed item"
+        );
+        self.get_raw(key).await
     }
 
     /// One memory by key, or `None` if absent — one `vta/memory/get/0.2`.
@@ -990,6 +1075,25 @@ fn decode_page(resp: Value) -> anyhow::Result<Page> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn credential_label_is_cleaned_decoded_and_capped() {
+        let label = |id: &str| CredentialItem::of_key(&format!("credential/{id}")).label;
+        // Encoded newline, NUL and carriage return become spaces: one line, no injection.
+        assert_eq!(label("a%0Ab"), "a b");
+        assert_eq!(label("a%00b"), "a b");
+        assert_eq!(label("a%0D%0Ab"), "a  b");
+        // Raw control characters too.
+        assert_eq!(label("a\nb"), "a b");
+        // Invalid UTF-8 becomes U+FFFD rather than failing.
+        assert_eq!(label("a%FFb"), "a\u{FFFD}b");
+        // A truncated or non-hex escape is left as it is.
+        assert_eq!(label("a%4"), "a%4");
+        assert_eq!(label("%zz"), "%zz");
+        // Cut to 120 characters, counting characters and not bytes.
+        assert_eq!(label(&"x".repeat(500)).chars().count(), 120);
+        assert_eq!(label(&"\u{e9}".repeat(500)).chars().count(), 120);
+    }
+
     use super::*;
     use crate::record::MemoryRecord;
 

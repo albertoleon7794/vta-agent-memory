@@ -32,7 +32,18 @@ pub fn session_key_for_hcp(vta_did: &str) -> String {
 #[derive(Clone)]
 pub struct HcpIdentity {
     pub did: String,
+    /// The Ed25519 signing key.
     private_key_multibase: String,
+    /// A `did:peer` identity's keys (the one-scan fetch's, [`HcpIdentity::mint_peer`]); `None` for a `did:key`.
+    peer: Option<PeerKeys>,
+}
+
+/// What a `did:peer` identity needs beyond its signing key: the verification method its proofs name, and every
+/// secret (signing and key agreement) for its TSP session.
+#[derive(Clone)]
+struct PeerKeys {
+    verification_method: String,
+    secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
 }
 
 impl std::fmt::Debug for HcpIdentity {
@@ -44,6 +55,10 @@ impl std::fmt::Debug for HcpIdentity {
     }
 }
 
+/// The `did:peer` service type that names the mediator carrying the identity's TSP traffic (`TSPTransport` once
+/// resolved; affinidi-did-common's abbreviation).
+pub const PEER_TSP_SERVICE: &str = "tsp";
+
 impl HcpIdentity {
     /// A freshly minted identity, kept in memory only: the one-scan connect shows its `did:key` before the VTA is
     /// known, so it cannot be stored under a VTA yet.
@@ -53,13 +68,63 @@ impl HcpIdentity {
         Ok(Self {
             did,
             private_key_multibase,
+            peer: None,
         })
+    }
+
+    /// A freshly minted `did:peer` identity, kept in memory only, for the one-scan fetch: the site the VTA fetches
+    /// the request from and pushes the grant to must be reachable from its DID, which a `did:key` is not. One
+    /// Ed25519 verification key (`#key-1`, which signs), one X25519 key agreement key (`#key-2`), and one `tsp`
+    /// service naming `mediator_did`, so the VTA reaches it over TSP through that mediator.
+    pub fn mint_peer(mediator_did: &str) -> anyhow::Result<Self> {
+        use affinidi_tdk::dids::{DID, KeyType, PeerKeyRole, PeerService, PeerServiceEndpoint};
+        let (did, secrets) = DID::generate_did_peer_with_services(
+            vec![
+                (PeerKeyRole::Verification, KeyType::Ed25519),
+                (PeerKeyRole::Encryption, KeyType::X25519),
+            ],
+            Some(vec![PeerService {
+                type_: PEER_TSP_SERVICE.to_string(),
+                endpoint: PeerServiceEndpoint::Uri(mediator_did.to_string()),
+                id: None,
+            }]),
+        )
+        .map_err(|e| anyhow::anyhow!("minting the HCP identity's peer address: {e}"))?;
+        let signing = secrets
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("the peer address has no signing key"))?;
+        let private_key_multibase = signing
+            .get_private_keymultibase()
+            .map_err(|e| anyhow::anyhow!("the peer address's signing key: {e}"))?;
+        Ok(Self {
+            peer: Some(PeerKeys {
+                verification_method: signing.id.clone(),
+                secrets: secrets.clone(),
+            }),
+            did,
+            private_key_multibase,
+        })
+    }
+
+    /// Whether this is a `did:peer` identity ([`HcpIdentity::mint_peer`]).
+    pub fn is_peer(&self) -> bool {
+        self.peer.is_some()
     }
 
     /// The key that signs this identity's documents.
     pub fn holder_key(&self) -> anyhow::Result<HolderKey> {
-        HolderKey::from_did_key(&self.did, &self.private_key_multibase)
-            .map_err(|e| anyhow::anyhow!("the HCP identity's key cannot sign: {e}"))
+        match &self.peer {
+            Some(p) => HolderKey::new(&p.verification_method, &self.private_key_multibase),
+            None => HolderKey::from_did_key(&self.did, &self.private_key_multibase),
+        }
+        .map_err(|e| anyhow::anyhow!("the HCP identity's key cannot sign: {e}"))
+    }
+
+    /// A `did:peer` identity's secrets, for its TSP session; `None` for a `did:key`, whose secrets the SDK derives.
+    pub(crate) fn peer_secrets(
+        &self,
+    ) -> Option<Vec<affinidi_tdk::secrets_resolver::secrets::Secret>> {
+        self.peer.as_ref().map(|p| p.secrets.clone())
     }
 
     /// The private key, for the one place that needs it: opening the identity's TSP session.
@@ -87,6 +152,7 @@ pub fn load_or_create(store: &SessionStore, vta_did: &str) -> anyhow::Result<(Hc
             HcpIdentity {
                 did: s.client_did,
                 private_key_multibase: s.private_key_multibase,
+                peer: None,
             },
             false,
         ));
@@ -100,6 +166,7 @@ pub fn load_or_create(store: &SessionStore, vta_did: &str) -> anyhow::Result<(Hc
         HcpIdentity {
             did,
             private_key_multibase,
+            peer: None,
         },
         true,
     ))

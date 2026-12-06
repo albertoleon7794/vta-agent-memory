@@ -39,6 +39,9 @@ use vta_agent_memory::store::Store;
 /// written by another tool, so the rendered total needs a bound of its own.
 const MAX_HOOK_CONTEXT_BYTES: usize = 32 * 1024;
 
+/// The longest key `render_credentials` prints, in characters.
+const MAX_CREDENTIAL_KEY_CHARS: usize = 200;
+
 /// Room kept free for the truncation marker, so adding it cannot break the cap.
 const TRUNCATION_MARKER_RESERVE: usize = 256;
 
@@ -66,8 +69,9 @@ enum Command {
         #[arg(long)]
         room: bool,
         /// For an MCP host other than Claude Code (plan §3.18, step 7.24): no channel is declared and no event is
-        /// pushed; the host polls the `inbox` tool for the owner's messages and answers with `reply`.
-        #[arg(long, conflicts_with = "room")]
+        /// pushed; the host polls the `inbox` tool for the owner's messages and answers with `reply`. With `--room`
+        /// (a headless room turn): the room inbox moves only when `room_inbox` reads it.
+        #[arg(long)]
         no_channel: bool,
     },
 
@@ -103,14 +107,25 @@ enum Command {
     },
 
     /// Start the room-only session (plan D56): Claude Code with only the room server, in room mode, so the room
-    /// replies never see the owner's memories. Arguments after `--` go to Claude Code as they are.
+    /// replies never see the owner's memories. Arguments after `--` go to Claude Code as they are. Optional: `serve`
+    /// answers room mentions in the background with the same isolation, and starts none while this session runs.
     ///
     /// It signs in on its own: it has a Claude Code configuration folder of its own, so its first run asks you to log
-    /// in, and a sign-in held in your environment (an ANTHROPIC_* key or an OAuth token variable) is not passed to it.
+    /// in, and a sign-in held in your environment (an ANTHROPIC_* key or an OAuth token variable) is not passed to it,
+    /// unless you pass `--share-login`.
     RoomSession {
         /// Print the command and write the room server's configuration, without starting Claude Code.
         #[arg(long)]
         print: bool,
+        /// Sign the room session in with your own Claude credential instead of a second login: passes
+        /// CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) or ANTHROPIC_API_KEY from this shell, and nothing else of
+        /// your Claude Code setup. Its use is then billed to that account. The token is never printed. The choice is
+        /// remembered for the background room turns (it holds no credential) until `--no-share-login`.
+        #[arg(long, conflicts_with = "no_share_login")]
+        share_login: bool,
+        /// Stop sharing your sign-in: the background room turns use the room session's own login again.
+        #[arg(long)]
+        no_share_login: bool,
         /// More arguments for Claude Code.
         #[arg(last = true)]
         claude_args: Vec<String>,
@@ -388,14 +403,20 @@ enum HcpAction {
 #[derive(clap::Args, Debug)]
 struct HcpConnectArgs {
     /// The VTA to ask (default: this machine's configured VTA).
-    #[arg(long, value_name = "DID", conflicts_with = "await_vta")]
+    #[arg(long, value_name = "DID", conflicts_with_all = ["await_vta", "await_fetch"])]
     vta_did: Option<String>,
     /// One scan: do not name a VTA. Show one code; your phone says which VTA to ask, and the request goes to it. Gives
     /// up when the code expires (10 minutes at most). Exit status 3 when your phone said no, 4 when no answer came in
     /// time. Only for `connect`.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "await_fetch")]
     await_vta: bool,
-    /// The site name your phone shows with the code of `--await-vta`.
+    /// One scan, the VTA fetching: do not name a VTA. Show one code naming this agent; your phone asks your VTA to
+    /// fetch the request from this agent, and the grant is pushed here once you approve. Gives up when the code
+    /// expires (10 minutes at most) with exit status 4. Only for `connect`. Needs a VTA with hcp/grants/fetch-request
+    /// and a Keyring that reads the code (`/vti/flow/hcp-fetch/0.1`).
+    #[arg(long)]
+    await_fetch: bool,
+    /// The site name your phone shows with the code of `--await-vta` or `--await-fetch`.
     #[arg(long, value_name = "NAME", default_value = "AI agent")]
     label: String,
     /// The mediator the HCP identity connects through (default: the one the VTA's DID document names).
@@ -592,7 +613,10 @@ async fn main() -> anyhow::Result<()> {
             room: false,
             no_channel,
         } => serve(&config_path, !no_channel).await,
-        Command::Serve { room: true, .. } => serve_room(&config_path).await,
+        Command::Serve {
+            room: true,
+            no_channel,
+        } => serve_room(&config_path, !no_channel).await,
         Command::Daemon {
             turn_timeout,
             provider,
@@ -641,9 +665,18 @@ async fn main() -> anyhow::Result<()> {
             };
             daemon(&config_path, turn, input, memory).await
         }
-        Command::RoomSession { print, claude_args } => {
-            room_session(&config_path, print, &claude_args)
-        }
+        Command::RoomSession {
+            print,
+            share_login,
+            no_share_login,
+            claude_args,
+        } => room_session(
+            &config_path,
+            print,
+            share_login,
+            no_share_login,
+            &claude_args,
+        ),
         Command::HookGate => hook_gate(),
         #[cfg(unix)]
         Command::MemoryBridge => vta_agent_memory::turn_memory::bridge(&config_path).await,
@@ -730,6 +763,7 @@ async fn hcp(config_path: &std::path::Path, action: HcpAction) -> anyhow::Result
         HcpAction::Connect { args } => hcp_owner(config_path, args, None).await,
         HcpAction::Ask { args, questions } => {
             anyhow::ensure!(!args.await_vta, "`--await-vta` is for `hcp connect`");
+            anyhow::ensure!(!args.await_fetch, "`--await-fetch` is for `hcp connect`");
             hcp_owner(config_path, args, Some(questions)).await
         }
     }
@@ -772,16 +806,6 @@ async fn hcp_owner(
         identity = Some(id);
         thread_id = Some(thread);
     }
-    let mut owner = owner::open_as(
-        &owner::Options {
-            config_path: config_path.to_path_buf(),
-            vta_did,
-            mediator_did: args.mediator_did,
-        },
-        identity,
-        &mut talk,
-    )
-    .await?;
     let ask = Ask {
         categories: args.categories,
         purpose: args.purpose,
@@ -797,8 +821,45 @@ async fn hcp_owner(
     } else {
         Default::default()
     };
-    let paired = match &thread_id {
-        Some(thread_id) => {
+    // One scan, the VTA fetching: the owner is built on the socket the VTA fetched on.
+    let mut fetched = None;
+    let mut owner = if args.await_fetch {
+        let (owner, leg_b) = hcp_await_fetch(
+            config_path,
+            args.mediator_did.as_deref(),
+            &args.label,
+            origin,
+            qr,
+            &mut talk,
+        )
+        .await?;
+        fetched = Some(leg_b);
+        owner
+    } else {
+        owner::open_as(
+            &owner::Options {
+                config_path: config_path.to_path_buf(),
+                vta_did,
+                mediator_did: args.mediator_did,
+            },
+            identity,
+            &mut talk,
+        )
+        .await?
+    };
+    let paired = match (&fetched, &thread_id) {
+        (Some(leg_b), _) => {
+            cli_hcp::pair_fetched(
+                &owner.agent,
+                leg_b,
+                &ask.request(),
+                fancy,
+                &mut talk,
+                &owner.paths,
+            )
+            .await?
+        }
+        (None, Some(thread_id)) => {
             cli_hcp::pair_on_thread(
                 &owner.agent,
                 &ask.request(),
@@ -810,7 +871,7 @@ async fn hcp_owner(
             )
             .await?
         }
-        None => {
+        (None, None) => {
             cli_hcp::pair_for(
                 &owner.agent,
                 &ask.request(),
@@ -940,6 +1001,78 @@ async fn hcp_await_vta(
     }
 }
 
+/// `hcp connect --await-fetch`, the first half: a fresh `did:peer` HCP identity on the mediator, one code on stderr,
+/// and the VTA's fetch of the request. Answers the owner, built on the socket the VTA fetched on, and the fetch to
+/// answer. A code that expired ends the process with status 4 once the socket is shut.
+#[cfg(feature = "hcp")]
+async fn hcp_await_fetch(
+    config_path: &std::path::Path,
+    mediator_did: Option<&str>,
+    label: &str,
+    origin: vta_agent_memory::connect::hcp::link::LinkOrigin,
+    qr: vta_agent_memory::cli_hcp::Qr,
+    talk: &mut (dyn std::io::Write + Send),
+) -> anyhow::Result<(
+    vta_agent_memory::cli_hcp::owner::Owner,
+    vta_agent_memory::hcp::fetch::LegB,
+)> {
+    use vta_agent_memory::cli_hcp::owner;
+    use vta_agent_memory::connect::hcp::fetch_code::{
+        EXIT_EXPIRED, FetchCode, Fetched, MAX_LIFETIME_SECS,
+    };
+    use vta_agent_memory::connect::hcp::identity::HcpIdentity;
+    use vta_agent_memory::connect::hcp::tsp::SiteSession;
+    let mediator = match mediator_did {
+        Some(m) => m.to_string(),
+        None => {
+            let vta = owner::vta_did(config_path, None).map_err(|e| {
+                anyhow::anyhow!(
+                    "no mediator for the agent's address ({e}): pass one with --mediator-did"
+                )
+            })?;
+            vta_agent_memory::setup::discover_didcomm_endpoint(&vta, None, None)
+                .await?
+                .0
+        }
+    };
+    let identity = HcpIdentity::mint_peer(&mediator)?;
+    // The VTA is not known yet; `vta_did` is set once it fetches.
+    let mut connect = owner::sdk_connect(&identity, &mediator, "");
+    let site = SiteSession::open(&connect)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let code = FetchCode::new(&identity.did, label, chrono::Utc::now(), MAX_LIFETIME_SECS)?
+        .with_origin(origin);
+    let resolver = match vta_sdk::resolver::shared_did_resolver_from_env().await {
+        Ok(r) => vta_sdk::trust_task_proof::TrustTaskVmResolver::new(r),
+        Err(e) => anyhow::bail!("no DID resolver for the VTA's proofs: {e}"),
+    };
+    let fetched = vta_agent_memory::cli_hcp::await_fetch_shown(
+        &site,
+        &code,
+        &identity.holder_key()?,
+        &resolver,
+        qr,
+        talk,
+        &vta_agent_memory::hcp::clock::SystemClock,
+    )
+    .await;
+    let leg_b = match fetched {
+        Ok(Fetched::Fetch(leg_b)) => *leg_b,
+        Ok(Fetched::Expired) => {
+            site.shutdown().await;
+            std::process::exit(EXIT_EXPIRED);
+        }
+        Err(e) => {
+            site.shutdown().await;
+            return Err(e);
+        }
+    };
+    connect.vta_did = leg_b.vta_did.clone();
+    let owner = owner::open_fetched(config_path, identity, site, connect, talk).await?;
+    Ok((owner, leg_b))
+}
+
 /// Open the configured store. Every non-setup subcommand starts here.
 ///
 /// An operator-login config is refused before connecting unless the
@@ -981,10 +1114,12 @@ async fn open_with(
 }
 
 /// The room-only session's server (plan D56): no VTA connection, no key, no memory tools.
-async fn serve_room(config_path: &std::path::Path) -> anyhow::Result<()> {
-    let service = vta_agent_memory::room_server::RoomMcp::new(config_path)
-        .serve(stdio())
-        .await?;
+async fn serve_room(config_path: &std::path::Path, channel: bool) -> anyhow::Result<()> {
+    let mut server = vta_agent_memory::room_server::RoomMcp::new(config_path);
+    if !channel {
+        server = server.without_channel();
+    }
+    let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
 }
@@ -994,16 +1129,59 @@ async fn serve_room(config_path: &std::path::Path) -> anyhow::Result<()> {
 fn room_session(
     config_path: &std::path::Path,
     print: bool,
+    share_login: bool,
+    no_share_login: bool,
     claude_args: &[String],
 ) -> anyhow::Result<()> {
-    use vta_agent_memory::room_server::{room_session_command, shown};
+    use vta_agent_memory::room_server::{room_session_command, set_sharing_login, shown};
     let exe = std::env::current_exe()?;
-    let mut command = room_session_command(&exe, config_path, claude_args)?;
+    let mut command = room_session_command(&exe, config_path, claude_args, share_login)?;
+    // The choice is kept for the background room turns too (it holds no credential): set by --share-login once a
+    // token was found, and cleared by --no-share-login. `--print` only shows the command and changes nothing.
+    match (print, share_login, no_share_login) {
+        (false, true, _) => set_sharing_login(config_path, true)?,
+        (false, _, true) => set_sharing_login(config_path, false)?,
+        _ => {}
+    }
     let text = shown(&command);
     if print {
         println!("{text}");
         return Ok(());
     }
+    // While this session runs, `serve` starts no background room turn, so the two never read the room inbox at once.
+    // Its own lock first (no new turn starts, and a turn in flight is ended by the runner), then the turn-running
+    // lock, held for the whole session: a turn that started first ends before this session reads anything.
+    use vta_agent_memory::room_turns::{SessionLock, TURN_TIMEOUT};
+    // `serve`'s runner looks at this lock once a second, holding it for that instant: a few short tries tell that look
+    // from a session that is really running.
+    let mut tries = 0;
+    let _lock = loop {
+        if let Some(l) = SessionLock::try_acquire(config_path, SessionLock::INTERACTIVE)? {
+            break l;
+        }
+        tries += 1;
+        if tries >= 15 {
+            anyhow::bail!("another room session is already running for this agent");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    let deadline = std::time::Instant::now() + TURN_TIMEOUT + std::time::Duration::from_secs(30);
+    let mut said = false;
+    let _no_turn = loop {
+        if let Some(l) = SessionLock::try_acquire(config_path, SessionLock::TURN_RUNNING)? {
+            break l;
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("a background room turn is still running; try again in a minute");
+        }
+        if !said {
+            eprintln!(
+                "A background room turn is finishing; the room session starts when it has ended."
+            );
+            said = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
     let status = command.status().map_err(|e| {
         anyhow::anyhow!(
             "Claude Code (`claude`) could not be started: {e}. Run it yourself:\n  {text}"
@@ -1125,6 +1303,39 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
         })
     });
 
+    // Headless room turns (Alberto, 2026-12-05): this `serve` answers room mentions in the background, one `claude -p`
+    // turn at a time, while no interactive room session runs. Each turn has the room session's isolation (D56).
+    let turns_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let turns = match (paired.is_some(), std::env::current_exe()) {
+        (true, Ok(exe)) => {
+            let config_path = config_path.to_path_buf();
+            let stop = turns_stop.clone();
+            Some(tokio::spawn(async move {
+                let runner = vta_agent_memory::room_turns::TurnRunner {
+                    program: "claude".into(),
+                    exe,
+                    config_path,
+                    timeout: vta_agent_memory::room_turns::TURN_TIMEOUT,
+                    backoff: vta_agent_memory::room_turns::TURN_BACKOFF,
+                    // Every turn bills the account the room session signs in with: a rolling cap, kept across restarts.
+                    per_window: vta_agent_memory::room_turns::turns_per_hour(
+                        std::env::var(vta_agent_memory::room_turns::TURNS_PER_HOUR_ENV)
+                            .ok()
+                            .as_deref(),
+                    ),
+                    window: vta_agent_memory::room_turns::TURN_WINDOW,
+                };
+                vta_agent_memory::room_turns::keep_turns(
+                    &runner,
+                    || std::env::vars_os().collect(),
+                    &stop,
+                )
+                .await
+            }))
+        }
+        _ => None,
+    };
+
     // A paired agent's one mediator session: owned here, in the background, so `serve` starts whatever the VTA does.
     let owner = paired.map(|_| {
         let lazy = lazy.clone();
@@ -1158,6 +1369,10 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
         let _ = owner.await;
     }
     rooms_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    turns_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(turns) = turns {
+        let _ = turns.await;
+    }
     if let Some(rooms) = rooms {
         // It looks at the flag at least once a second between passes.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rooms).await;
@@ -1364,26 +1579,47 @@ async fn run_rooms(
             return;
         }
     };
-    room_poll::run_rooms(
-        config_path,
-        &host,
-        stop,
-        room_read::POLL_INTERVAL,
-        || async {
-            let store = lazy.store().await?;
-            // Read from the session store on every pass, so a key the VTA rotated is used at once. Missing, it is
-            // a warning: the rooms are not read until it is there.
-            let (key, agent_did) = agent_key(lazy, session_key).await.inspect_err(|e| {
-                tracing::warn!(error = %e, "this agent's key is not available, so the rooms are not read")
-            })?;
-            Ok(room_poll::Linked {
-                vta: room_poll::StoreVta(store),
-                key,
-                agent_did,
-            })
-        },
-    )
-    .await;
+    use vta_agent_memory::connect::room_watch;
+    // The watch address (rooms/watch): a mailbox on the agent's mediator, open while rooms are offered, whose signals
+    // read the rooms at once. The poll's cadence stays, so without it the rooms are read as before. Both end on `stop`.
+    let watch = room_watch::SharedMailbox::default();
+    tokio::join!(
+        room_poll::run_rooms_watched(
+            config_path,
+            &host,
+            stop,
+            room_read::POLL_INTERVAL,
+            || async {
+                let store = lazy.store().await?;
+                // Read from the session store on every pass, so a key the VTA rotated is used at once. Missing, it is
+                // a warning: the rooms are not read until it is there.
+                let (key, agent_did) = agent_key(lazy, session_key).await.inspect_err(|e| {
+                    tracing::warn!(error = %e, "this agent's key is not available, so the rooms are not read")
+                })?;
+                Ok(room_poll::Linked {
+                    vta: room_poll::StoreVta(store),
+                    key,
+                    agent_did,
+                })
+            },
+            &watch,
+        ),
+        room_watch::keep_mailbox(
+            config_path,
+            || async {
+                let cfg = lazy.config().await?;
+                Ok(vta_agent_memory::setup::discover_didcomm_endpoint(
+                    cfg.identity.vta_did(),
+                    None,
+                    None,
+                )
+                .await?
+                .0)
+            },
+            &watch,
+            stop,
+        ),
+    );
 }
 
 /// `K_a`'s signing key and DID, from the session store.
@@ -1589,12 +1825,18 @@ async fn recall(
         let recall = finish(store, result).await?;
         unreadable(&recall.unavailable, hook_mode);
         let entries: Vec<_> = recall.hits.iter().map(|(_, h)| &h.entry).collect();
-        let empty = entries.is_empty() && recall.refused.is_empty();
+        let empty =
+            entries.is_empty() && recall.refused.is_empty() && recall.credentials.is_empty();
         let cap = hook_mode.then_some(MAX_HOOK_CONTEXT_BYTES);
-        Ok::<_, anyhow::Error>((
-            render_memories(&memories, entries, &recall.refused, full, cap),
-            empty,
-        ))
+        let body = recall_body(
+            &memories,
+            entries,
+            &recall.refused,
+            &recall.credentials,
+            full,
+            cap,
+        );
+        Ok::<_, anyhow::Error>((body, empty))
     }
     .await;
 
@@ -1624,6 +1866,26 @@ async fn recall(
     Ok(())
 }
 
+/// The text `recall` prints: the memories, then the Keyring-managed items. The credentials block is bounded by its
+/// own line limits and is rendered first, so the memories get what is left of `cap` and the whole stays within it.
+fn recall_body(
+    memories: &str,
+    entries: Vec<&record::Entry>,
+    refused: &[Refused],
+    credentials: &[vta_agent_memory::store::CredentialItem],
+    full: bool,
+    cap: Option<usize>,
+) -> String {
+    let block = render_credentials(credentials);
+    if entries.is_empty() && refused.is_empty() && !credentials.is_empty() {
+        return block;
+    }
+    let cap = cap.map(|c| c.saturating_sub(block.len()));
+    let mut body = render_memories(memories, entries, refused, full, cap);
+    body.push_str(&block);
+    body
+}
+
 async fn list(config_path: &std::path::Path, kind: Option<String>) -> anyhow::Result<()> {
     let (_cfg, store) = open(config_path).await?;
     let kind = parse_kind(kind.as_deref())?;
@@ -1632,15 +1894,17 @@ async fn list(config_path: &std::path::Path, kind: Option<String>) -> anyhow::Re
     let spanned = finish(store, result).await?;
     unreadable(&spanned.unavailable, false);
     // In bound order, each memory in key order.
-    let (mut entries, mut refused) = (Vec::new(), Vec::new());
+    let (mut entries, mut refused, mut credentials) = (Vec::new(), Vec::new(), Vec::new());
     for (_, mut listing) in spanned.found {
         listing.entries.sort_by_key(|e| e.key.to_string());
         entries.extend(listing.entries);
         refused.extend(listing.refused);
+        credentials.extend(listing.credentials);
     }
     println!(
-        "{}",
-        render_memories(&memories, entries.iter().collect(), &refused, false, None)
+        "{}{}",
+        render_memories(&memories, entries.iter().collect(), &refused, false, None),
+        render_credentials(&credentials)
     );
     Ok(())
 }
@@ -1659,6 +1923,9 @@ fn unreadable(unavailable: &[(String, String)], hook_mode: bool) {
 }
 
 async fn forget(config_path: &std::path::Path, key: &str) -> anyhow::Result<()> {
+    if vta_agent_memory::store::is_credential_key(key) {
+        anyhow::bail!(vta_agent_memory::store::CREDENTIAL_MANAGED);
+    }
     let (_cfg, store) = open(config_path).await?;
     let parsed = MemoryKey::parse(key)?;
     let result = store.forget(&parsed).await;
@@ -2094,6 +2361,40 @@ fn render_memories(
         ));
     }
     fence.wrap(&out)
+}
+
+/// The Keyring-managed items a recall or list found, by key and label only: never a body, which `memory_get` of
+/// the key returns on request. Empty when there are none. Fenced like every other listed text.
+fn render_credentials(items: &[vta_agent_memory::store::CredentialItem]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "# Items managed by Keyring\n\nRead one with `memory_get` when it is needed; they cannot be \
+         changed here.\n",
+    );
+    for c in items.iter().take(50) {
+        // The key is stored text like any other: no control characters (a newline would end the line, a backtick
+        // the code span) and a bounded length. The label is already cleaned and capped by `of_key`.
+        let key: String = c
+            .key
+            .chars()
+            .map(|ch| {
+                if ch.is_control() || ch == '`' {
+                    ' '
+                } else {
+                    ch
+                }
+            })
+            .take(MAX_CREDENTIAL_KEY_CHARS)
+            .collect();
+        out.push_str(&format!("\n- `{key}` — {}", c.label));
+    }
+    if items.len() > 50 {
+        out.push_str(&format!("\n- … and {} more", items.len() - 50));
+    }
+    out.push('\n');
+    format!("\n{}", Fence::new(Provenance::Context).wrap(&out))
 }
 
 /// The longest prefix of `s` that is at most `max` bytes and ends on a char
@@ -2728,6 +3029,117 @@ fn print_setup_outcome(o: &setup::SetupOutcome) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_render_as_key_and_label_inside_a_fence() {
+        use vta_agent_memory::store::CredentialItem;
+        assert_eq!(render_credentials(&[]), "");
+        let out = render_credentials(&[CredentialItem::of_key("credential/school%20id")]);
+        assert!(
+            out.contains("`credential/school%20id` — school id"),
+            "{out}"
+        );
+        assert!(out.contains("memory_get"), "{out}");
+    }
+    #[test]
+    fn credential_key_is_sanitised_and_capped() {
+        use vta_agent_memory::store::CredentialItem;
+        let out = render_credentials(&[CredentialItem::of_key("credential/a\nb`c\u{7}d")]);
+        assert!(out.contains("`credential/a b c d` — "), "{out}");
+        let long = format!("credential/{}", "k".repeat(5000));
+        let out = render_credentials(&[CredentialItem::of_key(&long)]);
+        let line = out.lines().find(|l| l.starts_with("- `")).expect("a line");
+        assert!(line.len() < 200 + 120 + 20, "{} bytes", line.len());
+        assert!(out.len() < 1024, "{} bytes", out.len());
+    }
+
+    #[test]
+    fn more_than_fifty_credentials_are_summarised() {
+        use vta_agent_memory::store::CredentialItem;
+        let items: Vec<_> = (0..53)
+            .map(|i| CredentialItem::of_key(&format!("credential/id{i}")))
+            .collect();
+        let out = render_credentials(&items);
+        assert_eq!(out.matches("\n- `credential/").count(), 50, "{out}");
+        assert!(out.contains("- … and 3 more"), "{out}");
+        let exactly: Vec<_> = items.into_iter().take(50).collect();
+        assert!(!render_credentials(&exactly).contains("more"));
+    }
+
+    #[test]
+    fn hook_output_with_credentials_only_has_no_memories_section() {
+        use vta_agent_memory::store::{CredentialItem, Recall};
+        let recall = Recall {
+            credentials: vec![CredentialItem::of_key("credential/school%20id")],
+            ..Default::default()
+        };
+        let out = recall_body(
+            "proj",
+            vec![],
+            &recall.refused,
+            &recall.credentials,
+            false,
+            Some(MAX_HOOK_CONTEXT_BYTES),
+        );
+        assert!(out.contains("Items managed by Keyring"), "{out}");
+        assert!(
+            out.contains("`credential/school%20id` — school id"),
+            "{out}"
+        );
+        assert!(!out.contains("Stored memories"), "{out}");
+    }
+
+    #[test]
+    fn hook_output_with_long_keys_stays_under_the_cap() {
+        use vta_agent_memory::store::{CredentialItem, Recall};
+        let body = "b".repeat(record::MAX_BODY_BYTES);
+        let entries: Vec<Entry> = (0..100)
+            .map(|i| entry(MemoryType::Project, &format!("m{i}"), "d", &body))
+            .collect();
+        let recall = Recall {
+            credentials: (0..60)
+                .map(|i| CredentialItem::of_key(&format!("credential/{i}{}", "k".repeat(50_000))))
+                .collect(),
+            ..Default::default()
+        };
+        let out = recall_body(
+            "proj",
+            entries.iter().collect(),
+            &recall.refused,
+            &recall.credentials,
+            true,
+            Some(MAX_HOOK_CONTEXT_BYTES),
+        );
+        assert!(
+            out.len() <= MAX_HOOK_CONTEXT_BYTES,
+            "{} bytes is over the cap",
+            out.len()
+        );
+        assert!(out.contains("Items managed by Keyring"));
+        assert!(out.contains("and 10 more"));
+    }
+
+    #[tokio::test]
+    async fn cli_forget_refuses_a_credential_key_before_opening_anything() {
+        let err = forget(
+            std::path::Path::new("/nonexistent/config.toml"),
+            "credential/abc",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), vta_agent_memory::store::CREDENTIAL_MANAGED);
+        let padded = forget(
+            std::path::Path::new("/nonexistent/config.toml"),
+            "  credential/abc",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            padded.to_string(),
+            vta_agent_memory::store::CREDENTIAL_MANAGED
+        );
+    }
+
     use record::{Entry, MemoryRecord};
 
     fn entry(kind: MemoryType, name: &str, desc: &str, body: &str) -> Entry {
@@ -2966,6 +3378,19 @@ mod tests {
             .is_err(),
             "a VTA DID with --await-vta stays a conflict even with --from-site"
         );
+    }
+
+    /// `--await-fetch` (the one-scan fetch) parses with `--from-site`, and names no VTA: it conflicts with
+    /// `--vta-did` and with `--await-vta`.
+    #[cfg(feature = "hcp")]
+    #[test]
+    fn hcp_connect_takes_await_fetch_alone_or_with_from_site() {
+        let base = ["vta-agent-memory", "hcp", "connect"];
+        let args = |extra: &[&'static str]| [&base[..], extra].concat();
+        assert!(Cli::try_parse_from(args(&["--await-fetch"])).is_ok());
+        assert!(Cli::try_parse_from(args(&["--await-fetch", "--from-site"])).is_ok());
+        assert!(Cli::try_parse_from(args(&["--await-fetch", "--await-vta"])).is_err());
+        assert!(Cli::try_parse_from(args(&["--await-fetch", "--vta-did", "did:key:zV"])).is_err());
     }
 
     #[test]

@@ -23,6 +23,8 @@
 //! - [`reply`]: the checks a reply passes before it is used (sender, thread, freshness, replay, proof, shape).
 //! - [`agent`]: one HCP identity and its provider, over one transport.
 //! - [`grant`]: asking for a grant and waiting through the hold.
+//! - [`fetch`]: the one-scan start's site side: answering the VTA's fetch of the request (hcp/grants/fetch-request)
+//!   and taking the grant it pushes (hcp/grants/issued).
 //! - [`match_number`]: the four digits the person types on the phone.
 //! - [`wallet`]: the grants and tokens held, in memory only; views without tokens.
 //! - [`query`]: querying the person's context under a grant, each copy's `useUntil` capped.
@@ -38,6 +40,7 @@ pub mod clock;
 pub mod correlate;
 pub mod discovery;
 pub mod document;
+pub mod fetch;
 pub mod grant;
 pub mod match_number;
 pub mod notice;

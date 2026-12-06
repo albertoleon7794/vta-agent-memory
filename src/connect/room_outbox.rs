@@ -113,6 +113,16 @@ fn write_cursor(config_path: &Path, seq: u64) -> anyhow::Result<()> {
     crate::config::write_owner_only(&cursor_path(config_path), &seq.to_string())
 }
 
+/// The kept mentions a reply was queued for, by line id: what [`queue_reply`] refuses as [`QueueRefusal::AlreadyReplied`].
+pub fn replied(config_path: &Path) -> std::collections::HashSet<String> {
+    std::fs::read_to_string(outbox_path(config_path))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<QueuedReply>(l).ok())
+        .map(|r| r.mention)
+        .collect()
+}
+
 /// The kept mention under `line_id`, if any: the owner's, or another member's kept while "Answers other people" was
 /// on.
 fn mention(config_path: &Path, line_id: &str) -> anyhow::Result<Option<Event>> {

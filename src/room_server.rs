@@ -123,8 +123,11 @@ impl RoomMcp {
         }
         // A headless turn: shown, not yet passed. The cursor moves as replies are queued, and past the rest only once
         // the turn ends cleanly (`room_turns`), so a turn ended early loses no mention it read.
-        let (views, last) = crate::channel::peek_pending_views(&paths).map_err(internal)?;
-        if let Some(seq) = last {
+        // Within one turn, what it was already shown is not shown again: only what arrived since.
+        let shown = turn_seen(&self.config_path).unwrap_or(0);
+        let (views, last) =
+            crate::channel::peek_pending_views_after(&paths, shown).map_err(internal)?;
+        if let Some(seq) = last.filter(|s| *s > shown) {
             crate::config::write_owner_only(
                 &turn_seen_path(&self.config_path),
                 &json!({ "seq": seq }).to_string(),
@@ -227,6 +230,14 @@ impl ServerHandler for RoomMcp {
 /// runner passes the cursor to it only when the turn ends cleanly.
 pub fn turn_seen_path(config_path: &std::path::Path) -> std::path::PathBuf {
     room_session_dir(config_path).join("turn-seen.json")
+}
+
+/// The last room-inbox `seq` this turn's `room_inbox` showed, if it showed any ([`turn_seen_path`]).
+pub fn turn_seen(config_path: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(turn_seen_path(config_path))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("seq").and_then(Value::as_u64))
 }
 
 /// Move the room inbox's cursor through the waiting lines, in order, while each is answered (a reply queued for it) or
@@ -804,6 +815,53 @@ mod tests {
         assert!(again.message.contains("already"), "{}", again.message);
         assert_eq!(cursor(&config), 1);
         assert_eq!(crate::connect::room_outbox::replied(&config).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_room_inbox_in_one_turn_shows_only_what_arrived_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let ids = two_mentions(&config);
+        let turn = RoomMcp::new(&config).without_channel();
+        let first = format!("{:?}", turn.room_inbox().await.unwrap());
+        assert!(
+            first.contains(&ids[0]) && first.contains(&ids[1]),
+            "{first}"
+        );
+        // Again in the same turn: nothing new, so neither line again.
+        let again = format!("{:?}", turn.room_inbox().await.unwrap());
+        assert!(
+            !again.contains(&ids[0]) && !again.contains(&ids[1]),
+            "{again}"
+        );
+        // A line that arrived meanwhile: only it.
+        let third = crate::connect::inbox::keep_room_mention(
+            &config,
+            "did:webvh:QmRoom:rooms.example",
+            "m3",
+            3,
+            "did:key:z6MkOwner",
+            "did:key:z6MkChat",
+            "@notes-helper-7f3k one more",
+            chrono::Utc::now(),
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+        let since = format!("{:?}", turn.room_inbox().await.unwrap());
+        assert!(
+            since.contains(&third) && !since.contains(&ids[0]),
+            "{since}"
+        );
+        assert_eq!(turn_seen(&config), Some(3));
+        assert_eq!(cursor(&config), 0, "still nothing passed on reading");
+        // CONTROL: the next turn (the runner clears the mark) is shown every line still waiting.
+        std::fs::remove_file(turn_seen_path(&config)).unwrap();
+        let next = format!("{:?}", turn.room_inbox().await.unwrap());
+        assert!(
+            next.contains(&ids[0]) && next.contains(&ids[1]) && next.contains(&third),
+            "{next}"
+        );
     }
 
     #[tokio::test]

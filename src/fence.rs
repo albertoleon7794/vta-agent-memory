@@ -227,10 +227,12 @@ impl Fence {
         let Some(open) = text.rfind(&format!("<<<{SENTINEL}:")) else {
             return text;
         };
-        // The preamble is the line just before the opening delimiter ([`Fence::wrap`]).
-        let start = text[..open.saturating_sub(1)]
-            .rfind('\n')
-            .map_or(0, |n| n + 1);
+        // The preamble is the line just before the opening delimiter ([`Fence::wrap`]). `open` is a char boundary (the
+        // delimiter is ASCII); the newline before it is dropped by `strip_suffix`, never by a byte offset, so a
+        // multi-byte character there cannot split.
+        let before = &text[..open];
+        let before = before.strip_suffix('\n').unwrap_or(before);
+        let start = before.rfind('\n').map_or(0, |n| n + 1);
         &text[start..]
     }
 
@@ -300,6 +302,8 @@ fn delimiter_tail_len(s: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn last_block_is_the_last_fence_with_its_preamble_line() {
         // Content that tries to look like a delimiter is sanitized, so it cannot be taken for the last block's start.
@@ -313,7 +317,21 @@ mod tests {
         assert!(!Fence::last_block(&both).contains("first"));
     }
 
-    use super::*;
+    #[test]
+    fn last_block_never_splits_a_multi_byte_character_before_a_delimiter() {
+        // No newline before the delimiter, and a two-byte character right before it: a byte offset of one would split
+        // it. The whole text is the block's start.
+        let text = "é<<<UNTRUSTED-MEMORY:00ff>>>x";
+        assert_eq!(Fence::last_block(text), text);
+        let text = "line\né€<<<UNTRUSTED-MEMORY:00ff>>>x";
+        assert_eq!(Fence::last_block(text), "é€<<<UNTRUSTED-MEMORY:00ff>>>x");
+        // Control: a preamble line ending in a multi-byte character, then the delimiter on its own line.
+        let text = "before\npreamble é\n<<<UNTRUSTED-MEMORY:00ff>>>\nbody";
+        assert_eq!(
+            Fence::last_block(text),
+            "preamble é\n<<<UNTRUSTED-MEMORY:00ff>>>\nbody"
+        );
+    }
 
     /// Prose after a `<<<` that is not a delimiter is kept, however many
     /// angles precede it.

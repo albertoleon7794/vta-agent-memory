@@ -505,6 +505,24 @@ pub fn keep_room_mention(
     })
 }
 
+/// Whether `author` is a plain DID: `did:<method>:<id>`, the method lowercase letters and digits, the id not empty, no
+/// white space or control character anywhere, at most 256 bytes. Only such an author is named with an earlier post.
+pub fn well_formed_did(author: &str) -> bool {
+    let Some(rest) = author.strip_prefix("did:") else {
+        return false;
+    };
+    let Some((method, id)) = rest.split_once(':') else {
+        return false;
+    };
+    author.len() <= 256
+        && !method.is_empty()
+        && method
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && !id.is_empty()
+        && !author.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// The fixed words and fences that go before the owner's fenced mention when the room's earlier posts go with it (plan
 /// D69): `earlier` oldest first, each fenced on its own ([`Provenance::RoomEarlier`]) with who wrote it (`the user`
 /// where its author is `owner`, the mention's own author) and when on its first line, then the label for the mention.
@@ -519,8 +537,11 @@ pub fn earlier_block(owner: &str, earlier: &[super::room_recent::Recent]) -> Str
     for recent in earlier {
         let who = if recent.author == owner {
             "the user".to_string()
-        } else {
+        } else if well_formed_did(&recent.author) {
             format!("another member of the room ({})", recent.author)
+        } else {
+            // The host's `createdBy`, unsigned in an open room: anything that is not a plain DID is not repeated.
+            "another member of the room".to_string()
         };
         let when = recent
             .at

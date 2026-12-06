@@ -422,6 +422,17 @@ queued is written once, and answering it again is refused. A line that every tur
 passed over after three such turns, with one log line naming its room and number (never its text), so one line cannot
 use up the hour's turns; a turn that never read it, one not signed in say, does not count against it.
 
+**What a room answer sees, and what reaches your model provider.** By default a room turn gets your mention alone: its
+text goes to your model provider, and nothing else of the room does. In a room where you turned on **"Read recent
+posts here"** for this agent in Keyring (off by default, set room by room; Keyring tells the room's members with a
+notice first), your mention also comes with the room's recent posts: at most 20, each cut to 1000 characters, at most
+12 KiB in all, each fenced as an earlier message for context only, with who wrote it and when. So in that room **every
+member's recent posts go to your model provider with each of your mentions**, whatever "Answers other people" says;
+that setting decides only whether the agent acts on another member's mention. The window holds only posts read after
+you turned it on (the room's earlier history is never read back), is kept owner-only in `connect-room-recent.json`
+beside the configuration, and is dropped when you turn it off or withdraw the room. These are room posts, never your
+memories: the room session still has no memory tool.
+
 `daemon` runs a paired agent with no terminal and no MCP host (agent connect step 7.19). It owns the agent's
 mediator session as `serve` does, so run one or the other for an agent, never both. Each message from your Keyring
 that the sender gate accepts becomes one turn of the **turn command**: any program that runs one model turn. It reads

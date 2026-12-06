@@ -24,6 +24,10 @@
 //!   leaves a marker (`withdrawn`, the message's `issuedAt`) so an older offer applied again at the next start does not
 //!   bring the room back. **A later offer for the room is the explicit way back**: it is newer than the marker, which
 //!   it clears. Idempotent; a room not recorded is a no-op.
+//! - **`recentPosts`** (room offer 1.3; plan D69): the owner's "Read recent posts here" for this agent in this room.
+//!   Only an offer whose `recentPosts` is `true` turns it on; absent, `false`, any other value and every older offer is
+//!   off. An offer that is off, or that turns the room on, drops the room's recent window ([`super::room_recent`]), so a
+//!   window holds only what was read while the room was on, from the offer that turned it on.
 //! - **`contexts`:** informational. The agent's memories are its ACL entry's; an offer naming others grants nothing,
 //!   and the difference is recorded on the room (`contextsDiffer`) and logged.
 
@@ -78,6 +82,16 @@ pub struct OfferedRoom {
     /// from an older offer, and when the phone could not read the profile: the agent then asks its VTA, as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_members: Option<Vec<String>>,
+    /// The owner's "Read recent posts here" for this agent in this room (`recentPosts`, room offer 1.3 on; plan D69):
+    /// only while it is on does [`super::room_recent`] keep the room's recent posts and hand them with the owner's
+    /// mentions. Off by default: absent, `false` and any other value are off, and so is every older offer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recent_posts: bool,
+}
+
+/// An offer's `recentPosts`: on only for the boolean `true`.
+pub fn recent_posts_of(payload: &Map<String, Value>) -> bool {
+    payload.get("recentPosts").and_then(Value::as_bool) == Some(true)
 }
 
 /// The most members an offer's `recordMembers` may name; a longer list is not taken.
@@ -241,6 +255,8 @@ pub fn apply(
     if contexts_differ {
         tracing::warn!(room = %room_id, ?contexts, ?bound, "a room offer names memories other than this agent's; nothing was granted on them");
     }
+    let recent_posts = recent_posts_of(payload);
+    let was_on = registry.rooms.get(&room_id).is_some_and(|r| r.recent_posts);
     registry.rooms.insert(
         room_id.clone(),
         OfferedRoom {
@@ -262,9 +278,20 @@ pub fn apply(
                 .and_then(Value::as_str)
                 .map(str::to_string),
             record_members: record_members_of(payload),
+            recent_posts,
         },
     );
     write_replacing(&path, &serde_json::to_string_pretty(&registry)?)?;
+    // Off, or just turned on: the room's recent window starts empty (plan D69). The window is read only while the room
+    // is on, so a drop that fails sends nothing; it is logged.
+    if !recent_posts || !was_on {
+        let (OfferOutcome::Added { room_id }
+        | OfferOutcome::Updated { room_id }
+        | OfferOutcome::Ignored { room_id }) = &outcome;
+        if let Err(e) = super::room_recent::forget(config_path, room_id) {
+            tracing::warn!(room = %room_id, error = %e, "a room's recent messages could not be dropped");
+        }
+    }
     Ok(Ok(outcome))
 }
 
@@ -311,6 +338,10 @@ pub fn withdraw(
         tracing::warn!(error = %e, "a withdrawn room's read place could not be dropped");
     }
     super::room_breaker::forget(config_path, &room_id).ok();
+    // Its recent messages (plan D69) go with it.
+    if let Err(e) = super::room_recent::forget(config_path, &room_id) {
+        tracing::warn!(error = %e, "a withdrawn room's recent messages could not be dropped");
+    }
     if let Err(e) = super::room_own::forget(config_path, &room_id) {
         tracing::warn!(error = %e, "a withdrawn room's own record keys could not be dropped");
     }

@@ -167,6 +167,7 @@ fn a_withdrawal_drops_the_rooms_read_place_and_own_record_keys() {
                 complete: true,
                 unread: vec![],
                 own_keys: vec![],
+                times: Default::default(),
             },
         )
         .unwrap();

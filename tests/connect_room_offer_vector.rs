@@ -124,3 +124,59 @@ fn a_newer_offer_without_a_listing_clears_the_one_an_earlier_offer_gave() {
     apply(&with, t, "urn:uuid:00000000-0000-4000-8000-000000000003");
     assert_eq!(room_offer::current(&config)[0].record_members, None);
 }
+
+// --- room offer 1.3's `recentPosts` (plan D69) ---------------------------------------------------------------------
+
+fn vectors_1_3() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/agent-connect/room-offer-1.3.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn every_recent_posts_case_is_on_or_off_as_the_vector_says() {
+    let v = vectors_1_3();
+    let chat = v["chatDid"].as_str().unwrap();
+    let other = v["otherDid"].as_str().unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 8, "the vector keeps its cases");
+    let mut on = 0;
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let mut payload: Map<String, Value> = v["base"].as_object().unwrap().clone();
+        if let Some(flag) = case.get("recentPosts") {
+            payload.insert("recentPosts".into(), flag.clone());
+        }
+        let expect = case["expect"]["recentPosts"].as_bool().unwrap();
+        let from = match case["from"].as_str().unwrap() {
+            "owner" => chat,
+            "other" => other,
+            f => panic!("{name}: unknown sender {f}"),
+        };
+        if from == chat {
+            assert_eq!(
+                room_offer::recent_posts_of(&payload),
+                expect,
+                "{name}: parser"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        introduce(&config, chat);
+        room_offer::apply(
+            &config,
+            &payload,
+            from,
+            at("2026-12-06T10:00:00Z"),
+            "urn:uuid:00000000-0000-4000-8000-000000000001",
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        // What the room loop reads: only the paired chat's rooms, and on only where the case says.
+        let read_on = room_offer::current(&config).iter().any(|r| r.recent_posts);
+        assert_eq!(read_on, expect, "{name}: kept switch");
+        on += usize::from(expect);
+    }
+    assert_eq!(on, 1, "exactly one case turns it on (control)");
+}

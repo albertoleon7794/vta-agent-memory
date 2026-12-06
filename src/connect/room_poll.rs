@@ -20,7 +20,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use vta_sdk::trust_task_sign::HolderKey;
 
-use super::inbox::{Paths, keep_room_mention};
+use super::inbox::{Paths, keep_room_mention_with};
 use super::room_events::{Reader, RoomEvent, on_record};
 use super::room_read::{self, ReadRefusal, ReadVta, commit, poll};
 use super::room_write::HostPort;
@@ -133,6 +133,13 @@ pub async fn poll_rooms_once(
                 continue;
             }
         };
+        // The room's recent window (plan D69), only where the owner turned it on: everything this pass read, so an
+        // owner's mention goes to the session with the conversation it was written in.
+        if let Err(e) =
+            super::room_recent::remember(config_path, &room, &polled.records, &polled.times)
+        {
+            tracing::warn!(room = %room.room_id, error = %e, "the room's recent messages could not be kept");
+        }
         // The agent's own records the listing named, kept before anything is classified: a reply to one is a trigger.
         if let Err(e) = super::room_own::remember(config_path, &room.room_id, &polled.own_keys) {
             tracing::warn!(room = %room.room_id, error = %e, "the agent's own record keys could not be kept");
@@ -166,7 +173,8 @@ pub async fn poll_rooms_once(
                 RoomEvent::OwnerMention {
                     key, version, text, ..
                 } => {
-                    match keep_room_mention(
+                    let earlier = super::room_recent::earlier(config_path, &room, version);
+                    match keep_room_mention_with(
                         config_path,
                         &room.room_id,
                         &key,
@@ -174,6 +182,7 @@ pub async fn poll_rooms_once(
                         &introduction.owner_persona_did,
                         &room.offered_by,
                         &text,
+                        &earlier,
                         now,
                     ) {
                         Ok(Some(line)) => pass.kept.push(line.seq),

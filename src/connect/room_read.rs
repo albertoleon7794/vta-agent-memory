@@ -211,6 +211,13 @@ pub struct Polled {
     /// The keys of the agent's own live records in the listing, of a baseline too, for [`super::room_own`]: a reply
     /// to one is addressed to the agent.
     pub own_keys: Vec<String>,
+    /// The host's stored time of each record whose body was read, by key (`bodyStoredAt`, else `updatedAt`).
+    pub times: BTreeMap<String, String>,
+}
+
+/// When the host stored a record's current body, as its `get` answer says.
+fn stored_at(got: &Value) -> Option<String> {
+    text(got, "bodyStoredAt").or_else(|| text(got, "updatedAt"))
 }
 
 /// Move `polled.room_id`'s watermark to `polled.through`, once the caller has handled what it read.
@@ -486,6 +493,7 @@ pub async fn poll(
             })
             .filter_map(|m| text(m, "key"))
             .collect(),
+        times: BTreeMap::new(),
     };
     if !complete {
         tracing::info!(room = %room_id, pages = MAX_PAGES, through, "the room changed by more than a poll reads; what was read is delivered and the next poll continues from it");
@@ -536,6 +544,9 @@ pub async fn poll(
             return Ok(Err(ReadRefusal::Malformed(format!(
                 "the host answered for another record than {key}"
             ))));
+        }
+        if let Some(at) = stored_at(&got) {
+            polled.times.insert(key.clone(), at);
         }
         polled.records.push(RoomRecord {
             key,

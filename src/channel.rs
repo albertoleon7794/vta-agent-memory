@@ -101,22 +101,33 @@ pub fn room_event_view(paths: &Paths, event: &Event) -> Value {
     ) else {
         return view;
     };
-    // Every connect file sits beside the configuration (`with_file_name`), so the room inbox's own path names them.
+    // The mention alone: the line's last fence. A line queued by an earlier build carries the room's earlier posts as
+    // they were then, before the mention; those are never shown, so a room turned off since shows none of them, and a
+    // room still on shows its window as it is now, once.
+    let mention = crate::fence::Fence::last_block(text);
     let earlier =
-        crate::connect::room_recent::earlier_in(&paths.inbox, room_id, offered_by, version);
-    if !earlier.is_empty() {
-        view["content"] = json!(format!(
-            "{}{}",
-            crate::connect::inbox::earlier_block(&event.issuer, &earlier),
-            text
-        ));
-    }
+        crate::connect::room_recent::earlier_in(&paths.config, room_id, offered_by, version);
+    view["content"] = json!(format!(
+        "{}{}",
+        crate::connect::inbox::earlier_block(&event.issuer, &earlier),
+        mention
+    ));
     view
 }
 
 /// One inbox line as a channel notification: [`event_view`]'s `content`, and its identifiers in `meta`.
 pub fn notification_for(event: &Event) -> CustomNotification {
-    let view = event_view(event);
+    notification_of(event, event_view(event))
+}
+
+/// One line of the inbox `paths` as a channel notification, from [`room_event_view`]: a room mention carries the
+/// room's earlier posts while the room is on (plan D69), as `room_inbox` shows it; any other line is as
+/// [`notification_for`] sends it. What [`deliver_pending_settled`] sends.
+pub fn notification_in(paths: &Paths, event: &Event) -> CustomNotification {
+    notification_of(event, room_event_view(paths, event))
+}
+
+fn notification_of(event: &Event, view: Value) -> CustomNotification {
     // The host's channel schema takes every `meta` value as a string (a number is refused and drops the connection).
     let mut meta = json!({ "seq": event.seq.to_string(), "id": view["id"], "kind": view["kind"] });
     if let Some(role) = view.get("senderRole") {
@@ -128,8 +139,9 @@ pub fn notification_for(event: &Event) -> CustomNotification {
     )
 }
 
-/// What the `inbox` tool answers: every line after the cursor as [`event_view`] shows it, the cursor moved past them.
-/// The same view the channel sends, so the tool can never hand the model more than a notification would.
+/// What the `inbox` tool answers: every line after the cursor as [`room_event_view`] shows it, the cursor moved past
+/// them. The same view the channel sends ([`notification_in`]), so the tool can never hand the model more than a
+/// notification would, nor less.
 pub fn take_pending_views(paths: &Paths) -> anyhow::Result<Vec<Value>> {
     let (views, last) = peek_pending_views(paths)?;
     if let Some(last) = last {
@@ -235,7 +247,7 @@ where
             advance_cursor(paths, event.seq)?;
             continue;
         }
-        send(notification_for(&event)).await?;
+        send(notification_in(paths, &event)).await?;
         if !settled().await {
             anyhow::bail!(
                 "the connection dropped after line {} was sent; it stays pending",

@@ -2500,6 +2500,89 @@ mod recent_with_the_mention {
         }
     }
 
+    /// Queue a mention as a build before the line held the mention alone did: with `baked`, an earlier post, written
+    /// into the line's text.
+    fn queue_old_format_line(config: &Path, baked: &str) {
+        let paths = Paths::room_beside(config);
+        let stale = Recent {
+            key: "old".into(),
+            version: 1,
+            author: STRANGER.into(),
+            at: None,
+            text: baked.into(),
+        };
+        let line = vta_agent_memory::connect::inbox::Event {
+            seq: 1,
+            received_at: "2026-12-06T09:00:00Z".into(),
+            id: room_line_id(ROOM, "q", 2),
+            kind: ROOM_MENTION.into(),
+            issuer: OWNER.into(),
+            issued_at: None,
+            text: Some(room_mention_text(
+                OWNER,
+                &[stale],
+                "@notes-helper-7f3k what's due this week?",
+            )),
+            payload: Some(json!({ "roomId": ROOM, "key": "q", "version": 2, "offeredBy": CHAT })),
+        };
+        let mut raw = serde_json::to_string(&line).unwrap();
+        raw.push('\n');
+        std::fs::write(&paths.inbox, raw).unwrap();
+        assert!(
+            queued_line(config).contains(baked),
+            "the old line carries the post"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_queued_by_an_earlier_build_never_shows_its_baked_in_posts() {
+        for room_on in [false, true] {
+            let agent = party();
+            let host = party();
+            let host_did = host.did.clone();
+            let (_dir, config, _h) = a_window_kept(&agent, host).await;
+            if !room_on {
+                offer(&config, &host_did, Some(json!(false)), 2);
+            }
+            queue_old_format_line(&config, "baked in by an earlier build");
+            let paths = Paths::room_beside(&config);
+            let shown = last_line(&config);
+            let sent = std::cell::RefCell::new(Vec::new());
+            vta_agent_memory::channel::deliver_pending(&paths, |note| {
+                sent.borrow_mut().push(
+                    note.params.unwrap()["content"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                );
+                async { Ok::<(), anyhow::Error>(()) }
+            })
+            .await
+            .unwrap();
+            for (how, text) in [("room_inbox", shown), ("channel", sent.borrow()[0].clone())] {
+                assert!(text.contains("what's due this week?"), "{how}: {text}");
+                assert!(
+                    !text.contains("baked in by an earlier build"),
+                    "{how}: {text}"
+                );
+                assert_eq!(
+                    text.matches("Earlier messages in this room").count(),
+                    usize::from(room_on),
+                    "{how}: {text}"
+                );
+                if room_on {
+                    // The window as it is now, once.
+                    assert!(text.contains("homework"), "{how}: {text}");
+                } else {
+                    assert!(
+                        !text.contains("homework") && !text.contains("EARLIER MESSAGE"),
+                        "{how}: {text}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_agents_own_reply_never_enters_the_window() {
         let (agent, host) = (party(), party());

@@ -101,15 +101,17 @@ pub fn room_event_view(paths: &Paths, event: &Event) -> Value {
     ) else {
         return view;
     };
+    // The mention alone: the line's last fence. A line queued by an earlier build carries the room's earlier posts as
+    // they were then, before the mention; those are never shown, so a room turned off since shows none of them, and a
+    // room still on shows its window as it is now, once.
+    let mention = crate::fence::Fence::last_block(text);
     let earlier =
         crate::connect::room_recent::earlier_in(&paths.config, room_id, offered_by, version);
-    if !earlier.is_empty() {
-        view["content"] = json!(format!(
-            "{}{}",
-            crate::connect::inbox::earlier_block(&event.issuer, &earlier),
-            text
-        ));
-    }
+    view["content"] = json!(format!(
+        "{}{}",
+        crate::connect::inbox::earlier_block(&event.issuer, &earlier),
+        mention
+    ));
     view
 }
 

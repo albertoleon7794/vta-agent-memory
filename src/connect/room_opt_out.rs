@@ -6,79 +6,122 @@
 //! record written before the agent was added reaches it only through the offer). A member named by either is left out
 //! of the room's window and of the private chat's recall ([`with_read`]).
 //!
-//! **Assumption:** the plan names the record ("Keep my messages out of agents' context in this room", signed and
-//! visible) but not its kind; Keyring's step R6 defines it. Read here as an open body with `kind`
-//! [`ASSUMED_KIND`] (`agentContextOptOut`), written by the member it speaks for, and an optional boolean `optedOut`
-//! (absent or `true`: opted out; `false`: withdrawn). The reading is behind [`OptOutReader`], so the kind R6 settles
-//! on is one change there. Fallback (same tier): until the plugin reads R6's record, the offer's `optedOut` alone,
-//! which Keyring keeps current with a new offer.
+//! **The record** (defined by Keyring's step R6, `roomOptOut.ts` on keyring-wallet#1786): a room record whose
+//! `cleartext` is `{ "kind": "agentContextOptOut", "agentContext": "exclude" }` to opt out or `"include"` to opt back
+//! in, a new record at each change. The member is the host's `createdBy`. Read by [`AgentContextRecord`]: only records
+//! of kind [`OPT_OUT_KIND`] whose `createdBy` is a non-empty string; per member the newest ([`OptOut::is_newer_than`]:
+//! host `createdAt` compared as an instant, then the higher `version`, then the greater `key`; no readable `createdAt`
+//! is older than any); the member is out unless that record's [`AGENT_CONTEXT_MEMBER`] is exactly `"include"`.
+//! Held to Keyring's shared vector `tests/fixtures/agent-connect/room-agent-context-opt-out-1.0.json` (copied
+//! unchanged). One check of the plugin's own beyond Keyring's: a record whose current version names an `author` other
+//! than its `createdBy` is not read (another member's words under the first author's name). Fallback (same tier): the
+//! offer's `optedOut` alone, which Keyring builds from the same reading and keeps current with a new offer.
 //!
-//! Kept in the owner-only `connect-room-opt-outs.json`, per room with the `chatDid` that offered it: a room offered
-//! again by another pairing starts empty. Merged with the offer's list as a union, so a withdrawal read here does not
-//! undo the offer's list; the next offer from Keyring settles it.
+//! Kept in the owner-only `connect-room-opt-outs.json`, per room with the `chatDid` that offered it, as the newest
+//! record read for each member, so a later poll's record is weighed against it: a room offered again by another
+//! pairing starts empty. Merged with the offer's list as a union, so an opt-in read here does not undo the offer's
+//! list; the next offer from Keyring settles it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::room_events::RoomRecord;
 use super::room_offer::OfferedRoom;
 
-/// The record kind read as a member's opt-out (**assumption**, see the module notes).
-pub const ASSUMED_KIND: &str = "agentContextOptOut";
-/// The member saying whether the opt-out holds; absent is `true`.
-pub const OPTED_OUT_MEMBER: &str = "optedOut";
+/// The opt-out record's kind (Keyring R6).
+pub const OPT_OUT_KIND: &str = "agentContextOptOut";
+/// The member saying in or out: `"include"` is in, anything else is out.
+pub const AGENT_CONTEXT_MEMBER: &str = "agentContext";
 
-/// What one record says about a member's opt-out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What one opt-out record says, with its place among the member's records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OptOut {
-    /// The member it speaks for.
+    /// The member it speaks for (the host's `createdBy`).
     pub member: String,
-    /// `true` to keep their posts out, `false` to withdraw.
+    /// `true` unless the record says exactly `"include"`.
     pub opted_out: bool,
+    /// The host's `createdAt` as it came, when there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    pub version: u64,
+    pub key: String,
 }
 
-/// How a room record is read as an opt-out: one place to change when Keyring's R6 names the record.
+impl OptOut {
+    fn instant(&self) -> Option<DateTime<Utc>> {
+        DateTime::parse_from_rfc3339(self.created_at.as_deref()?)
+            .ok()
+            .map(|t| t.with_timezone(&Utc))
+    }
+
+    /// Whether this record is newer than `other`: the later host `createdAt` as an instant (none readable is older
+    /// than any), then the higher `version`, then the greater `key`.
+    pub fn is_newer_than(&self, other: &OptOut) -> bool {
+        (self.instant(), self.version, &self.key) > (other.instant(), other.version, &other.key)
+    }
+}
+
+/// How a room record is read as an opt-out: one place for the record's shape.
 pub trait OptOutReader {
-    fn read(&self, record: &RoomRecord) -> Option<OptOut>;
+    /// `created_at` is the host's `createdAt` for the record, where it gave one.
+    fn read(&self, record: &RoomRecord, created_at: Option<&str>) -> Option<OptOut>;
 }
 
-/// The plan's wording, with the assumed kind ([`ASSUMED_KIND`]).
-pub struct PlanWording;
+/// Keyring's R6 record (see the module notes).
+pub struct AgentContextRecord;
 
-impl OptOutReader for PlanWording {
-    fn read(&self, record: &RoomRecord) -> Option<OptOut> {
-        if record.status.as_deref() == Some("retracted") {
-            return None;
-        }
+impl OptOutReader for AgentContextRecord {
+    fn read(&self, record: &RoomRecord, created_at: Option<&str>) -> Option<OptOut> {
         let body: &Map<String, Value> = record.cleartext.as_ref()?;
-        if body.get("kind").and_then(Value::as_str) != Some(ASSUMED_KIND) {
+        if body.get("kind").and_then(Value::as_str) != Some(OPT_OUT_KIND) {
             return None;
         }
-        // Written by the member it speaks for: a later version by anyone else is not theirs.
-        let member = record.created_by.as_deref()?;
+        let member = record.created_by.as_deref().filter(|m| !m.is_empty())?;
         if record.author.as_deref().is_some_and(|a| a != member) {
             return None;
         }
-        let opted_out = match body.get(OPTED_OUT_MEMBER) {
-            None => true,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return None,
-        };
         Some(OptOut {
             member: member.to_string(),
-            opted_out,
+            opted_out: body.get(AGENT_CONTEXT_MEMBER).and_then(Value::as_str) != Some("include"),
+            created_at: created_at.map(str::to_string),
+            version: record.version,
+            key: record.key.clone(),
         })
     }
+}
+
+/// Fold `said` into `newest`, keeping each member's newest record.
+pub fn keep_newest(newest: &mut BTreeMap<String, OptOut>, said: impl IntoIterator<Item = OptOut>) {
+    for o in said {
+        match newest.get(&o.member) {
+            Some(kept) if !o.is_newer_than(kept) => {}
+            _ => {
+                newest.insert(o.member.clone(), o);
+            }
+        }
+    }
+}
+
+/// The members opted out by their newest records, sorted.
+pub fn opted_out_of(newest: &BTreeMap<String, OptOut>) -> BTreeSet<String> {
+    newest
+        .values()
+        .filter(|o| o.opted_out)
+        .map(|o| o.member.clone())
+        .collect()
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Kept {
     offered_by: String,
-    members: BTreeSet<String>,
+    #[serde(default)]
+    newest: BTreeMap<String, OptOut>,
 }
 
 fn path(config_path: &Path) -> PathBuf {
@@ -92,36 +135,31 @@ fn load(config_path: &Path) -> BTreeMap<String, Kept> {
         .unwrap_or_default()
 }
 
-/// Read `records` (a poll's, after the baseline) for opt-outs in `room`, oldest version first, and keep what they say.
+/// Read `records` (a poll's, after the baseline; `created` their host `createdAt` by key) for opt-outs in `room`, and
+/// keep each member's newest.
 pub fn remember<'a>(
     config_path: &Path,
     room: &OfferedRoom,
     records: impl IntoIterator<Item = &'a RoomRecord>,
+    created: &BTreeMap<String, String>,
     reader: &impl OptOutReader,
 ) -> anyhow::Result<()> {
-    let mut said: Vec<(u64, OptOut)> = records
+    let said: Vec<OptOut> = records
         .into_iter()
-        .filter_map(|r| reader.read(r).map(|o| (r.version, o)))
+        .filter_map(|r| reader.read(r, created.get(&r.key).map(String::as_str)))
         .collect();
     if said.is_empty() {
         return Ok(());
     }
-    said.sort_by_key(|(v, _)| *v);
     let mut all = load(config_path);
     let kept = all.entry(room.room_id.clone()).or_default();
     if kept.offered_by != room.offered_by {
         *kept = Kept {
             offered_by: room.offered_by.clone(),
-            members: BTreeSet::new(),
+            newest: BTreeMap::new(),
         };
     }
-    for (_, o) in said {
-        if o.opted_out {
-            kept.members.insert(o.member);
-        } else {
-            kept.members.remove(&o.member);
-        }
-    }
+    keep_newest(&mut kept.newest, said);
     crate::config::write_owner_only(&path(config_path), &serde_json::to_string_pretty(&all)?)
 }
 
@@ -130,7 +168,7 @@ pub fn read_in(config_path: &Path, room: &OfferedRoom) -> BTreeSet<String> {
     load(config_path)
         .remove(&room.room_id)
         .filter(|k| k.offered_by == room.offered_by)
-        .map(|k| k.members)
+        .map(|k| opted_out_of(&k.newest))
         .unwrap_or_default()
 }
 

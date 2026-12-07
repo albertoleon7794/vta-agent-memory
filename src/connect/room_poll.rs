@@ -146,7 +146,8 @@ pub async fn poll_rooms_once(
             config_path,
             &room,
             &polled.records,
-            &super::room_opt_out::PlanWording,
+            &polled.created,
+            &super::room_opt_out::AgentContextRecord,
         ) {
             tracing::warn!(room = %room.room_id, error = %e, "the room's opt-outs could not be kept");
         }

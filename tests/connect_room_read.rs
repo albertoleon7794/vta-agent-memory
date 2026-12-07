@@ -3174,7 +3174,7 @@ mod recent_with_the_mention {
         h.records.borrow_mut().extend([
             held("before", 2, STRANGER, "posted before opting out"),
             Held {
-                body: json!({ "kind": room_opt_out::ASSUMED_KIND }),
+                body: json!({ "kind": room_opt_out::OPT_OUT_KIND, "agentContext": "exclude" }),
                 ..held("oo", 3, STRANGER, "")
             },
             held("after", 4, STRANGER, "posted after opting out"),
@@ -3205,50 +3205,44 @@ mod recent_with_the_mention {
     #[test]
     fn an_opt_out_record_speaks_only_for_its_own_writer() {
         use vta_agent_memory::connect::room_events::RoomRecord;
-        use vta_agent_memory::connect::room_opt_out::{OptOut, OptOutReader, PlanWording};
-        let record = |body: Value, created_by: &str, author: Option<&str>| RoomRecord {
+        use vta_agent_memory::connect::room_opt_out::{
+            AgentContextRecord, OPT_OUT_KIND, OptOutReader,
+        };
+        let record = |body: Value, author: Option<&str>| RoomRecord {
             key: "oo".into(),
             version: 1,
             status: None,
-            created_by: Some(created_by.into()),
+            created_by: Some(STRANGER.into()),
             author: author.map(str::to_string),
             cleartext: body.as_object().cloned(),
         };
-        let kind = vta_agent_memory::connect::room_opt_out::ASSUMED_KIND;
-        assert_eq!(
-            PlanWording.read(&record(json!({ "kind": kind }), STRANGER, None)),
-            Some(OptOut {
-                member: STRANGER.into(),
-                opted_out: true
-            })
-        );
-        assert_eq!(
-            PlanWording.read(&record(
-                json!({ "kind": kind, "optedOut": false }),
-                STRANGER,
-                Some(STRANGER)
-            )),
-            Some(OptOut {
-                member: STRANGER.into(),
-                opted_out: false
-            })
-        );
-        // A later version by someone else, another kind, or a member that is not a boolean: not an opt-out.
-        assert_eq!(
-            PlanWording.read(&record(json!({ "kind": kind }), STRANGER, Some(OWNER))),
-            None
-        );
-        assert_eq!(
-            PlanWording.read(&record(json!({ "kind": "message" }), STRANGER, None)),
-            None
-        );
-        assert_eq!(
-            PlanWording.read(&record(
-                json!({ "kind": kind, "optedOut": "no" }),
-                STRANGER,
+        let at = Some("2026-12-08T10:00:00Z");
+        let read = AgentContextRecord
+            .read(
+                &record(
+                    json!({ "kind": OPT_OUT_KIND, "agentContext": "include" }),
+                    Some(STRANGER),
+                ),
+                at,
+            )
+            .unwrap();
+        assert_eq!((read.member.as_str(), read.opted_out), (STRANGER, false));
+        assert_eq!(read.created_at.as_deref(), at);
+        // A later version by someone else is not the member's: not read, either way.
+        for word in ["include", "exclude"] {
+            let body = json!({ "kind": OPT_OUT_KIND, "agentContext": word });
+            assert_eq!(
+                AgentContextRecord.read(&record(body, Some(OWNER)), at),
                 None
-            )),
-            None
+            );
+        }
+        // The plugin's earlier assumption, a boolean `optedOut`, is not the record: `false` there still opts out.
+        let old = json!({ "kind": OPT_OUT_KIND, "optedOut": false });
+        assert!(
+            AgentContextRecord
+                .read(&record(old, None), at)
+                .unwrap()
+                .opted_out
         );
     }
 

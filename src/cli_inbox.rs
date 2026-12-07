@@ -32,7 +32,6 @@ pub const CUT_NOTE: &str = "[cut by the plugin: the message was longer than the 
 /// A control event's line: fixed words by base type, never a string taken from the document.
 fn control_line(kind: &str) -> &'static str {
     match crate::connect::envelope::base_type(kind) {
-        "keyring/agent/room-offer" => "Keyring offered a room to this agent.",
         "keyring/agent/room-withdraw" => "Keyring withdrew a room from this agent.",
         "keyring/agent/revoked" => "The owner revoked this agent's access.",
         "keyring/agent/vdc-grant" => "Keyring sent this agent its delegation credential.",
@@ -76,7 +75,7 @@ pub fn cut_inside_fence(text: &str, max: usize) -> String {
 fn content(event: &Event) -> String {
     match &event.text {
         Some(text) => cut_inside_fence(text, MAX_CONTENT_CHARS),
-        None => control_line(&event.kind).to_string(),
+        None => crate::channel::control_content(event),
     }
 }
 

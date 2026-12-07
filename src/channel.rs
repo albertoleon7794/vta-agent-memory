@@ -60,12 +60,13 @@ pub fn experimental() -> std::collections::BTreeMap<String, serde_json::Map<Stri
 }
 
 /// What the model is shown of one inbox line, by the channel and by the `inbox` tool alike: the fenced text for chat,
-/// fixed words for a control event, and identifiers. Never a control event's `payload`: its members are strings
-/// someone wrote (a room host's among them), and only the fenced chat text may carry those.
+/// fixed words for a control event, and identifiers. Never a control event's `payload` as it is: its members are strings
+/// someone wrote (a room host's among them), and only the fenced chat text may carry those. The one member shown is a
+/// room offer's checked name ([`control_content`]).
 pub fn event_view(event: &Event) -> Value {
     let content = match &event.text {
         Some(text) => text.clone(),
-        None => control_line(&event.kind).to_string(),
+        None => control_content(event),
     };
     let mut view =
         json!({ "seq": event.seq, "id": event.id, "kind": event.kind, "content": content });
@@ -204,11 +205,32 @@ fn refusal_content(refusal: &crate::connect::mediator::SendRefusal) -> String {
     )
 }
 
-/// A control event's line: fixed words by base type, never a string taken from the document, since `content` is
-/// what the model reads and only the fenced chat text may carry what someone wrote.
+/// What a control event says: fixed words by base type, never a string taken from the document, since `content` is
+/// what the model reads and only the fenced chat text may carry what someone wrote. The one name in it is a room
+/// offer's `roomName`, shown only when it is a name Keyring would draw (one line, no control or direction
+/// characters, at most 200 characters: [`crate::connect::others::report::name_ok`]), so a room is named as the person
+/// sees it; any other value is left out and the line says "a room".
+pub fn control_content(event: &Event) -> String {
+    if crate::connect::envelope::base_type(&event.kind) == "keyring/agent/room-offer" {
+        let named = event
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("roomName"))
+            .filter(|n| crate::connect::others::report::name_ok(n))
+            .and_then(Value::as_str);
+        let room = match named {
+            Some(name) => format!("the room \"{name}\""),
+            None => "a room".to_string(),
+        };
+        return format!(
+            "Keyring offered {room} to this agent. Its posts are searchable with memory_recall (source room)."
+        );
+    }
+    control_line(&event.kind).to_string()
+}
+
 fn control_line(kind: &str) -> &'static str {
     match crate::connect::envelope::base_type(kind) {
-        "keyring/agent/room-offer" => "Keyring offered a room to this agent.",
         "keyring/agent/room-withdraw" => "Keyring withdrew a room from this agent.",
         "keyring/agent/revoked" => "The owner revoked this agent's access.",
         "keyring/agent/vdc-grant" => "Keyring sent this agent its delegation credential.",

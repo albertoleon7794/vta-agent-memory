@@ -1288,7 +1288,7 @@ pub struct ContextQueryParams {
 impl MemoryMcp {
     #[tool(
         name = "context_query",
-        description = "Ask the person's own context (what they told their Keyring app) a question. The first call \
+        description = "Ask the person's own context (what they told their Keyring app) a question. It reads their profile notes only, never room posts: for what was posted in rooms, use memory_recall. The first call \
             asks for their approval: it returns a link and a four-digit match number to show them; they open the link in Keyring, type the \
             number there and approve on their phone; call again once they have. Results carry a \"use until\" time for each entry: do not use an \
             entry after it. The person can revoke access at any time; the tool then says so.",
@@ -2719,6 +2719,15 @@ mod hcp_tests {
         let a = t.annotations.clone().unwrap();
         assert_eq!(a.read_only_hint, Some(true));
         assert_eq!(a.open_world_hint, Some(true));
+    }
+
+    #[test]
+    fn context_query_says_it_reads_profile_notes_only_and_points_to_memory_recall_for_rooms() {
+        let tools = MemoryMcp::full_tool_router().list_all();
+        let t = tools.iter().find(|t| t.name == "context_query").unwrap();
+        let d = t.description.clone().unwrap().to_string();
+        assert!(d.contains("profile notes only, never room posts"), "{d}");
+        assert!(d.contains("memory_recall"), "{d}");
     }
 
     #[tokio::test]

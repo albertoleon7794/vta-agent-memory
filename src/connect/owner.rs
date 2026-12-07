@@ -926,13 +926,14 @@ impl Owner {
         let issued_at = event
             .issued_at
             .ok_or_else(|| anyhow::anyhow!("a room offer kept without its issuedAt"))?;
-        super::room_offer::apply(
+        super::room_offer::apply_as_agent(
             &self.config_path,
             &payload,
             &event.issuer,
             issued_at,
             &event.id,
             bound.as_deref(),
+            &self.agent_did,
         )
     }
 

@@ -45,6 +45,13 @@
 //! (another pairing's introduction, a lost or unreadable registry): each pass of the room reader first keeps only the
 //! windows of rooms that are offered and on now ([`keep_only`]). The file is deleted when no window is left.
 
+//! **The read grant (step R4).** "On" now means the room's offer carried a valid read grant
+//! ([`OfferedRoom::active_grant`]): `recentPosts` alone is off. The grant's end (`endsAt`) is checked by this machine's
+//! clock each time the window is kept or shown, so an ended grant shows the mention alone with nothing asked of anyone.
+//! Its `window` bounds what is kept and shown (each at most D69's bound), and only posts whose host `createdAt` is not
+//! earlier than its `notBefore` are kept; a post without `createdAt` is left out. Posts by members in the offer's
+//! `optedOut`, and posts marked `agentContext: "exclude"`, are never kept nor shown.
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -88,6 +95,54 @@ pub struct Recent {
     pub at: Option<String>,
     /// Its words, cut to [`MAX_TEXT_CHARS`].
     pub text: String,
+    /// When the host first stored it (`createdAt`), as the host says. A window kept by an earlier build has none, and
+    /// such a record is not shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+/// The member a post carries to keep itself out of agents' context, and its value.
+pub const AGENT_CONTEXT_MEMBER: &str = "agentContext";
+pub const AGENT_CONTEXT_EXCLUDE: &str = "exclude";
+
+/// Whether an open body asks to be kept out of agents' context (`agentContext: "exclude"`).
+pub fn excluded(body: &serde_json::Map<String, Value>) -> bool {
+    body.get(AGENT_CONTEXT_MEMBER).and_then(Value::as_str) == Some(AGENT_CONTEXT_EXCLUDE)
+}
+
+/// Whether a host `createdAt` (RFC 3339) is present and not earlier than `floor`.
+pub fn created_not_before(created_at: Option<&str>, floor: chrono::DateTime<chrono::Utc>) -> bool {
+    created_at
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .is_some_and(|t| t.with_timezone(&chrono::Utc) >= floor)
+}
+
+/// What a room's window may hold now: its active grant and its opted-out members.
+struct Rule {
+    grant: super::room_read_grant::RoomReadGrant,
+    opted_out: Vec<String>,
+}
+
+impl Rule {
+    fn allows(&self, r: &Recent) -> bool {
+        !self.opted_out.iter().any(|d| d == &r.author)
+            && created_not_before(r.created_at.as_deref(), self.grant.not_before)
+    }
+}
+
+/// The rule for `room_id`, offered by `offered_by`, read from the registry now: `None` unless the room is offered with a
+/// read grant that has not ended by this machine's clock.
+fn rule_now(config_path: &Path, room_id: &str, offered_by: &str) -> Option<Rule> {
+    let now = chrono::Utc::now();
+    super::room_offer::current(config_path)
+        .into_iter()
+        .find(|r| r.room_id == room_id && r.offered_by == offered_by)
+        .and_then(|r| {
+            Some(Rule {
+                grant: r.active_grant(now)?,
+                opted_out: r.opted_out,
+            })
+        })
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -125,9 +180,7 @@ fn locked(config_path: &Path) -> anyhow::Result<std::fs::File> {
 /// Whether `room_id`, offered by `offered_by`, is offered and on in the registry now: read when it is used, never from
 /// a copy taken earlier.
 pub fn on_now(config_path: &Path, room_id: &str, offered_by: &str) -> bool {
-    super::room_offer::current(config_path)
-        .iter()
-        .any(|r| r.room_id == room_id && r.offered_by == offered_by && r.recent_posts)
+    rule_now(config_path, room_id, offered_by).is_some()
 }
 
 fn load(config_path: &Path) -> Windows {
@@ -145,10 +198,28 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
+/// `text` as kept, cut again to `max` characters when a newer grant allows fewer than it was kept with. A text already
+/// within `max` (its cut ellipsis included) is unchanged.
+fn cut_again(text: &str, max: usize) -> String {
+    let body = text.strip_suffix('…').unwrap_or(text);
+    if body.chars().count() <= max {
+        return text.to_string();
+    }
+    cut(body, max)
+}
+
 /// What a record adds to the window: `None` for one that is not a message (no open body, a reaction, a member's name
 /// record, Keyring's notice, no text, no author).
-fn recent_of(record: &RoomRecord, at: Option<&String>) -> Option<Recent> {
+fn recent_of(
+    record: &RoomRecord,
+    at: Option<&String>,
+    created_at: Option<&String>,
+    max_chars: usize,
+) -> Option<Recent> {
     let body = record.cleartext.as_ref()?;
+    if excluded(body) {
+        return None;
+    }
     let kind = body.get("kind").and_then(Value::as_str);
     if kind == Some("reaction")
         || kind == Some(super::others::names::KIND)
@@ -168,25 +239,28 @@ fn recent_of(record: &RoomRecord, at: Option<&String>) -> Option<Recent> {
         version: record.version,
         author: record.created_by.clone()?,
         at: at.cloned(),
-        text: cut(text, MAX_TEXT_CHARS),
+        text: cut(text, max_chars.min(MAX_TEXT_CHARS)),
+        created_at: created_at.cloned(),
     })
 }
 
 /// Add what one pass read of `room` to its window: a retracted record leaves it, an edited one replaces itself, and
-/// only the newest [`MAX_RECENT`] stay. `times` is the host's stored time by record key. A room that is not on in the
-/// registry now ([`on_now`]; `room` is the pass's copy and names the room only) keeps nothing, and any window it has is
-/// dropped.
+/// only the newest the grant allows (at most [`MAX_RECENT`]) stay. `times` is the host's stored time by record key,
+/// `created` its `createdAt`. A room that is not on in the registry now ([`on_now`]; `room` is the pass's copy and
+/// names the room only) keeps nothing, and any window it has is dropped. A post the grant does not allow (before its
+/// `notBefore`, without `createdAt`, by an opted-out member, or marked to be left out) is not kept.
 pub fn remember<'a>(
     config_path: &Path,
     room: &OfferedRoom,
     records: impl IntoIterator<Item = &'a RoomRecord>,
     times: &BTreeMap<String, String>,
+    created: &BTreeMap<String, String>,
 ) -> anyhow::Result<()> {
     let (room_id, offered_by) = (room.room_id.as_str(), room.offered_by.as_str());
     let _lock = locked(config_path)?;
-    if !on_now(config_path, room_id, offered_by) {
+    let Some(rule) = rule_now(config_path, room_id, offered_by) else {
         return forget_held(config_path, room_id);
-    }
+    };
     let mut windows = load(config_path);
     windows.version = 1;
     let window = windows.rooms.entry(room_id.to_string()).or_default();
@@ -203,15 +277,25 @@ pub fn remember<'a>(
         if record.status.as_deref() == Some("retracted") {
             continue;
         }
-        if let Some(recent) = recent_of(record, times.get(&record.key)) {
+        if let Some(recent) = recent_of(
+            record,
+            times.get(&record.key),
+            created.get(&record.key),
+            rule.grant.window.max_chars,
+        ) && rule.allows(&recent)
+        {
             window.records.push(recent);
         }
     }
     if !changed {
         return Ok(());
     }
+    window.records.retain(|r| rule.allows(r));
     window.records.sort_by_key(|r| r.version);
-    let over = window.records.len().saturating_sub(MAX_RECENT);
+    let over = window
+        .records
+        .len()
+        .saturating_sub(rule.grant.window.max_posts.min(MAX_RECENT));
     window.records.drain(..over);
     crate::config::write_owner_only(
         &path_beside(config_path),
@@ -238,9 +322,9 @@ pub fn earlier_in(
     let Ok(_lock) = locked(config_path) else {
         return Vec::new();
     };
-    if !on_now(config_path, room_id, offered_by) {
+    let Some(rule) = rule_now(config_path, room_id, offered_by) else {
         return Vec::new();
-    }
+    };
     let windows = load(config_path);
     let Some(window) = windows
         .rooms
@@ -252,13 +336,19 @@ pub fn earlier_in(
     let mut out: Vec<Recent> = window
         .records
         .iter()
-        .filter(|r| r.version < version)
-        .cloned()
+        .filter(|r| r.version < version && rule.allows(r))
+        .map(|r| Recent {
+            text: cut_again(&r.text, rule.grant.window.max_chars),
+            ..r.clone()
+        })
         .collect();
-    let over = out.len().saturating_sub(MAX_RECENT);
+    let over = out
+        .len()
+        .saturating_sub(rule.grant.window.max_posts.min(MAX_RECENT));
     out.drain(..over);
+    let max_bytes = rule.grant.window.max_bytes.min(MAX_BLOCK_BYTES);
     let shown = |r: &Recent| crate::fence::Fence::sanitize(&r.text).len();
-    while out.iter().map(shown).sum::<usize>() > MAX_BLOCK_BYTES {
+    while out.iter().map(shown).sum::<usize>() > max_bytes {
         out.remove(0);
     }
     out
@@ -305,15 +395,41 @@ pub fn keep_only(config_path: &Path, rooms: &[OfferedRoom]) -> anyhow::Result<()
         return Ok(());
     };
     let before = windows.rooms.len();
+    let now = chrono::Utc::now();
+    // Only a room with a read grant that has not ended keeps its window: a window an earlier build kept for
+    // `recentPosts` alone, or one whose grant has ended, is dropped.
     windows.rooms.retain(|room_id, window| {
-        rooms
-            .iter()
-            .any(|r| r.recent_posts && &r.room_id == room_id && r.offered_by == window.offered_by)
+        rooms.iter().any(|r| {
+            &r.room_id == room_id
+                && r.offered_by == window.offered_by
+                && r.active_grant(now).is_some()
+        })
     });
     if windows.rooms.len() == before && before > 0 {
         return Ok(());
     }
     save(config_path, windows)
+}
+
+/// At `serve`'s start (step R4, shipped with the room rework): every window without a read grant that has not ended is
+/// deleted ([`keep_only`]), and every room-inbox line an earlier build queued with the room's posts in it is rewritten
+/// to the mention alone ([`super::inbox::rewrite_room_lines_to_mention_alone`]). Each failure is logged; neither stops
+/// `serve`.
+pub fn upgrade(config_path: &Path) {
+    if let Err(e) = keep_only(config_path, &super::room_offer::current(config_path)) {
+        tracing::warn!(error = %e, "the recent messages of rooms without a read grant could not be dropped");
+    }
+    let paths = super::inbox::Paths::room_beside(config_path);
+    match super::inbox::rewrite_room_lines_to_mention_alone(&paths.inbox) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            lines = n,
+            "room lines queued by an earlier build now hold the mention alone"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "room lines queued by an earlier build could not be rewritten")
+        }
+    }
 }
 
 /// Write `windows`, or delete the file when it holds none.
@@ -350,6 +466,51 @@ mod tests {
     }
 
     /// `ROOM` as offered by `CHAT`, with "Read recent posts here" on or off.
+    /// When the test host first stored every record, and a read grant's start before it.
+    const CREATED: &str = "2026-12-01T09:00:00Z";
+    const NOT_BEFORE: &str = "2026-12-01T00:00:00Z";
+
+    /// A read grant for `room`, ending at `ends_at` (`None`: until turned off).
+    fn grant(room: &str, ends_at: Option<&str>) -> Value {
+        json!({
+            "type": "keyring/agent/room-read-grant/1.0",
+            "grantId": "6f1c2a9e-4b7d-4c1e-9a53-2f8d0b7e1c44",
+            "room": room,
+            "agent": "did:key:z6MkAgent",
+            "grantor": "did:key:z6MkOwner",
+            "scope": "recentPosts",
+            "window": { "maxPosts": 20, "maxChars": 1000, "maxBytes": 12288 },
+            "notBefore": NOT_BEFORE,
+            "notBeforeVersion": 1,
+            "endsAt": ends_at,
+            "issuedAt": NOT_BEFORE,
+        })
+    }
+
+    /// [`super::remember`], every record first stored at [`CREATED`].
+    fn remember<'a>(
+        config: &Path,
+        room: &OfferedRoom,
+        records: impl IntoIterator<Item = &'a RoomRecord>,
+        times: &BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        let records: Vec<&RoomRecord> = records.into_iter().collect();
+        let created = records
+            .iter()
+            .map(|r| (r.key.clone(), CREATED.to_string()))
+            .collect();
+        super::remember(config, room, records, times, &created)
+    }
+
+    /// `room_id`, on, with a grant for it.
+    fn on_in(room_id: &str) -> OfferedRoom {
+        OfferedRoom {
+            room_id: room_id.into(),
+            read_grant: Some(grant(room_id, None)),
+            ..room(true)
+        }
+    }
+
     fn room(recent_posts: bool) -> OfferedRoom {
         OfferedRoom {
             room_id: ROOM.into(),
@@ -364,6 +525,9 @@ mod tests {
             room_name: None,
             record_members: None,
             recent_posts,
+            read_grant: recent_posts.then(|| grant(ROOM, None)),
+            opted_out: vec![],
+            offer_notice_at: None,
         }
     }
 
@@ -570,10 +734,7 @@ mod tests {
     fn a_window_dropped_while_a_write_waits_for_the_lock_is_not_written_back() {
         let (_d, config) = folder();
         let none = BTreeMap::new();
-        let other = OfferedRoom {
-            room_id: "did:webvh:QmOther:rooms.example".into(),
-            ..on()
-        };
+        let other = on_in("did:webvh:QmOther:rooms.example");
         register(&config, &[on(), other.clone()]);
         remember(&config, &on(), &[rec("a", 1, "did:x", "first")], &none).unwrap();
         remember(
@@ -618,10 +779,7 @@ mod tests {
     {
         let (_d, config) = folder();
         let none = BTreeMap::new();
-        let other_room = OfferedRoom {
-            room_id: "did:webvh:QmOther:rooms.example".into(),
-            ..on()
-        };
+        let other_room = on_in("did:webvh:QmOther:rooms.example");
         register(&config, &[on(), other_room.clone()]);
         remember(&config, &on(), &[rec("a", 1, "did:x", "kept")], &none).unwrap();
         remember(&config, &other_room, &[rec("b", 1, "did:x", "gone")], &none).unwrap();

@@ -42,6 +42,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vta_sdk::error::VtaError;
@@ -79,11 +80,54 @@ pub fn state_path(config_path: &Path) -> PathBuf {
 /// What the reader needs of the agent's VTA: a `read` leaf.
 pub trait ReadVta {
     fn present_read(&self, room_id: &str) -> impl Future<Output = Result<Value, VtaError>>;
+
+    /// A `read` leaf, with `ext` on the request when given: for a room under a read grant, the grant under Keyring's
+    /// own name ([`grant_ext`]), which `rooms/keys/present/0.2` accepts and does not act on. Without `ext`, as
+    /// [`Self::present_read`].
+    fn present_read_with(
+        &self,
+        room_id: &str,
+        ext: Option<Value>,
+    ) -> impl Future<Output = Result<Value, VtaError>> {
+        let _ = ext;
+        self.present_read(room_id)
+    }
+}
+
+/// The reverse-DNS name the read grant travels under on `present` (Keyring's application id; **assumption** of the
+/// room read proposal, section 4.2).
+pub const KEYRING_EXT: &str = "edu.harvard.seas.atl.keyring";
+
+/// How long a `present` with `ext` may take, as the SDK's own room calls allow.
+const PRESENT_TIMEOUT_SECS: u64 = 30;
+
+/// The `ext` a `read` present carries for `room`: its read grant, unchanged, under [`KEYRING_EXT`], while the grant is
+/// active by this machine's clock; `None` otherwise (a room in mentions only presents as before).
+pub fn grant_ext(room: &super::room_offer::OfferedRoom, now: DateTime<Utc>) -> Option<Value> {
+    room.active_grant(now)?;
+    let grant = room.read_grant.clone()?;
+    Some(json!({ KEYRING_EXT: { "readGrant": grant } }))
 }
 
 impl ReadVta for vta_sdk::client::VtaClient {
     fn present_read(&self, room_id: &str) -> impl Future<Output = Result<Value, VtaError>> {
         self.room_present(room_id, "read")
+    }
+
+    async fn present_read_with(
+        &self,
+        room_id: &str,
+        ext: Option<Value>,
+    ) -> Result<Value, VtaError> {
+        let Some(ext) = ext else {
+            return self.room_present(room_id, "read").await;
+        };
+        self.dispatch_trust_task(
+            vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_2,
+            json!({ "roomId": room_id, "action": "read", "ext": ext }),
+            PRESENT_TIMEOUT_SECS,
+        )
+        .await
     }
 }
 
@@ -213,6 +257,8 @@ pub struct Polled {
     pub own_keys: Vec<String>,
     /// The host's stored time of each record whose body was read, by key (`bodyStoredAt`, else `updatedAt`).
     pub times: BTreeMap<String, String>,
+    /// When the host first stored each record whose body was read (`createdAt`), by key, where the host said.
+    pub created: BTreeMap<String, String>,
 }
 
 /// When the host stored a record's current body, as its `get` answer says.
@@ -308,7 +354,10 @@ pub(crate) async fn reach(
     };
     endpoint_allowed(&endpoint).map_err(ReadRefusal::NoReachableEndpoint)?;
     // The leaf is minted only for a host that passed the checks above.
-    let presentation = match vta.present_read(room_id).await {
+    let presentation = match vta
+        .present_read_with(room_id, grant_ext(&room, Utc::now()))
+        .await
+    {
         Ok(reply) => reply.get("presentation").cloned().unwrap_or(reply),
         Err(e) => return Err(ReadRefusal::NoReadLeaf(e.to_string())),
     };
@@ -494,6 +543,7 @@ pub async fn poll(
             .filter_map(|m| text(m, "key"))
             .collect(),
         times: BTreeMap::new(),
+        created: BTreeMap::new(),
     };
     if !complete {
         tracing::info!(room = %room_id, pages = MAX_PAGES, through, "the room changed by more than a poll reads; what was read is delivered and the next poll continues from it");
@@ -547,6 +597,9 @@ pub async fn poll(
         }
         if let Some(at) = stored_at(&got) {
             polled.times.insert(key.clone(), at);
+        }
+        if let Some(at) = text(&got, "createdAt").or_else(|| text(&meta, "createdAt")) {
+            polled.created.insert(key.clone(), at);
         }
         polled.records.push(RoomRecord {
             key,
@@ -632,6 +685,7 @@ pub async fn read_records(
     rows.sort_by_key(|(_, v)| std::cmp::Reverse(*v));
     rows.truncate(max);
     let mut out = Vec::new();
+    let mut taken = 0usize;
     for (key, _) in rows {
         let payload = json!({ "roomId": room_id, "key": key, "presentation": presentation });
         let got = match ask(
@@ -654,9 +708,63 @@ pub async fn read_records(
                 "the host answered for another record than {key}"
             ))));
         }
+        let Some(got) = recall_bounded(&room, got) else {
+            continue;
+        };
+        let size = cleartext_bytes(&got);
+        if taken + size > MAX_RECALL_BYTES_PER_ROOM {
+            break;
+        }
+        taken += size;
         out.push(got);
     }
     Ok(Ok(out))
+}
+
+/// The most bytes of one room's post text recall takes in one call (step R4's private-chat bound; **assumption** of
+/// the room read proposal, section 4.2, with the room session's 12 KiB as its fallback). Newest first: older posts past
+/// it are not read.
+pub const MAX_RECALL_BYTES_PER_ROOM: usize = 64 * 1024;
+
+/// The bytes of a host answer's open body's text members.
+fn cleartext_bytes(got: &Value) -> usize {
+    got.get("cleartext")
+        .and_then(Value::as_object)
+        .map(|c| c.values().filter_map(Value::as_str).map(str::len).sum())
+        .unwrap_or(0)
+}
+
+/// A host answer as the private chat's recall may take it (step R4): `None` for a post by a member who opted out
+/// (`optedOut`), one marked `agentContext: "exclude"`, or, where the offer named its notice's time (`offerNoticeAt`), one
+/// whose host `createdAt` is earlier or absent. Each text member of the open body is cut to
+/// [`super::room_recent::MAX_TEXT_CHARS`] characters.
+pub fn recall_bounded(room: &super::room_offer::OfferedRoom, mut got: Value) -> Option<Value> {
+    let author = text(&got, "createdBy").or_else(|| text(&got, "author"));
+    if author.is_some_and(|a| room.opted_out.contains(&a)) {
+        return None;
+    }
+    if got
+        .get("cleartext")
+        .and_then(Value::as_object)
+        .is_some_and(super::room_recent::excluded)
+    {
+        return None;
+    }
+    if let Some(floor) = room.offer_notice_at
+        && !super::room_recent::created_not_before(text(&got, "createdAt").as_deref(), floor)
+    {
+        return None;
+    }
+    if let Some(body) = got.get_mut("cleartext").and_then(Value::as_object_mut) {
+        for value in body.values_mut() {
+            if let Some(t) = value.as_str()
+                && let Some((at, _)) = t.char_indices().nth(super::room_recent::MAX_TEXT_CHARS)
+            {
+                *value = Value::String(format!("{}…", &t[..at]));
+            }
+        }
+    }
+    Some(got)
 }
 
 /// One record of an offered room by `key`, from its host, as [`read_records`] reads each: for `memory_get`. `None` when
@@ -700,7 +808,8 @@ pub async fn read_record(
             "the host answered for another record than {key}"
         ))));
     }
-    Ok(Ok(Some(got)))
+    // Within the private chat's bounds, as recall reads the room (step R4).
+    Ok(Ok(recall_bounded(&room, got)))
 }
 
 /// A paired agent's offered rooms for recall, read from their hosts ([`read_records`], [`read_record`]): any other room

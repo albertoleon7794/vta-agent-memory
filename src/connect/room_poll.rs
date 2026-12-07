@@ -142,9 +142,13 @@ pub async fn poll_rooms_once(
         };
         // The room's recent window (plan D69), only where the owner turned it on: everything this pass read, so an
         // owner's mention is shown with the conversation it was written in (added when the line is shown).
-        if let Err(e) =
-            super::room_recent::remember(config_path, &room, &polled.records, &polled.times)
-        {
+        if let Err(e) = super::room_recent::remember(
+            config_path,
+            &room,
+            &polled.records,
+            &polled.times,
+            &polled.created,
+        ) {
             tracing::warn!(room = %room.room_id, error = %e, "the room's recent messages could not be kept");
         }
         // The agent's own records the listing named, kept before anything is classified: a reply to one is a trigger.

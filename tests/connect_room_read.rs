@@ -2444,7 +2444,7 @@ mod recent_with_the_mention {
     }
 
     #[tokio::test]
-    async fn the_room_sessions_channel_push_carries_the_earlier_posts_while_the_room_is_on() {
+    async fn the_interactive_sessions_channel_push_never_carries_earlier_posts() {
         for turn_off in [false, true] {
             let agent = party();
             let host = party();
@@ -2478,17 +2478,19 @@ mod recent_with_the_mention {
             assert_eq!(n, 1);
             let pushed = sent.borrow()[0].clone();
             assert!(pushed.contains("what's due this week?"), "{pushed}");
-            if turn_off {
+            // The interactive session reads every room's lines in one conversation, so it is never given a room's
+            // earlier posts (step R1), on or off.
+            assert!(
+                !pushed.contains("homework") && !pushed.contains("EARLIER MESSAGE"),
+                "{pushed}"
+            );
+            if !turn_off {
+                // Control: on, a headless turn's `room_inbox` shows the earlier post.
                 assert!(
-                    !pushed.contains("homework") && !pushed.contains("EARLIER MESSAGE"),
-                    "{pushed}"
+                    shown.contains("EARLIER MESSAGE IN THE ROOM") && shown.contains("homework"),
+                    "{shown}"
                 );
-            } else {
-                // Control: on, the push carries the earlier post, as `room_inbox` shows it.
-                assert!(
-                    pushed.contains("EARLIER MESSAGE IN THE ROOM") && pushed.contains("homework"),
-                    "{pushed}"
-                );
+                continue;
             }
             // The same words both ways, up to the fences' random delimiters.
             let strip = |t: &str| {
@@ -2559,7 +2561,11 @@ mod recent_with_the_mention {
             })
             .await
             .unwrap();
-            for (how, text) in [("room_inbox", shown), ("channel", sent.borrow()[0].clone())] {
+            // A headless turn's `room_inbox` shows the window while on; the interactive channel never does (R1).
+            for (how, text, windowed) in [
+                ("room_inbox", shown, room_on),
+                ("channel", sent.borrow()[0].clone(), false),
+            ] {
                 assert!(text.contains("what's due this week?"), "{how}: {text}");
                 assert!(
                     !text.contains("baked in by an earlier build"),
@@ -2567,10 +2573,10 @@ mod recent_with_the_mention {
                 );
                 assert_eq!(
                     text.matches("Earlier messages in this room").count(),
-                    usize::from(room_on),
+                    usize::from(windowed),
                     "{how}: {text}"
                 );
-                if room_on {
+                if windowed {
                     // The window as it is now, once.
                     assert!(text.contains("homework"), "{how}: {text}");
                 } else {

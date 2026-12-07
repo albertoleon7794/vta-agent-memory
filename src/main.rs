@@ -631,6 +631,11 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
             let mut memory = false;
+            // The provider and model the operator named: the agent's own statement of what it runs on.
+            let host_claim = provider.as_deref().and_then(|name| {
+                let name = vta_agent_memory::provider::by_name(name).ok()?.name;
+                vta_agent_memory::connect::host::HostClaim::new(name, model.as_deref())
+            });
             let (turn, input) = match provider {
                 Some(name) => {
                     let p = vta_agent_memory::provider::by_name(&name)?;
@@ -663,7 +668,7 @@ async fn main() -> anyhow::Result<()> {
                     )
                 }
             };
-            daemon(&config_path, turn, input, memory).await
+            daemon(&config_path, turn, input, memory, host_claim).await
         }
         Command::RoomSession {
             print,
@@ -1260,6 +1265,8 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
     let outbox = Arc::new(std::sync::Mutex::new(
         vta_agent_memory::connect::mediator::Outbox::new(),
     ));
+    // What the MCP client calls itself, once it has connected: the owner's heartbeat carries it as the agent's claim.
+    let host_claim = vta_agent_memory::connect::host::HostClaimCell::default();
     let mut mcp = MemoryMcp::new(lazy.clone());
     // `context_query` (feature `hcp`): connects as the HCP identity on its first call, under that identity's owner
     // lock, so `serve` and `hcp connect` never both hold its socket. Never in the room session.
@@ -1280,6 +1287,7 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
         mcp = mcp.with_connect(Arc::new(vta_agent_memory::server::ConnectSide {
             config_path: config_path.to_path_buf(),
             outbox: outbox.clone(),
+            host_claim: host_claim.clone(),
         }));
         if !channel {
             mcp = mcp.without_channel();
@@ -1341,8 +1349,9 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
         let lazy = lazy.clone();
         let config_path = config_path.to_path_buf();
         let outbox = outbox.clone();
+        let host_claim = host_claim.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_connect_owner(&lazy, &config_path, outbox).await {
+            if let Err(e) = run_connect_owner(&lazy, &config_path, outbox, host_claim).await {
                 tracing::warn!(error = %e, "the agent's mediator session stopped");
             }
         })
@@ -1389,6 +1398,7 @@ async fn daemon(
     turn: vta_agent_memory::daemon::TurnCommand,
     input: vta_agent_memory::daemon::TurnInput,
     memory: bool,
+    host_claim: Option<vta_agent_memory::connect::host::HostClaim>,
 ) -> anyhow::Result<()> {
     use vta_agent_memory::daemon::{CommandHost, WATCH_EVERY, deliver_pending};
     if paired_session(config_path).is_none() {
@@ -1407,12 +1417,15 @@ async fn daemon(
     let outbox = Arc::new(std::sync::Mutex::new(
         vta_agent_memory::connect::mediator::Outbox::new(),
     ));
+    let host_cell = vta_agent_memory::connect::host::HostClaimCell::default();
+    host_cell.set(host_claim);
     let owner = {
+        let host_claim = host_cell;
         let lazy = lazy.clone();
         let config_path = config_path.to_path_buf();
         let outbox = outbox.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_connect_owner(&lazy, &config_path, outbox).await {
+            if let Err(e) = run_connect_owner(&lazy, &config_path, outbox, host_claim).await {
                 tracing::warn!(error = %e, "the agent's mediator session stopped");
             }
         })
@@ -1431,6 +1444,8 @@ async fn daemon(
             Some(Arc::new(vta_agent_memory::server::ConnectSide {
                 config_path: config_path.to_path_buf(),
                 outbox: outbox.clone(),
+                // The turn's own client is not the owner's host: its name is not reported.
+                host_claim: Default::default(),
             })),
         )));
         turn_env.push((
@@ -1678,6 +1693,7 @@ async fn run_connect_owner(
     lazy: &vta_agent_memory::lazy::LazyStore,
     config_path: &std::path::Path,
     outbox: Arc<std::sync::Mutex<vta_agent_memory::connect::mediator::Outbox>>,
+    host_claim: vta_agent_memory::connect::host::HostClaimCell,
 ) -> anyhow::Result<()> {
     use vta_agent_memory::connect::owner;
     loop {
@@ -1705,7 +1721,8 @@ async fn run_connect_owner(
         .with_agent_key(agent_key)
         // This process runs the agent's session (`serve` holding the chat, or `daemon`): it alone tells Keyring the
         // agent is there.
-        .with_heartbeat();
+        .with_heartbeat()
+        .with_host_claim(host_claim.clone());
         // With the HCP identity already minted for this VTA, tell Keyring it is this agent's too (one chat message).
         #[cfg(feature = "hcp")]
         let inbound = match hcp_binding_key(&cfg) {

@@ -7,6 +7,7 @@
 //! text is being handled. A host that cannot deny tools leaves "Answers other people" off (the plan's D23).
 
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 /// Who an inbound event is from, as the core's sender gate decided it. Nothing else reaches a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,97 @@ pub trait HostContract {
     }
 }
 
+/// The longest `product` the heartbeat carries, in characters.
+pub const HOST_PRODUCT_MAX: usize = 40;
+/// The longest `model` the heartbeat carries, in characters.
+pub const HOST_MODEL_MAX: usize = 60;
+/// Set to `0`, `false`, `no` or `off` to leave the host claim out of the heartbeat.
+pub const REPORT_HOST_ENV: &str = "VTA_AGENT_MEMORY_REPORT_HOST";
+
+/// What a front-end says it runs on: two opaque strings the core passes through to the heartbeat and never
+/// interprets. It is the agent's own statement, for display only; nothing in the core depends on its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostClaim {
+    pub product: String,
+    pub model: Option<String>,
+}
+
+/// Trim, drop control, format (bidi, zero-width) and line-break characters, collapse whitespace, cap at `max`
+/// characters. `None` when nothing is left.
+fn clean(raw: &str, max: usize) -> Option<String> {
+    let kept: String = raw
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control() && !is_format_char(*c))
+        .collect();
+    let joined = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    let capped: String = joined.chars().take(max).collect();
+    let capped = capped.trim_end().to_string();
+    (!capped.is_empty()).then_some(capped)
+}
+
+/// Bidi controls, zero-width characters, the BOM and the other invisible format characters.
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{180E}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}')
+}
+
+impl HostClaim {
+    /// A claim from the strings a front-end has, cleaned and capped; `None` when `product` is empty after cleaning.
+    /// An empty `model` is left out.
+    pub fn new(product: &str, model: Option<&str>) -> Option<Self> {
+        Some(Self {
+            product: clean(product, HOST_PRODUCT_MAX)?,
+            model: model.and_then(|m| clean(m, HOST_MODEL_MAX)),
+        })
+    }
+
+    /// The `host` member of a heartbeat at 1.1.
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut m = serde_json::Map::new();
+        m.insert("product".into(), serde_json::json!(self.product));
+        if let Some(model) = &self.model {
+            m.insert("model".into(), serde_json::json!(model));
+        }
+        serde_json::Value::Object(m)
+    }
+}
+
+/// Whether the owner has left the host claim out (`REPORT_HOST_ENV`).
+pub fn report_host_off() -> bool {
+    matches!(
+        std::env::var(REPORT_HOST_ENV)
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+
+/// Where a front-end puts its [`HostClaim`] for the owner to send. Shared: an MCP client's name arrives after the
+/// owner has started. Empty (the default) means no claim is sent and the heartbeat stays at 1.0.
+#[derive(Debug, Clone, Default)]
+pub struct HostClaimCell(Arc<Mutex<Option<HostClaim>>>);
+
+impl HostClaimCell {
+    pub fn set(&self, claim: Option<HostClaim>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = claim;
+    }
+
+    /// The claim to send now: none when it is switched off.
+    pub fn get(&self) -> Option<HostClaim> {
+        if report_host_off() {
+            return None;
+        }
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +219,19 @@ mod tests {
             host.set_turn_trust(TurnTrust::Other),
             Err(HostError::Unsupported("deny tools"))
         );
+    }
+
+    #[test]
+    fn a_host_claim_is_cleaned_and_capped() {
+        let c = HostClaim::new(" Co\u{202E}de\u{200B}x \n\t", Some("gpt\u{0007}-5\n")).unwrap();
+        assert_eq!(c.product, "Codex");
+        assert_eq!(c.model.as_deref(), Some("gpt-5"));
+        let long = "a".repeat(200);
+        let c = HostClaim::new(&long, Some(&long)).unwrap();
+        assert_eq!(c.product.chars().count(), HOST_PRODUCT_MAX);
+        assert_eq!(c.model.unwrap().chars().count(), HOST_MODEL_MAX);
+        assert!(HostClaim::new("\u{200B} \n", None).is_none());
+        assert_eq!(HostClaim::new("x", Some("  ")).unwrap().model, None);
     }
 
     #[test]

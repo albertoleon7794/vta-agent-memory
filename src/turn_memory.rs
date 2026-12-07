@@ -383,6 +383,7 @@ mod tests {
             outbox: Arc::new(std::sync::Mutex::new(
                 crate::connect::mediator::Outbox::new(),
             )),
+            host_claim: Default::default(),
         });
         for (name, side) in [("paired.sock", Some(side)), ("unpaired.sock", None)] {
             let sock = d.path().join(name);
@@ -433,6 +434,7 @@ mod tests {
             outbox: Arc::new(std::sync::Mutex::new(
                 crate::connect::mediator::Outbox::new(),
             )),
+            host_claim: Default::default(),
         });
         let paired = memory_server(lazy.clone(), Some(side));
         assert!(paired.offered_room_parts().await.is_some());
@@ -486,6 +488,7 @@ mod tests {
             outbox: Arc::new(std::sync::Mutex::new(
                 crate::connect::mediator::Outbox::new(),
             )),
+            host_claim: Default::default(),
         });
         let sock = d.path().join("t.sock");
         let task = tokio::spawn(serve_socket(

@@ -43,6 +43,8 @@ pub mod types {
     pub const VDC_GRANT: &str = "keyring/agent/vdc-grant/1.0";
     pub const VDC_ACCEPTANCE: &str = "keyring/agent/vdc-acceptance/1.0";
     pub const HEARTBEAT: &str = "keyring/agent/heartbeat/1.0";
+    /// The heartbeat with the optional `host` member (the agent's own statement of what it runs on).
+    pub const HEARTBEAT_1_1: &str = "keyring/agent/heartbeat/1.1";
     /// The agent's suggestion of a note for the person's profile. Sent only; Keyring reads it.
     pub const SUGGEST_NOTE: &str = "keyring/agent/suggest-note/1.0";
 }
@@ -370,12 +372,35 @@ pub async fn sign(
     issued_at: DateTime<Utc>,
     payload: Map<String, Value>,
 ) -> anyhow::Result<Value> {
+    sign_versioned(
+        key,
+        kind,
+        id,
+        recipient,
+        issued_at,
+        payload,
+        ENVELOPE_VERSION,
+    )
+    .await
+}
+
+/// [`sign`] with the payload's `version` given: it must agree with the type's version (a minor above 1.0 for a type
+/// that gained an optional member).
+pub async fn sign_versioned(
+    key: &HolderKey,
+    kind: &str,
+    id: &str,
+    recipient: &str,
+    issued_at: DateTime<Utc>,
+    payload: Map<String, Value>,
+    version: &str,
+) -> anyhow::Result<Value> {
     anyhow::ensure!(
         is_urn_uuid(id),
         "an envelope's id is a urn:uuid, not {id:?}"
     );
     let mut body = payload;
-    body.insert("version".into(), json!(ENVELOPE_VERSION));
+    body.insert("version".into(), json!(version));
     let mut doc = json!({
         "type": kind,
         "id": id,

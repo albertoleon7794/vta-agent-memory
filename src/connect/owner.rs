@@ -372,6 +372,8 @@ pub struct Owner {
     queue_file_unusable: bool,
     /// The heartbeat, for an owner that runs the session ([`Self::with_heartbeat`]); `None` sends none.
     heartbeat: Option<Heartbeat>,
+    /// What the front-end says it runs on, for the heartbeat's optional `host` member.
+    host_claim: super::host::HostClaimCell,
     /// The HCP binding, for an owner given the HCP identity's key ([`Self::with_hcp_binding`]); `None` sends none.
     #[cfg(feature = "hcp")]
     hcp_binding: Option<HcpBindingState>,
@@ -397,6 +399,7 @@ impl Owner {
             unconfirmed: Vec::new(),
             queue_file_unusable: false,
             heartbeat: None,
+            host_claim: Default::default(),
             #[cfg(feature = "hcp")]
             hcp_binding: None,
         };
@@ -656,6 +659,13 @@ impl Owner {
         self
     }
 
+    /// Send the front-end's statement of what it runs on in the heartbeat (`keyring/agent/heartbeat/1.1`, member `host`)
+    /// whenever `cell` holds one. An empty cell keeps the heartbeat at 1.0, byte for byte as before.
+    pub fn with_host_claim(mut self, cell: super::host::HostClaimCell) -> Self {
+        self.host_claim = cell;
+        self
+    }
+
     /// Ask for a heartbeat as soon as [`HEARTBEAT_MIN_GAP`] allows; nothing for an owner without one. A new
     /// introduction is not held by the gap: what was sent before it went before Keyring's wait began.
     pub fn want_heartbeat(&mut self, reason: HeartbeatReason) {
@@ -712,17 +722,37 @@ impl Owner {
             return Ok(None);
         };
         let issued_at = heartbeat_issued_at(&introduced, now);
-        let kind = super::envelope::types::HEARTBEAT;
         let mut payload = serde_json::Map::new();
         payload.insert(
             "at".into(),
             Value::String(super::envelope::wire_timestamp(issued_at)),
         );
+        // Additive: 1.1 only when a claim is known, so a front-end that says nothing sends what it always sent.
+        let (kind, version) = match self.host_claim.get() {
+            Some(claim) => {
+                payload.insert("host".into(), claim.to_json());
+                (super::envelope::types::HEARTBEAT_1_1, "1.1")
+            }
+            None => (
+                super::envelope::types::HEARTBEAT,
+                super::envelope::ENVELOPE_VERSION,
+            ),
+        };
         let id = super::envelope::new_envelope_id()?;
-        let body = super::envelope::sign(&key, kind, &id, &introduced.chat_did, issued_at, payload)
-            .await?;
-        self.outgoing.retain(|o| o.msg_type != kind);
-        self.unconfirmed.retain(|o| o.msg_type != kind);
+        let body = super::envelope::sign_versioned(
+            &key,
+            kind,
+            &id,
+            &introduced.chat_did,
+            issued_at,
+            payload,
+            version,
+        )
+        .await?;
+        // At most one heartbeat is queued, whichever minor it is.
+        let is_heartbeat = |t: &str| t.starts_with("keyring/agent/heartbeat/");
+        self.outgoing.retain(|o| !is_heartbeat(&o.msg_type));
+        self.unconfirmed.retain(|o| !is_heartbeat(&o.msg_type));
         let queued = super::mediator::Outgoing {
             recipient: introduced.chat_did,
             msg_type: kind.to_string(),
@@ -1179,7 +1209,7 @@ impl InboundSink for Owner {
         self.want_heartbeat(HeartbeatReason::SessionUp);
     }
     fn sent(&mut self, sent: &super::mediator::Outgoing) {
-        if sent.msg_type == super::envelope::types::HEARTBEAT {
+        if sent.msg_type.starts_with("keyring/agent/heartbeat/") {
             // The id and the time only: the document carries nothing secret, and nothing more is needed to match it to
             // Keyring's report.
             tracing::info!(

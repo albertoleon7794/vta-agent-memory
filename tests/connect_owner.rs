@@ -1546,6 +1546,10 @@ struct HbFixture {
 /// A paired agent that holds its key and runs the session (`with_heartbeat`), not yet introduced; `intro` introduces it
 /// to a chat identity this test holds.
 async fn hb_fixture() -> HbFixture {
+    hb_fixture_with(Default::default()).await
+}
+
+async fn hb_fixture_with(host: vta_agent_memory::connect::host::HostClaimCell) -> HbFixture {
     let v = vdc_vectors();
     let agent = vdc_agent_key(&v);
     let agent_did = v["agentDid"].as_str().unwrap().to_string();
@@ -1584,7 +1588,8 @@ async fn hb_fixture() -> HbFixture {
     let owner = Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH)
         .unwrap()
         .with_agent_key(agent)
-        .with_heartbeat();
+        .with_heartbeat()
+        .with_host_claim(host);
     HbFixture {
         _dir: dir,
         owner,
@@ -1701,6 +1706,111 @@ async fn the_heartbeat_is_the_document_keyring_reads() {
     assert_eq!(payload, ["at", "version"]);
     assert_eq!(doc["proof"]["proofPurpose"], "assertionMethod");
     assert_eq!(doc["proof"]["cryptosuite"], "eddsa-jcs-2022");
+}
+
+/// Keyring's side of a heartbeat: every rule on.
+async fn accept_heartbeat(
+    f: &HbFixture,
+    doc: &Value,
+) -> Result<
+    vta_agent_memory::connect::envelope::Accepted,
+    vta_agent_memory::connect::envelope::Refusal,
+> {
+    use vta_agent_memory::connect::envelope::{Expect, verify};
+    let dir = tempfile::tempdir().unwrap();
+    let mut seen = SeenIds::open(dir.path().join("seen.json"), DateTime::UNIX_EPOCH).unwrap();
+    verify(
+        doc,
+        &Expect {
+            receiver: &f.chat_did,
+            issuer: &f.agent_did,
+            now: f.now,
+        },
+        &mut seen,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_known_host_makes_the_heartbeat_1_1_with_the_claim_as_given() {
+    use vta_agent_memory::connect::host::{HostClaim, HostClaimCell};
+    let cell = HostClaimCell::default();
+    cell.set(HostClaim::new("example-cli", Some("model-x")));
+    let mut f = {
+        let mut f = hb_fixture_with(cell.clone()).await;
+        f.owner.handle(&f.intro.clone(), f.now).await.unwrap();
+        f
+    };
+    f.owner.queue_heartbeat_if_due(f.now).await.unwrap();
+    let out = f.owner.take_outgoing();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_type, "keyring/agent/heartbeat/1.1");
+    let doc = &out[0].body;
+    let accepted = accept_heartbeat(&f, doc)
+        .await
+        .expect("a 1.1 heartbeat passes every rule");
+    assert_eq!(accepted.kind, "keyring/agent/heartbeat/1.1");
+    assert_eq!(doc["payload"]["version"], "1.1");
+    assert_eq!(doc["payload"]["at"], doc["issuedAt"]);
+    assert_eq!(
+        doc["payload"]["host"],
+        json!({ "product": "example-cli", "model": "model-x" })
+    );
+    // No model known: the member is left out, not null.
+    cell.set(HostClaim::new("another-client", None));
+    f.now += Duration::seconds(700);
+    f.owner.queue_heartbeat_if_due(f.now).await.unwrap();
+    let out = f.owner.take_outgoing();
+    assert_eq!(
+        out[0].body["payload"]["host"],
+        json!({ "product": "another-client" })
+    );
+}
+
+#[tokio::test]
+async fn heartbeats_stay_compatible_in_both_directions() {
+    use vta_agent_memory::connect::envelope::Refusal;
+    // A 1.0 heartbeat (no host, no cell content) is what it always was, and passes.
+    let mut f = introduced_hb_fixture().await;
+    f.owner.queue_heartbeat_if_due(f.now).await.unwrap();
+    let out = f.owner.take_outgoing();
+    assert_eq!(out[0].msg_type, "keyring/agent/heartbeat/1.0");
+    assert_eq!(out[0].body["payload"]["version"], "1.0");
+    assert!(out[0].body["payload"].get("host").is_none());
+    accept_heartbeat(&f, &out[0].body)
+        .await
+        .expect("1.0 passes");
+    // A receiver that does not know `host` sees a 1.1 with an extra member as any higher minor: accepted, the
+    // member just not read. A member it needs (`at`) may not be missing from it.
+    let cell = vta_agent_memory::connect::host::HostClaimCell::default();
+    cell.set(vta_agent_memory::connect::host::HostClaim::new("x", None));
+    let mut g = hb_fixture_with(cell).await;
+    g.owner.handle(&g.intro.clone(), g.now).await.unwrap();
+    g.owner.queue_heartbeat_if_due(g.now).await.unwrap();
+    let body = g.owner.take_outgoing().remove(0).body;
+    let accepted = accept_heartbeat(&g, &body).await.unwrap();
+    assert_eq!(accepted.payload["at"], body["issuedAt"]);
+    // Re-signed 1.1 without `at`: refused (a higher minor may not drop a needed member), so `host` never stands in
+    // for a required one.
+    let (_, key) = (0, vdc_agent_key(&vdc_vectors()));
+    let mut payload = serde_json::Map::new();
+    payload.insert("host".into(), json!({ "product": "x" }));
+    let no_at = vta_agent_memory::connect::envelope::sign_versioned(
+        &key,
+        "keyring/agent/heartbeat/1.1",
+        "urn:uuid:00000000-0000-4000-8000-000000000b02",
+        &g.chat_did,
+        g.now,
+        payload,
+        "1.1",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        accept_heartbeat(&g, &no_at).await,
+        Err(Refusal::VersionMismatch(_))
+    ));
 }
 
 #[tokio::test]

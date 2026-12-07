@@ -3,8 +3,8 @@
 //!
 //! Keyring writes it and, from room offer 1.4 on, sends it inside the offer as `readGrant`; this crate reads it. This
 //! module is the reader alone: [`parse`] checks the shape and [`check`] also holds the grant to the room it is for, the
-//! agent reading it and the time. **Nothing calls it yet.** Room offer 1.3's `recentPosts` still decides the window
-//! ([`super::room_offer::recent_posts_of`]) until step R4 wires the grant in, so what the plugin does is unchanged.
+//! agent reading it and the time. Step R4 uses it: [`super::room_offer::apply_as_agent`] keeps an offer's grant only
+//! when [`check`] passes, and the window ([`super::room_recent`]) is on only while that grant has not ended.
 //!
 //! The rules, each held to the shared vector `tests/fixtures/agent-connect/room-read-grant-1.0.json` (written here,
 //! copied unchanged by Keyring):

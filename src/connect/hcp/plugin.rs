@@ -440,6 +440,7 @@ impl OwnedHcp<RealTransport> {
                     mediator_did: std::env::var("HCP_MEDIATOR_DID")
                         .ok()
                         .filter(|m| !m.is_empty()),
+                    identity_store: None,
                 };
                 // Stdout carries MCP: what `open` reports goes nowhere (the events file has it).
                 let owner = cli_hcp::owner::open(&opts, &mut std::io::sink()).await?;

@@ -416,6 +416,14 @@ struct HcpConnectArgs {
     /// and a Keyring that reads the code (`/vti/flow/hcp-fetch/0.1`).
     #[arg(long)]
     await_fetch: bool,
+    /// Keep the HCP identity's key in this folder (made private to you if missing), so the same key is used on every
+    /// run that names the same folder: a site that wants to be recognised when it returns. With a VTA named (`--vta-did`
+    /// or the configured one) one key is kept per VTA. With `--await-vta` the code carries the key before your phone has
+    /// said which VTA to ask, so the folder keeps one key for the code: give each returning visitor a folder of their own
+    /// to keep one key per person. Not for `--await-fetch`, which always makes a one-time address. Without this flag
+    /// nothing changes.
+    #[arg(long, value_name = "DIR", conflicts_with = "await_fetch")]
+    identity_store: Option<std::path::PathBuf>,
     /// The site name your phone shows with the code of `--await-vta` or `--await-fetch`.
     #[arg(long, value_name = "NAME", default_value = "AI agent")]
     label: String,
@@ -793,10 +801,13 @@ async fn hcp_owner(
     let mut vta_did = args.vta_did;
     let mut identity = None;
     let mut thread_id = None;
+    // Held to the end of the run: one process at a time shows and uses a kept one-scan identity.
+    let mut _await_lock = None;
     if args.await_vta {
-        let (vta, id, thread) = hcp_await_vta(
+        let (vta, id, thread, lock) = hcp_await_vta(
             config_path,
             args.mediator_did.as_deref(),
+            args.identity_store.as_deref(),
             &args.label,
             if args.from_site {
                 vta_agent_memory::connect::hcp::link::LinkOrigin::Site
@@ -810,6 +821,7 @@ async fn hcp_owner(
         vta_did = Some(vta);
         identity = Some(id);
         thread_id = Some(thread);
+        _await_lock = lock;
     }
     let ask = Ask {
         categories: args.categories,
@@ -846,6 +858,7 @@ async fn hcp_owner(
                 config_path: config_path.to_path_buf(),
                 vta_did,
                 mediator_did: args.mediator_did,
+                identity_store: args.identity_store,
             },
             identity,
             &mut talk,
@@ -952,6 +965,7 @@ async fn hcp_owner(
 async fn hcp_await_vta(
     config_path: &std::path::Path,
     mediator_did: Option<&str>,
+    identity_store: Option<&std::path::Path>,
     label: &str,
     origin: vta_agent_memory::connect::hcp::link::LinkOrigin,
     qr: vta_agent_memory::cli_hcp::Qr,
@@ -960,8 +974,9 @@ async fn hcp_await_vta(
     String,
     vta_agent_memory::connect::hcp::identity::HcpIdentity,
     String,
+    Option<vta_agent_memory::connect::hcp::identity::OwnerLock>,
 )> {
-    use vta_agent_memory::connect::hcp::identity::HcpIdentity;
+    use vta_agent_memory::connect::hcp::identity::{self, HcpIdentity};
     use vta_agent_memory::connect::hcp::vta_ask::{
         AskCode, Awaited, EXIT_DECLINED, EXIT_EXPIRED, MAX_LIFETIME_SECS,
     };
@@ -980,7 +995,24 @@ async fn hcp_await_vta(
                 .0
         }
     };
-    let identity = HcpIdentity::mint_in_memory()?;
+    // The code carries the identity's key before the VTA is known: from the identity store when there is one (the same
+    // key as last time), else a new one that is kept in memory only.
+    let (identity, lock) = match identity_store {
+        Some(dir) => {
+            let (store, dir) = identity::store_in(dir)?;
+            let service = vta_agent_memory::config::Config::load(config_path)
+                .map(|c| c.identity.service_name)
+                .unwrap_or_else(|_| vta_agent_memory::enrol::SERVICE_NAME.to_string());
+            let lock = identity::OwnerLock::acquire(
+                &identity::owner_lock_dir()?,
+                &identity::store_lock_service(&service, &dir),
+                identity::AWAIT_SESSION_KEY,
+            )?;
+            let (id, _) = identity::load_or_create_await(&store)?;
+            (id, Some(lock))
+        }
+        None => (HcpIdentity::mint_in_memory()?, None),
+    };
     let mailbox = PeerMailbox::open(&mediator).await?;
     let code = AskCode::new(
         mailbox.did(),
@@ -1000,7 +1032,7 @@ async fn hcp_await_vta(
     .await;
     mailbox.shutdown().await;
     match awaited? {
-        Awaited::Yes { vta_did } => Ok((vta_did, identity, code.thread_id())),
+        Awaited::Yes { vta_did } => Ok((vta_did, identity, code.thread_id(), lock)),
         Awaited::Declined => std::process::exit(EXIT_DECLINED),
         Awaited::Expired => std::process::exit(EXIT_EXPIRED),
     }

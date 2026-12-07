@@ -339,6 +339,10 @@ struct HcpBindingState {
     queued_for: Option<BindingQueued>,
 }
 
+/// Reads the HCP identity's key, if one has been minted (never mints one): see [`Owner::with_hcp_binding_lookup`].
+#[cfg(feature = "hcp")]
+pub type HcpKeyLookup = Box<dyn Fn() -> Option<vta_sdk::trust_task_sign::HolderKey> + Send + Sync>;
+
 /// Kept in `connect-hcp-binding.json`: a binding is queued once per chat identity and HCP identity.
 #[cfg(feature = "hcp")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,6 +381,9 @@ pub struct Owner {
     /// The HCP binding, for an owner given the HCP identity's key ([`Self::with_hcp_binding`]); `None` sends none.
     #[cfg(feature = "hcp")]
     hcp_binding: Option<HcpBindingState>,
+    /// Where the HCP identity's key is read while this owner holds none ([`Self::with_hcp_binding_lookup`]).
+    #[cfg(feature = "hcp")]
+    hcp_key_lookup: Option<HcpKeyLookup>,
 }
 
 impl Owner {
@@ -402,6 +409,8 @@ impl Owner {
             host_claim: Default::default(),
             #[cfg(feature = "hcp")]
             hcp_binding: None,
+            #[cfg(feature = "hcp")]
+            hcp_key_lookup: None,
         };
         let mut owner = owner;
         owner.reload_outgoing(now);
@@ -584,11 +593,27 @@ impl Owner {
     /// agent's session is given the key, as with [`Self::with_heartbeat`].
     #[cfg(feature = "hcp")]
     pub fn with_hcp_binding(mut self, hcp_key: vta_sdk::trust_task_sign::HolderKey) -> Self {
+        self.hold_hcp_key(hcp_key);
+        self
+    }
+
+    /// Hold `hcp_key`, with the binding already queued for this pairing (if any) read from disk.
+    #[cfg(feature = "hcp")]
+    fn hold_hcp_key(&mut self, hcp_key: vta_sdk::trust_task_sign::HolderKey) {
         let queued_for = load(&hcp_binding_path(&self.config_path));
         self.hcp_binding = Some(HcpBindingState {
             key: hcp_key,
             queued_for,
         });
+    }
+
+    /// Like [`Self::with_hcp_binding`], for an owner that may open before the HCP identity is minted (it is minted on
+    /// the first `context_query`, which can come after the owner opened). While this owner holds no HCP key, each
+    /// [`Self::queue_hcp_binding_if_due`] that is otherwise due (introduced, with `K_a`'s key) calls `lookup` once; the
+    /// first key it answers is held as [`Self::with_hcp_binding`] holds one, and `lookup` is not called again.
+    #[cfg(feature = "hcp")]
+    pub fn with_hcp_binding_lookup(mut self, lookup: HcpKeyLookup) -> Self {
+        self.hcp_key_lookup = Some(lookup);
         self
     }
 
@@ -597,11 +622,20 @@ impl Owner {
     /// failed write sends the binding again (at least once, never none).
     #[cfg(feature = "hcp")]
     pub async fn queue_hcp_binding_if_due(&mut self, now: DateTime<Utc>) -> anyhow::Result<bool> {
-        let (Some(introduced), Some(agent_key), Some(state)) = (
-            self.introduced.clone(),
-            self.agent_key.clone(),
-            self.hcp_binding.as_ref(),
-        ) else {
+        let (Some(introduced), Some(agent_key)) = (self.introduced.clone(), self.agent_key.clone())
+        else {
+            return Ok(false);
+        };
+        if self.hcp_binding.is_none() {
+            let Some(hcp_key) = self.hcp_key_lookup.as_ref().and_then(|lookup| lookup()) else {
+                return Ok(false);
+            };
+            self.hold_hcp_key(hcp_key);
+            tracing::debug!(
+                "the HCP identity's key is read; its binding to the owner can be queued"
+            );
+        }
+        let Some(state) = self.hcp_binding.as_ref() else {
             return Ok(false);
         };
         let here = BindingQueued {

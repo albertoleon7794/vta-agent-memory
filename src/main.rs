@@ -1755,11 +1755,13 @@ async fn run_connect_owner(
         // agent is there.
         .with_heartbeat()
         .with_host_claim(host_claim.clone());
-        // With the HCP identity already minted for this VTA, tell Keyring it is this agent's too (one chat message).
+        // Once the HCP identity is minted for this VTA, tell Keyring it is this agent's too (one chat message). It is
+        // minted on the first `context_query`, which can come after this owner opened, so the key is read again on
+        // each refill until there is one.
         #[cfg(feature = "hcp")]
-        let inbound = match hcp_binding_key(&cfg) {
-            Some(hcp_key) => inbound.with_hcp_binding(hcp_key),
-            None => inbound,
+        let inbound = {
+            let cfg = cfg.clone();
+            inbound.with_hcp_binding_lookup(Box::new(move || hcp_binding_key(&cfg)))
         };
         let mut inbound = inbound;
         let mut refusals = owner::Refusals(outbox.clone());

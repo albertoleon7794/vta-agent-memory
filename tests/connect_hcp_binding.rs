@@ -437,6 +437,64 @@ mod owner {
         assert_eq!(bindings(&mut repaired).len(), 1);
     }
 
+    /// The HCP identity is minted on the first `context_query`, after `serve`'s owner opened: the binding goes out
+    /// at the next refill, not only after a restart. The key is read only while none is held.
+    #[tokio::test]
+    async fn a_key_minted_after_the_owner_opened_is_bound_at_the_next_refill() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let minted: Arc<Mutex<Option<HolderKey>>> = Arc::default();
+        let reads = Arc::new(AtomicUsize::new(0));
+        // An owner whose lookup answers what `minted` holds, counting each read.
+        let open_lookup = |config: &Path| {
+            let (minted, reads) = (minted.clone(), reads.clone());
+            let (agent_did, agent_key) = key("agent");
+            Owner::open(config, agent_did, VTA, Utc::now())
+                .unwrap()
+                .with_agent_key(agent_key)
+                .with_hcp_binding_lookup(Box::new(move || {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    minted.lock().unwrap().clone()
+                }))
+        };
+        let mut owner = open_lookup(&config);
+        // Before an introduction the key is not read at all.
+        assert!(!owner.queue_hcp_binding_if_due(Utc::now()).await.unwrap());
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        drop(owner);
+        introduce(&config, CHAT, 1);
+        let mut owner = open_lookup(&config);
+        // No HCP identity yet: nothing is queued, and each refill looks again.
+        assert!(!owner.queue_hcp_binding_if_due(Utc::now()).await.unwrap());
+        assert!(!owner.queue_hcp_binding_if_due(Utc::now()).await.unwrap());
+        assert!(bindings(&mut owner).is_empty());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        // The first `context_query` mints it: the next refill queues the binding, as a key given at open would.
+        *minted.lock().unwrap() = Some(key("hcp").1);
+        assert!(owner.queue_hcp_binding_if_due(Utc::now()).await.unwrap());
+        let body = bindings(&mut owner).remove(0);
+        assert_eq!(body["recipient"], CHAT);
+        let (agent_did, _) = key("agent");
+        let (hcp_did, _) = key("hcp");
+        let got = check_payload(
+            &obj(&body["payload"]),
+            &Expect {
+                agent: &agent_did,
+                vta: VTA,
+                issued_at: body["issuedAt"].as_str().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.hcp_client, hcp_did);
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        // Held now: not queued again, and not read again.
+        assert!(!owner.queue_hcp_binding_if_due(Utc::now()).await.unwrap());
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+    }
+
     #[tokio::test]
     async fn nothing_is_queued_without_an_introduction_the_hcp_key_or_the_agents_key() {
         let dir = tempfile::tempdir().unwrap();

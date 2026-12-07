@@ -399,6 +399,8 @@ pub struct ConnectSide {
     pub config_path: std::path::PathBuf,
     /// The owner's outbox: the mediator's refusals stop `reply` too.
     pub outbox: Arc<std::sync::Mutex<crate::connect::mediator::Outbox>>,
+    /// Where the MCP client's own name is put when it connects, for the owner's heartbeat to carry.
+    pub host_claim: crate::connect::host::HostClaimCell,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1407,6 +1409,15 @@ impl ServerHandler for MemoryMcp {
         &self,
         context: rmcp::service::NotificationContext<rmcp::RoleServer>,
     ) -> impl std::future::Future<Output = ()> + Send + '_ {
+        // The client's own name, passed through as it gave it: the owner sends it in the heartbeat as the agent's claim.
+        if let Some(side) = self.connect.as_ref() {
+            let name = context
+                .peer
+                .peer_info()
+                .map(|info| info.client_info.name.clone());
+            side.host_claim
+                .set(name.and_then(|n| crate::connect::host::HostClaim::new(&n, None)));
+        }
         if let Some(side) = self.connect.as_ref().filter(|_| self.channel) {
             let paths = crate::connect::inbox::Paths::beside(&side.config_path);
             tokio::spawn(crate::channel::watch(
@@ -2442,6 +2453,7 @@ mod tests {
             outbox: Arc::new(std::sync::Mutex::new(
                 crate::connect::mediator::Outbox::new(),
             )),
+            host_claim: Default::default(),
         };
         (mcp.with_connect(Arc::new(side)), contexts)
     }

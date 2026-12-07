@@ -136,10 +136,18 @@ impl HcpIdentity {
 /// The HCP identity at `vta_did` from `store`, minted and stored on first use. Answers it and whether it was minted
 /// now. A stored session that is not an Ed25519 `did:key` for this VTA is refused, never replaced.
 pub fn load_or_create(store: &SessionStore, vta_did: &str) -> anyhow::Result<(HcpIdentity, bool)> {
-    let key = session_key_for_hcp(vta_did);
-    if let Some(s) = store.loaded_session(&key) {
+    load_or_create_under(store, &session_key_for_hcp(vta_did), vta_did)
+}
+
+/// [`load_or_create`] under `key`, recording `label` (a VTA's DID, or [`AWAIT_LABEL`]) with it.
+fn load_or_create_under(
+    store: &SessionStore,
+    key: &str,
+    label: &str,
+) -> anyhow::Result<(HcpIdentity, bool)> {
+    if let Some(s) = store.loaded_session(key) {
         anyhow::ensure!(
-            s.vta_did.as_deref() == Some(vta_did),
+            s.vta_did.as_deref() == Some(label),
             "the session `{key}` names another VTA ({}); nothing was changed",
             s.vta_did.as_deref().unwrap_or("none")
         );
@@ -160,7 +168,7 @@ pub fn load_or_create(store: &SessionStore, vta_did: &str) -> anyhow::Result<(Hc
     let (did, private_key_multibase, _) = vta_sdk::did_key::generate_did_key()
         .map_err(|e| anyhow::anyhow!("minting the HCP identity: {e}"))?;
     store
-        .store_direct(&key, &did, &private_key_multibase, vta_did)
+        .store_direct(key, &did, &private_key_multibase, label)
         .map_err(|e| anyhow::anyhow!("keeping the HCP identity in the session store: {e}"))?;
     Ok((
         HcpIdentity {
@@ -170,6 +178,88 @@ pub fn load_or_create(store: &SessionStore, vta_did: &str) -> anyhow::Result<(Hc
         },
         true,
     ))
+}
+
+/// The session key, and the label kept with it, of the one identity an identity store holds for the one-scan
+/// connect (`hcp connect --await-vta`): the code carries the identity's key before the person's phone has said which
+/// VTA to ask, so that identity cannot be kept per VTA.
+pub const AWAIT_SESSION_KEY: &str = "hcp:await-vta";
+/// See [`AWAIT_SESSION_KEY`].
+pub const AWAIT_LABEL: &str = "await-vta";
+
+/// The identity an identity store keeps for the one-scan connect, minted on first use ([`AWAIT_SESSION_KEY`]).
+pub fn load_or_create_await(store: &SessionStore) -> anyhow::Result<(HcpIdentity, bool)> {
+    load_or_create_under(store, AWAIT_SESSION_KEY, AWAIT_LABEL)
+}
+
+/// A session store kept in one directory of its own (`--identity-store <dir>`), whatever backend the rest of this
+/// program uses: one file per entry, written owner-only (0600) in a directory made owner-only (0700). The directory
+/// is the site's to keep between visits and to keep private (not in an image, not in version control).
+#[derive(Debug, Clone)]
+pub struct DirBackend {
+    dir: PathBuf,
+}
+
+impl DirBackend {
+    fn file(&self, key: &str) -> PathBuf {
+        let digest = Sha256::digest(key.as_bytes());
+        let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        self.dir.join(format!("hcp-id-{name}.json"))
+    }
+}
+
+impl vta_sdk::session::SessionBackend for DirBackend {
+    fn load(&self, key: &str) -> Option<String> {
+        std::fs::read_to_string(self.file(key)).ok()
+    }
+
+    fn save(&self, key: &str, value: &str) -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        let path = self.file(key);
+        let tmp = path.with_extension("tmp");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(value.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    fn clear(&self, key: &str) {
+        let _ = std::fs::remove_file(self.file(key));
+    }
+}
+
+/// The identity store in `dir`, made (owner-only) when missing. Answers the store and the directory's canonical
+/// path, which names its owner locks.
+pub fn store_in(dir: &Path) -> anyhow::Result<(SessionStore, PathBuf)> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|e| anyhow::anyhow!("making the identity store {}: {e}", dir.display()))?;
+    let dir = dir.canonicalize()?;
+    Ok((
+        SessionStore::with_backend(Box::new(DirBackend { dir: dir.clone() })),
+        dir,
+    ))
+}
+
+/// The "service" an owner lock is keyed by for the identity store `dir`: its own, so a site's identities do not
+/// share a lock with the identities of the default store (`serve`'s) or of another identity store.
+pub fn store_lock_service(service: &str, dir: &Path) -> String {
+    format!("{service}@identity-store:{}", dir.display())
 }
 
 /// The HCP identity at `vta_did` from `store`, if one was minted. Never mints.
@@ -313,6 +403,43 @@ mod tests {
     }
 
     const VTA: &str = "did:webvh:QmScid:vta.example";
+
+    #[test]
+    fn an_identity_store_keeps_one_key_per_vta_and_one_for_the_one_scan_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = store_in(&dir.path().join("ids")).unwrap();
+        let (a, minted) = load_or_create(&store, VTA).unwrap();
+        assert!(minted);
+        // A later visit, a new process: the same store, the same key.
+        let (again, _) = store_in(&dir.path().join("ids")).unwrap();
+        let (a2, minted) = load_or_create(&again, VTA).unwrap();
+        assert!(!minted);
+        assert_eq!(a2.did, a.did);
+        // Another VTA, another key.
+        let (b, _) = load_or_create(&store, "did:webvh:QmOther:vta.example").unwrap();
+        assert_ne!(b.did, a.did);
+        // The one-scan identity is its own, and kept too.
+        let (w, minted) = load_or_create_await(&store).unwrap();
+        assert!(minted);
+        assert_ne!(w.did, a.did);
+        let (w2, minted) = load_or_create_await(&again).unwrap();
+        assert!(!minted);
+        assert_eq!(w2.did, w.did);
+        // Files are private to the owner.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ids = dir.path().join("ids");
+            assert_eq!(
+                std::fs::metadata(&ids).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            for e in std::fs::read_dir(&ids).unwrap() {
+                let m = e.unwrap().metadata().unwrap().permissions().mode() & 0o777;
+                assert_eq!(m, 0o600);
+            }
+        }
+    }
 
     #[test]
     fn the_identity_is_minted_once_and_kept_under_its_own_key() {

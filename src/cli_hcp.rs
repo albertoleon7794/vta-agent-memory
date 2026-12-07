@@ -926,6 +926,8 @@ pub mod owner {
         pub config_path: std::path::PathBuf,
         pub vta_did: Option<String>,
         pub mediator_did: Option<String>,
+        /// Keep the HCP identity in this directory instead of the default session store (`--identity-store`).
+        pub identity_store: Option<std::path::PathBuf>,
     }
 
     /// A running owner: the agent, its receive loop, the transport (which holds the owner lock for as long as its
@@ -989,6 +991,17 @@ pub mod owner {
                 crate::enrol::sessions_dir()?,
             ),
         };
+        // An identity store of its own keeps its identities (and their locks) apart from the default store's.
+        let (store, service) = match &opts.identity_store {
+            Some(dir) => {
+                let (store, dir) = identity::store_in(dir)?;
+                (store, identity::store_lock_service(&service, &dir))
+            }
+            None => (
+                vta_sdk::session::SessionStore::new(&service, sessions_dir),
+                service,
+            ),
+        };
         // First, before any key is read or socket opened: one owner per identity (its store entry), whichever
         // configuration it is loaded from.
         let lock = Arc::new(OwnerLock::acquire(
@@ -996,7 +1009,6 @@ pub mod owner {
             &service,
             &session_key,
         )?);
-        let store = vta_sdk::session::SessionStore::new(&service, sessions_dir);
         let (hcp, minted): (HcpIdentity, bool) = match identity {
             Some(given) => (given, true),
             None => identity::load_or_create(&store, &vta_did)?,

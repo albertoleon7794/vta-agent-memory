@@ -62,6 +62,7 @@ async fn the_owner_cli_chain_live_over_tsp() {
         config_path: PathBuf::from(config),
         vta_did: Some(vta),
         mediator_did: env("HCP_LIVE_MEDIATOR_DID"),
+        identity_store: None,
     };
     let mut err = std::io::stderr();
     let mut owner = tokio::time::timeout(Duration::from_secs(60), owner::open(&opts, &mut err))

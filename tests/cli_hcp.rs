@@ -896,6 +896,60 @@ fn status_and_follow_read_the_events_file_and_contact_nothing() {
 }
 
 #[test]
+fn a_second_owner_for_an_identity_in_a_store_is_refused_before_it_connects() {
+    use vta_agent_memory::connect::hcp::identity::store_lock_service;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let store = dir.path().join("ids");
+    std::fs::create_dir_all(&store).unwrap();
+    let store = store.canonicalize().unwrap();
+    let locks = owner_lock_dir_in(&cache_dir(&config));
+    let _first = OwnerLock::acquire(
+        &locks,
+        &store_lock_service(vta_agent_memory::enrol::SERVICE_NAME, &store),
+        &session_key_for_hcp(VTA),
+    )
+    .unwrap();
+    let out = run(
+        &config,
+        &[
+            "hcp",
+            "connect",
+            "--vta-did",
+            VTA,
+            "--mediator-did",
+            "did:key:z6MkMediator",
+            "--identity-store",
+            store.to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("already owns"), "{stderr}");
+    assert!(out.stdout.is_empty(), "nothing on stdout");
+}
+
+#[test]
+fn an_identity_store_is_refused_with_the_one_scan_fetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let out = run(
+        &config,
+        &[
+            "hcp",
+            "connect",
+            "--await-fetch",
+            "--identity-store",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--identity-store"), "{stderr}");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
 fn a_second_owner_for_one_identity_is_refused_before_it_connects() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");

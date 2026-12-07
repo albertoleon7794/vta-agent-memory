@@ -29,16 +29,6 @@ pub const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 /// The note a cut message carries: the plugin speaking, so it goes **outside** the user's fence.
 pub const CUT_NOTE: &str = "[cut by the plugin: the message was longer than the inbox line allows]";
 
-/// A control event's line: fixed words by base type, never a string taken from the document.
-fn control_line(kind: &str) -> &'static str {
-    match crate::connect::envelope::base_type(kind) {
-        "keyring/agent/room-withdraw" => "Keyring withdrew a room from this agent.",
-        "keyring/agent/revoked" => "The owner revoked this agent's access.",
-        "keyring/agent/vdc-grant" => "Keyring sent this agent its delegation credential.",
-        _ => "A control event arrived.",
-    }
-}
-
 /// Cut fenced text to at most `max` characters **inside** the fence, keeping the fence closed. The inbox keeps chat
 /// text as the fence's preamble, `<<<UNTRUSTED-MEMORY:<nonce>>>`, the user's text, and
 /// `<<</UNTRUSTED-MEMORY:<nonce>>>` (`crate::fence`); the nonce is read back from the opening delimiter, only the

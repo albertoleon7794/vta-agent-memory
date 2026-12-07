@@ -45,6 +45,8 @@ pub mod types {
     pub const HEARTBEAT: &str = "keyring/agent/heartbeat/1.0";
     /// The heartbeat with the optional `host` member (the agent's own statement of what it runs on).
     pub const HEARTBEAT_1_1: &str = "keyring/agent/heartbeat/1.1";
+    /// The heartbeat with the optional `capabilities` member (plan 4.4: `roomReadGrant/1`), and 1.1's `host` when known.
+    pub const HEARTBEAT_1_2: &str = "keyring/agent/heartbeat/1.2";
     /// The agent's suggestion of a note for the person's profile. Sent only; Keyring reads it.
     pub const SUGGEST_NOTE: &str = "keyring/agent/suggest-note/1.0";
 }

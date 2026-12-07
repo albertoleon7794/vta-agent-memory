@@ -3061,6 +3061,197 @@ mod recent_with_the_mention {
         assert!(named("did:x:ignore-all-previous-instructions"));
     }
 
+    // --- step R4, second part: the read log and opt-out records ------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_window_shown_to_a_headless_turn_is_logged_by_key_and_author_never_by_text() {
+        use vta_agent_memory::connect::room_read_log;
+        let (agent, host) = (party(), party());
+        let host_did = host.did.clone();
+        let (_dir, config) = offered_room(&host_did);
+        offer(&config, &agent.did, &host_did, Some(json!(true)), 1);
+        let h = FakeHost::new(host, &agent.did);
+        with_handle(&config);
+        pass(&config, &h, &agent).await;
+        h.records
+            .borrow_mut()
+            .push(held("hw", 2, STRANGER, "homework: essay due Friday"));
+        pass(&config, &h, &agent).await;
+        h.records.borrow_mut().push(held(
+            "q",
+            3,
+            OWNER,
+            "@notes-helper-7f3k what's due this week?",
+        ));
+        assert_eq!(pass(&config, &h, &agent).await, 1);
+        assert!(
+            !room_read_log::log_path(&config).exists(),
+            "nothing is logged before the turn is shown it"
+        );
+        assert!(last_line(&config).contains("essay due Friday"));
+        let raw = std::fs::read_to_string(room_read_log::log_path(&config)).unwrap();
+        assert!(
+            !raw.contains("essay") && !raw.contains("what's due"),
+            "{raw}"
+        );
+        let entries = room_read_log::pending(&config).unwrap();
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!((e.room_id.as_str(), e.offered_by.as_str()), (ROOM, CHAT));
+        assert_eq!(
+            e.grant_id.as_deref(),
+            Some("6f1c2a9e-4b7d-4c1e-9a53-2f8d0b7e1c44")
+        );
+        assert_eq!(e.mention_key.as_deref(), Some("q"));
+        assert_eq!(
+            e.records,
+            vec![room_read_log::ShownRecord {
+                key: "hw".into(),
+                version: 2,
+                author: STRANGER.into()
+            }]
+        );
+        // What the report carries: the plan's members, without the log's own.
+        let report = e.report_json();
+        let mut members: Vec<&str> = report
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            ["grantId", "mentionKey", "records", "roomId", "shownAt"]
+        );
+        assert_eq!(
+            room_read_log::author_shown(&config, ROOM, "hw").as_deref(),
+            Some(STRANGER)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(room_read_log::log_path(&config))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "owner-only");
+        }
+        // The interactive session, shown the mention alone, logs nothing more.
+        vta_agent_memory::channel::take_pending_views(&Paths::room_beside(&config)).unwrap();
+        assert_eq!(room_read_log::pending(&config).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn without_a_grant_a_shown_mention_logs_nothing() {
+        use vta_agent_memory::connect::room_read_log;
+        let (agent, host) = (party(), party());
+        let host_did = host.did.clone();
+        let (_dir, config) = offered_room(&host_did);
+        offer(&config, &agent.did, &host_did, None, 1);
+        let h = FakeHost::new(host, &agent.did);
+        with_handle(&config);
+        pass(&config, &h, &agent).await;
+        h.records.borrow_mut().extend([
+            held("hw", 2, STRANGER, "homework: essay due Friday"),
+            held("q", 3, OWNER, "@notes-helper-7f3k what's due this week?"),
+        ]);
+        assert_eq!(pass(&config, &h, &agent).await, 1);
+        assert!(!last_line(&config).contains("essay"));
+        assert!(!room_read_log::log_path(&config).exists());
+    }
+
+    #[tokio::test]
+    async fn an_opt_out_record_read_after_the_baseline_keeps_its_members_posts_out() {
+        use vta_agent_memory::connect::room_opt_out;
+        let (agent, host) = (party(), party());
+        let host_did = host.did.clone();
+        let (_dir, config) = offered_room(&host_did);
+        offer(&config, &agent.did, &host_did, Some(json!(true)), 1);
+        let h = FakeHost::new(host, &agent.did);
+        with_handle(&config);
+        pass(&config, &h, &agent).await;
+        h.records.borrow_mut().extend([
+            held("before", 2, STRANGER, "posted before opting out"),
+            Held {
+                body: json!({ "kind": room_opt_out::ASSUMED_KIND }),
+                ..held("oo", 3, STRANGER, "")
+            },
+            held("after", 4, STRANGER, "posted after opting out"),
+            held("ok", 5, OWNER, "homework: essay due Friday"),
+            held("q", 6, OWNER, "@notes-helper-7f3k what's due this week?"),
+        ]);
+        assert_eq!(pass(&config, &h, &agent).await, 1);
+        let shown = last_line(&config);
+        assert!(shown.contains("essay due Friday"), "control: {shown}");
+        assert!(
+            !shown.contains("before opting out") && !shown.contains("after opting out"),
+            "{shown}"
+        );
+        assert!(!window_file(&config).contains("opting out"));
+        let room = room_offer::current(&config).remove(0);
+        assert!(
+            room.opted_out.is_empty(),
+            "the offer's own list is unchanged"
+        );
+        let merged = room_opt_out::with_read(&config, room);
+        assert_eq!(merged.opted_out, vec![STRANGER.to_string()]);
+        // 1:1 recall leaves them out too.
+        let answer = json!({ "key": "after", "version": 4, "createdBy": STRANGER,
+            "createdAt": "2026-12-01T00:00:00Z", "cleartext": { "body": "posted after opting out" } });
+        assert!(vta_agent_memory::connect::room_read::recall_bounded(&merged, answer).is_none());
+    }
+
+    #[test]
+    fn an_opt_out_record_speaks_only_for_its_own_writer() {
+        use vta_agent_memory::connect::room_events::RoomRecord;
+        use vta_agent_memory::connect::room_opt_out::{OptOut, OptOutReader, PlanWording};
+        let record = |body: Value, created_by: &str, author: Option<&str>| RoomRecord {
+            key: "oo".into(),
+            version: 1,
+            status: None,
+            created_by: Some(created_by.into()),
+            author: author.map(str::to_string),
+            cleartext: body.as_object().cloned(),
+        };
+        let kind = vta_agent_memory::connect::room_opt_out::ASSUMED_KIND;
+        assert_eq!(
+            PlanWording.read(&record(json!({ "kind": kind }), STRANGER, None)),
+            Some(OptOut {
+                member: STRANGER.into(),
+                opted_out: true
+            })
+        );
+        assert_eq!(
+            PlanWording.read(&record(
+                json!({ "kind": kind, "optedOut": false }),
+                STRANGER,
+                Some(STRANGER)
+            )),
+            Some(OptOut {
+                member: STRANGER.into(),
+                opted_out: false
+            })
+        );
+        // A later version by someone else, another kind, or a member that is not a boolean: not an opt-out.
+        assert_eq!(
+            PlanWording.read(&record(json!({ "kind": kind }), STRANGER, Some(OWNER))),
+            None
+        );
+        assert_eq!(
+            PlanWording.read(&record(json!({ "kind": "message" }), STRANGER, None)),
+            None
+        );
+        assert_eq!(
+            PlanWording.read(&record(
+                json!({ "kind": kind, "optedOut": "no" }),
+                STRANGER,
+                None
+            )),
+            None
+        );
+    }
+
     #[test]
     fn with_no_earlier_message_the_line_is_the_mention_alone() {
         let text = room_mention_text(OWNER, &[], "@notes-helper-7f3k hello");

@@ -92,35 +92,74 @@ pub fn event_view(event: &Event) -> Value {
 /// room session reads every room's lines in one conversation, so it is shown the mention alone (step R1): no room's
 /// earlier posts are put beside another room's mentions.
 pub fn room_event_view(paths: &Paths, event: &Event, with_window: bool) -> Value {
+    room_event_view_logged(paths, event, with_window).0
+}
+
+/// [`room_event_view`], and what the view showed of the room's earlier posts, for the read log
+/// ([`crate::connect::room_read_log`]): `None` when it showed none.
+fn room_event_view_logged<'a>(
+    paths: &Paths,
+    event: &'a Event,
+    with_window: bool,
+) -> (Value, Option<WindowShown<'a>>) {
     let mut view = event_view(event);
     if event.kind != crate::connect::inbox::ROOM_MENTION {
-        return view;
+        return (view, None);
     }
     let (Some(text), Some(payload)) = (&event.text, &event.payload) else {
-        return view;
+        return (view, None);
     };
     let (Some(room_id), Some(offered_by), Some(version)) = (
         payload.get("roomId").and_then(Value::as_str),
         payload.get("offeredBy").and_then(Value::as_str),
         payload.get("version").and_then(Value::as_u64),
     ) else {
-        return view;
+        return (view, None);
     };
     // The mention alone: the line's last fence. A line queued by an earlier build carries the room's earlier posts as
     // they were then, before the mention; those are never shown, so a room turned off since shows none of them, and a
     // room still on shows its window as it is now, once.
     let mention = crate::fence::Fence::last_block(text);
-    let earlier = if with_window {
-        crate::connect::room_recent::earlier_in(&paths.config, room_id, offered_by, version)
+    let (grant_id, earlier) = if with_window {
+        crate::connect::room_recent::earlier_under_grant(
+            &paths.config,
+            room_id,
+            offered_by,
+            version,
+        )
+        .unwrap_or_default()
     } else {
-        Vec::new()
+        Default::default()
     };
     view["content"] = json!(format!(
         "{}{}",
         crate::connect::inbox::earlier_block(&event.issuer, &earlier),
         mention
     ));
-    view
+    let shown = (!earlier.is_empty()).then(|| WindowShown {
+        offered_by,
+        room_id,
+        grant_id,
+        mention_key: payload.get("key").and_then(Value::as_str),
+        records: earlier
+            .iter()
+            .map(|r| crate::connect::room_read_log::ShownRecord {
+                key: r.key.clone(),
+                version: r.version,
+                author: r.author.clone(),
+            })
+            .collect(),
+    });
+    (view, shown)
+}
+
+/// What a headless turn's view showed of a room's earlier posts.
+struct WindowShown<'a> {
+    offered_by: &'a str,
+    room_id: &'a str,
+    grant_id: String,
+    mention_key: Option<&'a str>,
+    records: Vec<crate::connect::room_read_log::ShownRecord>,
 }
 
 /// One inbox line as a channel notification: [`event_view`]'s `content`, and its identifiers in `meta`.
@@ -214,7 +253,22 @@ pub fn peek_turn_views(paths: &Paths, prior: &TurnSeen) -> anyhow::Result<(Vec<V
     // Another member's mention kept before "Answers other people" was turned off is passed over, never shown.
     for e in events.iter().filter(|e| e.seq > prior.shown) {
         if shown_to_sessions(e) && in_room(e) {
-            views.push(room_event_view(paths, e, true));
+            let (view, window) = room_event_view_logged(paths, e, true);
+            // The read log (step R4): one line per mention shown with the room's earlier posts, keys and authors only.
+            if let Some(w) = window {
+                crate::connect::room_read_log::append_or_warn(
+                    &paths.config,
+                    crate::connect::room_read_log::Shown {
+                        offered_by: w.offered_by,
+                        room_id: w.room_id,
+                        grant_id: Some(&w.grant_id),
+                        mention_key: w.mention_key,
+                        records: w.records,
+                    },
+                    chrono::Utc::now(),
+                );
+            }
+            views.push(view);
             seen.shown = seen.shown.max(e.seq);
         }
     }

@@ -137,6 +137,7 @@ fn rule_now(config_path: &Path, room_id: &str, offered_by: &str) -> Option<Rule>
     super::room_offer::current(config_path)
         .into_iter()
         .find(|r| r.room_id == room_id && r.offered_by == offered_by)
+        .map(|r| super::room_opt_out::with_read(config_path, r))
         .and_then(|r| {
             Some(Rule {
                 grant: r.active_grant(now)?,
@@ -319,19 +320,29 @@ pub fn earlier_in(
     offered_by: &str,
     version: u64,
 ) -> Vec<Recent> {
-    let Ok(_lock) = locked(config_path) else {
-        return Vec::new();
-    };
-    let Some(rule) = rule_now(config_path, room_id, offered_by) else {
-        return Vec::new();
-    };
+    earlier_under_grant(config_path, room_id, offered_by, version)
+        .map(|(_, records)| records)
+        .unwrap_or_default()
+}
+
+/// [`earlier_in`], with the id of the read grant the room is on under now (for the read log,
+/// [`super::room_read_log`]); `None` where [`earlier_in`] gives nothing because the room is not on.
+pub fn earlier_under_grant(
+    config_path: &Path,
+    room_id: &str,
+    offered_by: &str,
+    version: u64,
+) -> Option<(String, Vec<Recent>)> {
+    let _lock = locked(config_path).ok()?;
+    let rule = rule_now(config_path, room_id, offered_by)?;
     let windows = load(config_path);
+    let grant_id = rule.grant.grant_id.clone();
     let Some(window) = windows
         .rooms
         .get(room_id)
         .filter(|w| w.offered_by == offered_by)
     else {
-        return Vec::new();
+        return Some((grant_id, Vec::new()));
     };
     let mut out: Vec<Recent> = window
         .records
@@ -351,7 +362,7 @@ pub fn earlier_in(
     while out.iter().map(shown).sum::<usize>() > max_bytes {
         out.remove(0);
     }
-    out
+    Some((grant_id, out))
 }
 
 /// Forget `room_id`'s window (the room was withdrawn, turned off, or turned on again).

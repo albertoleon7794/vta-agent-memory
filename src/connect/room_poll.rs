@@ -140,6 +140,16 @@ pub async fn poll_rooms_once(
                 continue;
             }
         };
+        // Opt-out records read after the baseline (step R4), kept before the window is, so a post in this pass by a
+        // member who opted out in it is left out too.
+        if let Err(e) = super::room_opt_out::remember(
+            config_path,
+            &room,
+            &polled.records,
+            &super::room_opt_out::PlanWording,
+        ) {
+            tracing::warn!(room = %room.room_id, error = %e, "the room's opt-outs could not be kept");
+        }
         // The room's recent window (plan D69), only where the owner turned it on: everything this pass read, so an
         // owner's mention is shown with the conversation it was written in (added when the line is shown).
         if let Err(e) = super::room_recent::remember(

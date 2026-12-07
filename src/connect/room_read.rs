@@ -643,6 +643,8 @@ pub async fn read_records(
         Ok(r) => r,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    // The offer's opt-outs and those read here after the baseline (step R4).
+    let room = super::room_opt_out::with_read(config_path, room);
     let mut listed: Vec<Value> = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
@@ -787,6 +789,8 @@ pub async fn read_record(
         Ok(r) => r,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    // The offer's opt-outs and those read here after the baseline (step R4).
+    let room = super::room_opt_out::with_read(config_path, room);
     let payload = json!({ "roomId": room_id, "key": key, "presentation": presentation });
     let got = match ask(
         host,

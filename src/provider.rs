@@ -74,12 +74,29 @@ pub const PROVIDERS: &[Provider] = &[
         needs_model: false,
         trailing: &["-"],
         // `--ignore-user-config`: none of the owner's own MCP servers (`$CODEX_HOME/config.toml`; sign-in is kept).
-        // `-s read-only`: the model's own shell commands cannot write. The memory server then comes in line, with
-        // its tools approved, as nothing is there to approve a call in `exec`.
+        // `-s read-only`: the model's own shell commands cannot write. `--disable`: Codex's own tools that reach
+        // beyond this computer are on by default with a ChatGPT sign-in and are not MCP servers, so ignoring the
+        // configuration leaves them; `apps` alone gives a turn the owner's connected accounts. The turn has the
+        // memory tools and nothing else, as Claude's does. The memory server then comes in line, with its tools
+        // approved, as nothing is there to approve a call in `exec`.
         strict_mcp: Some(StrictMcp::Inline(&[
             "--ignore-user-config",
             "-s",
             "read-only",
+            "--disable",
+            "apps",
+            "--disable",
+            "plugins",
+            "--disable",
+            "remote_plugin",
+            "--disable",
+            "browser_use",
+            "--disable",
+            "browser_use_external",
+            "--disable",
+            "computer_use",
+            "--disable",
+            "in_app_browser",
         ])),
         about: "OpenAI Codex CLI, non-interactive (`codex exec -`, the prompt from stdin)",
     },
@@ -296,12 +313,33 @@ mod tests {
             "--ignore-user-config",
             "-s",
             "read-only",
+            "--disable",
+            "apps",
+            "--disable",
+            "plugins",
+            "--disable",
+            "remote_plugin",
+            "--disable",
+            "browser_use",
+            "--disable",
+            "browser_use_external",
+            "--disable",
+            "computer_use",
+            "--disable",
+            "in_app_browser",
         ]
         .map(String::from)
         .to_vec();
         want.extend(mem.inline_overrides());
         want.extend(["-m", "gpt-5", "-"].map(String::from));
         assert_eq!(argv, want);
+        // Codex's built-in ChatGPT apps reach the owner's connected accounts (Gmail and others), so they are off.
+        let disabled: Vec<&str> = argv
+            .windows(2)
+            .filter(|w| w[0] == "--disable")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert!(disabled.contains(&"apps"), "{argv:?}");
         // The config file of the other route is not used: the server is in line, so nothing else names a path.
         assert!(!argv.iter().any(|a| a.ends_with("mcp.json")));
         // Without the memory tools it is as it was.

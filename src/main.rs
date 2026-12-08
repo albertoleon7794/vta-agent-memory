@@ -1490,7 +1490,12 @@ async fn daemon(
         anyhow::bail!("the turn's memory tools need a unix socket; this platform has none");
     }
     let paths = vta_agent_memory::connect::inbox::Paths::beside(config_path);
-    let host = Arc::new(CommandHost::with_input(turn, input).with_env(turn_env));
+    let prompts = input == vta_agent_memory::daemon::TurnInput::Prompt;
+    let host = Arc::new(
+        CommandHost::with_input(turn, input)
+            .with_env(turn_env)
+            .with_memory_tools(memory),
+    );
     let stop = shutdown_signal();
     tokio::pin!(stop);
     loop {
@@ -1500,6 +1505,11 @@ async fn daemon(
                 "this agent's last reply to Keyring may not have arrived. {}",
                 refusal.line()
             );
+        }
+        // A prompt turn starts with the agent's memory recalled, as the plugin's `SessionStart` hook starts a Claude
+        // Code session: read only when the owner's chat is waiting, over the daemon's own session.
+        if prompts && owner_chat_waiting(&paths) {
+            host.set_recalled(daemon_recall(&lazy).await);
         }
         let pass = {
             let (paths, host) = (paths.clone(), host.clone());
@@ -1526,6 +1536,49 @@ async fn daemon(
     let _ = owner.await;
     lazy.shutdown().await;
     Ok(())
+}
+
+/// Whether a line of the owner's own chat is waiting in the inbox.
+fn owner_chat_waiting(paths: &vta_agent_memory::connect::inbox::Paths) -> bool {
+    vta_agent_memory::connect::inbox::pending(paths).is_ok_and(|lines| {
+        lines.iter().any(|line| {
+            line.kind == vta_agent_memory::connect::envelope::types::CHAT
+                && vta_agent_memory::daemon::inbound_event(line).sender_role
+                    == vta_agent_memory::connect::host::SenderRole::Owner
+        })
+    })
+}
+
+/// The memory a daemon's prompt turn starts with: what `recall --format json` gives a Claude Code session's
+/// `SessionStart` (the agent's bound memories, ranked for no query, the same body and the same bound), read over the
+/// daemon's own store. `None` when there is nothing, or when it could not be read: the turn still has the tools.
+async fn daemon_recall(lazy: &vta_agent_memory::lazy::LazyStore) -> Option<String> {
+    let read = async {
+        let cfg = lazy.config().await?;
+        let store = lazy.store().await?;
+        let memories = store.memories().join("`, `");
+        let recall = store.recall_bound("", None, cfg.recall_limit).await?;
+        unreadable(&recall.unavailable, true);
+        let entries: Vec<_> = recall.hits.iter().map(|(_, h)| &h.entry).collect();
+        if entries.is_empty() && recall.refused.is_empty() && recall.credentials.is_empty() {
+            return Ok::<_, anyhow::Error>(None);
+        }
+        Ok(Some(recall_body(
+            &memories,
+            entries,
+            &recall.refused,
+            &recall.credentials,
+            false,
+            Some(MAX_HOOK_CONTEXT_BYTES),
+        )))
+    };
+    match read.await {
+        Ok(body) => body,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "memory recall for the turn unavailable; it runs without it");
+            None
+        }
+    }
 }
 
 /// SIGINT, or SIGTERM where there is one (how a service manager stops the daemon).

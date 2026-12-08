@@ -420,7 +420,8 @@ struct HcpConnectArgs {
     /// run that names the same folder: a site that wants to be recognised when it returns. With a VTA named (`--vta-did`
     /// or the configured one) one key is kept per VTA. With `--await-vta` the code carries the key before your phone has
     /// said which VTA to ask, so the folder keeps one key for the code: give each returning visitor a folder of their own
-    /// to keep one key per person. Not for `--await-fetch`, which always makes a one-time address. Without this flag
+    /// to keep one key per person. Once the phone names its VTA, that key is kept for the VTA too, so a later run naming
+    /// it (`--vta-did`, asking to read again) is the same site, not a new one. Not for `--await-fetch`, which always makes a one-time address. Without this flag
     /// nothing changes.
     #[arg(long, value_name = "DIR", conflicts_with = "await_fetch")]
     identity_store: Option<std::path::PathBuf>,
@@ -997,6 +998,7 @@ async fn hcp_await_vta(
     };
     // The code carries the identity's key before the VTA is known: from the identity store when there is one (the same
     // key as last time), else a new one that is kept in memory only.
+    let mut kept_store = None;
     let (identity, lock) = match identity_store {
         Some(dir) => {
             let (store, dir) = identity::store_in(dir)?;
@@ -1009,6 +1011,7 @@ async fn hcp_await_vta(
                 identity::AWAIT_SESSION_KEY,
             )?;
             let (id, _) = identity::load_or_create_await(&store)?;
+            kept_store = Some(store);
             (id, Some(lock))
         }
         None => (HcpIdentity::mint_in_memory()?, None),
@@ -1032,7 +1035,21 @@ async fn hcp_await_vta(
     .await;
     mailbox.shutdown().await;
     match awaited? {
-        Awaited::Yes { vta_did } => Ok((vta_did, identity, code.thread_id(), lock)),
+        Awaited::Yes { vta_did } => {
+            // The phone named the VTA: keep this identity for it too, so a later `--vta-did` ask from the same store
+            // is the same requester (the name the phone kept for it), not a new, unnamed key.
+            if let Some(store) = &kept_store {
+                match identity::keep_await_for_vta(store, &identity, &vta_did)? {
+                    identity::KeptForVta::Kept | identity::KeptForVta::Already => {}
+                    identity::KeptForVta::Other(did) => tracing::warn!(
+                        vta = %vta_did,
+                        kept = %did,
+                        "HCP: the identity store already keeps another key for this VTA; a later --vta-did ask uses that one"
+                    ),
+                }
+            }
+            Ok((vta_did, identity, code.thread_id(), lock))
+        }
         Awaited::Declined => std::process::exit(EXIT_DECLINED),
         Awaited::Expired => std::process::exit(EXIT_EXPIRED),
     }

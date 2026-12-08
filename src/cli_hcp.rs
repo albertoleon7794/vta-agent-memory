@@ -938,6 +938,8 @@ pub mod owner {
         pub revoked: tokio::sync::watch::Receiver<Vec<String>>,
         pub serving: tokio::task::JoinHandle<()>,
         pub transport: Arc<TspTransport<SdkConnect>>,
+        /// The one-scan identity's owner lock, when this owner loaded that identity for its VTA: held while it lives.
+        also_held: Option<OwnerLock>,
     }
 
     impl Owner {
@@ -992,14 +994,15 @@ pub mod owner {
             ),
         };
         // An identity store of its own keeps its identities (and their locks) apart from the default store's.
-        let (store, service) = match &opts.identity_store {
+        let (store, service, in_identity_store) = match &opts.identity_store {
             Some(dir) => {
                 let (store, dir) = identity::store_in(dir)?;
-                (store, identity::store_lock_service(&service, &dir))
+                (store, identity::store_lock_service(&service, &dir), true)
             }
             None => (
                 vta_sdk::session::SessionStore::new(&service, sessions_dir),
                 service,
+                false,
             ),
         };
         // First, before any key is read or socket opened: one owner per identity (its store entry), whichever
@@ -1009,10 +1012,24 @@ pub mod owner {
             &service,
             &session_key,
         )?);
+        let given = identity.is_some();
         let (hcp, minted): (HcpIdentity, bool) = match identity {
             Some(given) => (given, true),
             None => identity::load_or_create(&store, &vta_did)?,
         };
+        // The one-scan identity kept for this VTA too (`keep_await_for_vta`) is one DID under two entries: own it under
+        // the one-scan entry's lock as well, so a one-scan connect running now refuses this one, or this one it. The
+        // one-scan connect itself already holds that lock (`identity` is given).
+        let await_lock =
+            if !given && in_identity_store && identity::is_await_identity(&store, &hcp.did) {
+                Some(OwnerLock::acquire(
+                    &identity::owner_lock_dir()?,
+                    &service,
+                    identity::AWAIT_SESSION_KEY,
+                )?)
+            } else {
+                None
+            };
         writeln!(
             out,
             "HCP identity {}{}",
@@ -1040,7 +1057,9 @@ pub mod owner {
             Some(lock),
         )
         .await?;
-        serve_owner(hcp, vta_did, mediator_did, transport, paths, out).await
+        let mut owner = serve_owner(hcp, vta_did, mediator_did, transport, paths, out).await?;
+        owner.also_held = await_lock;
+        Ok(owner)
     }
 
     /// The SDK connect for `hcp` at `vta_did` through `mediator_did`.
@@ -1144,6 +1163,7 @@ pub mod owner {
             revoked,
             serving,
             transport,
+            also_held: None,
         })
     }
 

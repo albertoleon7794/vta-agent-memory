@@ -19,7 +19,7 @@ chat is sent back to Keyring.
 
 | Name | Runs | Model |
 |---|---|---|
-| `claude` | `claude -p --output-format text [--model M]` | optional |
+| `claude` | `claude -p --output-format text --no-session-persistence [--model M]` | optional |
 | `codex` | `codex exec --skip-git-repo-check [-m M] -` | optional |
 | `ollama` | `ollama run M` | required |
 | `llm` | `llm [-m M]` (any model its plugins reach) | optional |
@@ -33,14 +33,14 @@ session) only where the CLI can be told to use one MCP server and no other. The 
 | Name | Memory tools in the turn | How |
 |---|---|---|
 | `claude` | yes | `--strict-mcp-config --allowedTools=mcp__vta-memory --mcp-config FILE` |
-| `codex` | yes, run live once (see Live) | `--ignore-user-config -s read-only` and the server in line: `-c mcp_servers.vta-memory.{command,args,env,default_tools_approval_mode}` |
+| `codex` | yes, run live once (see Live) | `--ignore-user-config --ephemeral -s read-only`, `--disable` for apps, plugins, remote_plugin, browser_use, browser_use_external, computer_use and in_app_browser, and the server in line: `-c mcp_servers.vta-memory.{command,args,env,default_tools_approval_mode}` |
 | `ollama`, `llm` | no | no such flag; the turn runs without them and the daemon warns at start |
 
 Codex facts (CLI 0.174.0, read from `codex exec --help` and `codex mcp get`, no model run): `-c key=value` takes TOML
 and defines an MCP server; `--ignore-user-config` skips `$CODEX_HOME/config.toml` (sign-in kept); a server's
 `default_tools_approval_mode = "approve"` is the pre-approval. Limits, not hidden: Codex has no `--strict-mcp-config`
 flag, so a project's own `.codex/config.toml` or a managed configuration could still add servers; the model's native
-tools (a read-only shell, web search) are not removed. The daemon only ever runs the owner's own messages (D23), so
+tools (a read-only shell) are not removed. Codex's built-in ChatGPT apps (Gmail and others), plugins, browser and computer use are features, not MCP servers, so `--ignore-user-config` leaves them on; `--disable` turns them off (measured with 0.174.0: with the flags a turn lists no `codex_apps`, web or image tools; without them it lists Gmail and the other apps). A prompt turn carries the recalled memory and the owner's chat, so neither CLI keeps a session file: `--ephemeral` (codex) and `--no-session-persistence` (claude). The daemon only ever runs the owner's own messages (D23), so
 neither sees a stranger's text. The `exec` argv is pinned by a unit test; a real Codex turn listing and calling
 the tools is the live cell below: the listing and a recall are PASS, a save by tool call is not confirmed.
 

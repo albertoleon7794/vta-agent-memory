@@ -54,7 +54,9 @@ pub const PROVIDERS: &[Provider] = &[
     Provider {
         name: "claude",
         program: "claude",
-        args: &["-p", "--output-format", "text"],
+        // `--no-session-persistence`: the prompt carries the recalled memory and the owner's chat, so the turn keeps
+        // no session file of it.
+        args: &["-p", "--output-format", "text", "--no-session-persistence"],
         model_flag: Some("--model"),
         needs_model: false,
         trailing: &[],
@@ -74,6 +76,7 @@ pub const PROVIDERS: &[Provider] = &[
         needs_model: false,
         trailing: &["-"],
         // `--ignore-user-config`: none of the owner's own MCP servers (`$CODEX_HOME/config.toml`; sign-in is kept).
+        // `--ephemeral`: the prompt carries the recalled memory and the owner's chat, so no session file is written.
         // `-s read-only`: the model's own shell commands cannot write. `--disable`: Codex's own tools that reach
         // beyond this computer are on by default with a ChatGPT sign-in and are not MCP servers, so ignoring the
         // configuration leaves them; `apps` alone gives a turn the owner's connected accounts. The turn has the
@@ -81,6 +84,7 @@ pub const PROVIDERS: &[Provider] = &[
         // approved, as nothing is there to approve a call in `exec`.
         strict_mcp: Some(StrictMcp::Inline(&[
             "--ignore-user-config",
+            "--ephemeral",
             "-s",
             "read-only",
             "--disable",
@@ -229,10 +233,20 @@ mod tests {
     #[test]
     fn each_adapter_puts_the_model_where_its_cli_reads_it() {
         let argv = |n: &str, m: Option<&str>| by_name(n).unwrap().argv(m).unwrap();
-        assert_eq!(argv("claude", None), ["-p", "--output-format", "text"]);
+        assert_eq!(
+            argv("claude", None),
+            ["-p", "--output-format", "text", "--no-session-persistence"]
+        );
         assert_eq!(
             argv("claude", Some("sonnet")),
-            ["-p", "--output-format", "text", "--model", "sonnet"]
+            [
+                "-p",
+                "--output-format",
+                "text",
+                "--no-session-persistence",
+                "--model",
+                "sonnet"
+            ]
         );
         assert_eq!(
             argv("codex", Some("gpt-5")),
@@ -269,6 +283,7 @@ mod tests {
                 "-p",
                 "--output-format",
                 "text",
+                "--no-session-persistence",
                 "--strict-mcp-config",
                 "--allowedTools=mcp__vta-memory",
                 "--mcp-config",
@@ -311,6 +326,7 @@ mod tests {
             "exec",
             "--skip-git-repo-check",
             "--ignore-user-config",
+            "--ephemeral",
             "-s",
             "read-only",
             "--disable",
@@ -340,6 +356,8 @@ mod tests {
             .map(|w| w[1].as_str())
             .collect();
         assert!(disabled.contains(&"apps"), "{argv:?}");
+        // The turn's prompt holds the recalled memory and the chat: Codex writes no session file of it.
+        assert!(argv.iter().any(|a| a == "--ephemeral"), "{argv:?}");
         // The config file of the other route is not used: the server is in line, so nothing else names a path.
         assert!(!argv.iter().any(|a| a.ends_with("mcp.json")));
         // Without the memory tools it is as it was.

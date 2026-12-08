@@ -354,6 +354,31 @@ impl HostContract for CommandHost {
     }
 }
 
+/// Whether a line of the owner's own chat is waiting in the inbox.
+pub fn owner_chat_waiting(paths: &Paths) -> bool {
+    pending(paths).is_ok_and(|lines| {
+        lines.iter().any(|line| {
+            line.kind == types::CHAT && inbound_event(line).sender_role == SenderRole::Owner
+        })
+    })
+}
+
+/// Before a pass: set the memory the coming turns start with. It is read (by `read`) only when the owner's chat is
+/// waiting; otherwise the host carries none. A turn never starts from an earlier pass's recall, which could name a
+/// memory the agent has since lost.
+pub async fn refresh_recalled<F, Fut>(host: &CommandHost, paths: &Paths, read: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let recalled = if owner_chat_waiting(paths) {
+        read().await
+    } else {
+        None
+    };
+    host.set_recalled(recalled);
+}
+
 /// What one pass over the inbox did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Pass {

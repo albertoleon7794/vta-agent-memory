@@ -1508,8 +1508,9 @@ async fn daemon(
         }
         // A prompt turn starts with the agent's memory recalled, as the plugin's `SessionStart` hook starts a Claude
         // Code session: read only when the owner's chat is waiting, over the daemon's own session.
-        if prompts && owner_chat_waiting(&paths) {
-            host.set_recalled(daemon_recall(&lazy).await);
+        if prompts {
+            vta_agent_memory::daemon::refresh_recalled(&host, &paths, || daemon_recall(&lazy))
+                .await;
         }
         let pass = {
             let (paths, host) = (paths.clone(), host.clone());
@@ -1536,17 +1537,6 @@ async fn daemon(
     let _ = owner.await;
     lazy.shutdown().await;
     Ok(())
-}
-
-/// Whether a line of the owner's own chat is waiting in the inbox.
-fn owner_chat_waiting(paths: &vta_agent_memory::connect::inbox::Paths) -> bool {
-    vta_agent_memory::connect::inbox::pending(paths).is_ok_and(|lines| {
-        lines.iter().any(|line| {
-            line.kind == vta_agent_memory::connect::envelope::types::CHAT
-                && vta_agent_memory::daemon::inbound_event(line).sender_role
-                    == vta_agent_memory::connect::host::SenderRole::Owner
-        })
-    })
 }
 
 /// The memory a daemon's prompt turn starts with: what `recall --format json` gives a Claude Code session's

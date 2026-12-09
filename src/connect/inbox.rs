@@ -381,6 +381,54 @@ pub(crate) fn append_locked<T: Serialize + for<'de> Deserialize<'de>>(
     Ok(Some(item))
 }
 
+/// Rewrite every owner's room-mention line of the inbox at `path` that carries more than its mention (a line queued by a
+/// build before the line held the mention alone, with the room's earlier posts baked in) to the mention alone
+/// ([`Fence::last_block`]), under the file's exclusive lock. Answers how many lines were rewritten; the file is written
+/// only when one was. Run once at `serve`'s start (step R4): no other member's words stay in the room inbox.
+pub fn rewrite_room_lines_to_mention_alone(path: &Path) -> anyhow::Result<usize> {
+    use std::io::{Read, Seek};
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    file.lock()?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    let mut events: Vec<Event> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).map_err(anyhow::Error::from))
+        .collect::<anyhow::Result<_>>()?;
+    let mut rewritten = 0;
+    for event in events.iter_mut().filter(|e| e.kind == ROOM_MENTION) {
+        if let Some(text) = &event.text {
+            let alone = Fence::last_block(text);
+            if alone.len() != text.len() {
+                event.text = Some(alone.to_string());
+                rewritten += 1;
+            }
+        }
+    }
+    if rewritten == 0 {
+        return Ok(0);
+    }
+    let mut out = String::new();
+    for event in &events {
+        out.push_str(&serde_json::to_string(event)?);
+        out.push('\n');
+    }
+    file.set_len(0)?;
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.write_all(out.as_bytes())?;
+    file.sync_data()?;
+    Ok(rewritten)
+}
+
 /// A room line's id: `room:<len>:<roomId>:<len>:<key>:<version>`, each part's length (in bytes) before it, so no two
 /// records share one: a room `did:x:a` with key `b` is not a room `did:x` with key `a:b`.
 pub fn room_line_id(room_id: &str, key: &str, version: u64) -> String {

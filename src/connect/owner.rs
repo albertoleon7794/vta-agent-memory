@@ -281,7 +281,7 @@ pub enum VdcOutcome {
     NotAnswered(String),
 }
 
-/// How often the owner tells Keyring it is there: a `keyring/agent/heartbeat/1.0` to the introduced `chatDid`. Keyring
+/// How often the owner tells Keyring it is there: a `keyring/agent/heartbeat/1.2` to the introduced `chatDid`. Keyring
 /// counts an agent "not connected right now" after 20 minutes with neither a heartbeat nor a reply, and reads "the
 /// plugin beats every 10 min" (`chat/control.ts`, `LIVENESS_WINDOW_MS`).
 pub const HEARTBEAT_EVERY: chrono::Duration = chrono::Duration::minutes(10);
@@ -290,6 +290,11 @@ pub const HEARTBEAT_EVERY: chrono::Duration = chrono::Duration::minutes(10);
 /// introduction Keyring sends again): one a minute at most, so nothing floods Keyring's queue at the mediator. A new
 /// introduction is the one exception: its heartbeat goes at once.
 pub const HEARTBEAT_MIN_GAP: chrono::Duration = chrono::Duration::seconds(60);
+
+/// What the heartbeat announces this plugin can do (`capabilities`, heartbeat 1.2, plan 4.4). `roomReadGrant/1`: it
+/// turns a room's recent-posts window on only for a valid room read grant (offer 1.4 `readGrant`), so Keyring may send
+/// `recentPosts` to it; Keyring sends none to a plugin that does not announce it.
+pub const HEARTBEAT_CAPABILITIES: [&str; 1] = ["roomReadGrant/1"];
 
 /// Why a heartbeat is sent.
 ///
@@ -693,8 +698,8 @@ impl Owner {
         self
     }
 
-    /// Send the front-end's statement of what it runs on in the heartbeat (`keyring/agent/heartbeat/1.1`, member `host`)
-    /// whenever `cell` holds one. An empty cell keeps the heartbeat at 1.0, byte for byte as before.
+    /// Send the front-end's statement of what it runs on in the heartbeat (member `host`, since heartbeat 1.1)
+    /// whenever `cell` holds one. An empty cell leaves `host` out.
     pub fn with_host_claim(mut self, cell: super::host::HostClaimCell) -> Self {
         self.host_claim = cell;
         self
@@ -735,6 +740,49 @@ impl Owner {
         }
     }
 
+    /// The room read log's lines not yet reported ([`super::room_read_log`]), batched as `room-read-report/1.0` to the
+    /// chat that offered each room (step R4): at most [`super::room_read_log::MAX_ENTRIES_PER_REPORT`] lines a message,
+    /// kept in the send queue on disk before the log's cursor moves. A line of an earlier pairing is passed over. Before
+    /// an introduction nothing is sent and the cursor stays.
+    pub async fn queue_room_read_reports(&mut self) -> anyhow::Result<()> {
+        use super::room_read_log as log;
+        let (Some(introduced), Some(key)) = (self.introduced.clone(), self.agent_key.clone())
+        else {
+            return Ok(());
+        };
+        let pending = log::pending(&self.config_path)?;
+        for chunk in pending.chunks(log::MAX_ENTRIES_PER_REPORT) {
+            let through = chunk.last().map_or(0, |e| e.seq);
+            let batch: Vec<log::ReadLogEntry> = chunk
+                .iter()
+                .filter(|e| e.offered_by == introduced.chat_did)
+                .cloned()
+                .collect();
+            if !batch.is_empty() {
+                let id = room_read_report_envelope_id(&introduced.chat_did, through);
+                let body = super::envelope::sign(
+                    &key,
+                    log::REPORT_TYPE,
+                    &id,
+                    &introduced.chat_did,
+                    Utc::now(),
+                    log::report_payload(&batch),
+                )
+                .await?;
+                let queued = super::mediator::Outgoing {
+                    recipient: introduced.chat_did.clone(),
+                    msg_type: log::REPORT_TYPE.to_string(),
+                    body,
+                };
+                self.outgoing.push_back(queued.clone());
+                self.unconfirmed.push(queued);
+                self.persist_outgoing();
+            }
+            log::reported(&self.config_path, through)?;
+        }
+        Ok(())
+    }
+
     /// Queue a heartbeat to the introduced `chatDid` when one is due ([`Self::heartbeat_due`]), through the same send
     /// queue as the VDC acceptance (kept on disk, sent by the session, forgotten once sent). At most one is ever
     /// queued: an older one not yet sent is replaced, so a held queue does not grow and what goes is fresh. Before an
@@ -761,17 +809,22 @@ impl Owner {
             "at".into(),
             Value::String(super::envelope::wire_timestamp(issued_at)),
         );
-        // Additive: 1.1 only when a claim is known, so a front-end that says nothing sends what it always sent.
-        let (kind, version) = match self.host_claim.get() {
-            Some(claim) => {
-                payload.insert("host".into(), claim.to_json());
-                (super::envelope::types::HEARTBEAT_1_1, "1.1")
-            }
-            None => (
-                super::envelope::types::HEARTBEAT,
-                super::envelope::ENVELOPE_VERSION,
+        // Additive (plan 4.4): 1.2 adds `capabilities`, which this plugin always sends, and keeps 1.1's optional
+        // `host`, sent only when a claim is known. A Keyring that reads 1.0 or 1.1 accepts any minor of major 1 and
+        // does not read the members it does not know.
+        if let Some(claim) = self.host_claim.get() {
+            payload.insert("host".into(), claim.to_json());
+        }
+        payload.insert(
+            "capabilities".into(),
+            Value::Array(
+                HEARTBEAT_CAPABILITIES
+                    .iter()
+                    .map(|c| Value::String((*c).to_string()))
+                    .collect(),
             ),
-        };
+        );
+        let (kind, version) = (super::envelope::types::HEARTBEAT_1_2, "1.2");
         let id = super::envelope::new_envelope_id()?;
         let body = super::envelope::sign_versioned(
             &key,
@@ -926,13 +979,14 @@ impl Owner {
         let issued_at = event
             .issued_at
             .ok_or_else(|| anyhow::anyhow!("a room offer kept without its issuedAt"))?;
-        super::room_offer::apply(
+        super::room_offer::apply_as_agent(
             &self.config_path,
             &payload,
             &event.issuer,
             issued_at,
             &event.id,
             bound.as_deref(),
+            &self.agent_did,
         )
     }
 
@@ -1154,6 +1208,7 @@ impl InboundSink for Owner {
             }
         }
     }
+
     /// What is queued, unless a `pair` has replaced this process's pairing ([`Self::pairing_replaced`]): a `serve`
     /// still running when `pair` ran sends nothing more from memory to the old chat identity, and forgets its queue.
     /// An introduction that cannot be read keeps the queue.
@@ -1168,6 +1223,9 @@ impl InboundSink for Owner {
         #[cfg(feature = "hcp")]
         if let Err(e) = self.queue_hcp_binding_if_due(Utc::now()).await {
             tracing::warn!(error = %e, "the HCP binding could not be signed; it is tried again");
+        }
+        if let Err(e) = self.queue_room_read_reports().await {
+            tracing::warn!(error = %e, "the room read report could not be queued; it is tried again");
         }
         let (Some(introduced), Some(key)) = (self.introduced.clone(), self.agent_key.clone())
         else {
@@ -1271,9 +1329,18 @@ pub fn heartbeat_issued_at(introduced: &Introduction, now: DateTime<Utc>) -> Dat
 /// A mention report's envelope id, fixed by the pairing (`chat_did`) and the report's sequence number: a `urn:uuid`
 /// in RFC 9562's version 8 layout, from SHA-256 of the two.
 pub fn report_envelope_id(chat_did: &str, seq: u64) -> String {
+    envelope_id_of("keyring/agent/mention-report", chat_did, seq)
+}
+
+/// A room read report's envelope id ([`super::room_read_log`]), fixed by the pairing and the last log line it carries,
+/// as [`report_envelope_id`] is for a mention report.
+pub fn room_read_report_envelope_id(chat_did: &str, last_seq: u64) -> String {
+    envelope_id_of("keyring/agent/room-read-report", chat_did, last_seq)
+}
+
+fn envelope_id_of(kind: &str, chat_did: &str, seq: u64) -> String {
     use sha2::{Digest, Sha256};
-    let digest =
-        Sha256::digest(format!("keyring/agent/mention-report\n{chat_did}\n{seq}").as_bytes());
+    let digest = Sha256::digest(format!("{kind}\n{chat_did}\n{seq}").as_bytes());
     let mut b = [0u8; 16];
     b.copy_from_slice(&digest[..16]);
     b[6] = (b[6] & 0x0f) | 0x80;

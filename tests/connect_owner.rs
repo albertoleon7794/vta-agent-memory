@@ -1612,7 +1612,7 @@ async fn introduced_hb_fixture() -> HbFixture {
 
 fn heartbeats(out: &[vta_agent_memory::connect::mediator::Outgoing]) -> usize {
     out.iter()
-        .filter(|o| o.msg_type == types::HEARTBEAT)
+        .filter(|o| o.msg_type == types::HEARTBEAT_1_2)
         .count()
 }
 
@@ -1635,7 +1635,7 @@ async fn no_heartbeat_before_an_introduction_and_one_at_once_after_it() {
     );
     let out = f.owner.take_outgoing();
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].msg_type, types::HEARTBEAT);
+    assert_eq!(out[0].msg_type, types::HEARTBEAT_1_2);
     assert_eq!(
         out[0].recipient, f.chat_did,
         "to the introduced chatDid only"
@@ -1664,12 +1664,14 @@ async fn the_heartbeat_is_the_document_keyring_reads() {
     .await
     .unwrap()
     .expect("Keyring's rules pass");
-    assert_eq!(accepted.kind, "keyring/agent/heartbeat/1.0");
-    assert_eq!(doc["type"], "keyring/agent/heartbeat/1.0");
+    assert_eq!(accepted.kind, "keyring/agent/heartbeat/1.2");
+    assert_eq!(doc["type"], "keyring/agent/heartbeat/1.2");
     assert_eq!(doc["id"], json!(accepted.id));
     assert!(accepted.id.starts_with("urn:uuid:"));
     // The payload Keyring needs (`at`) and its version; `at` is the issuedAt, in whole seconds.
-    assert_eq!(doc["payload"]["version"], "1.0");
+    assert_eq!(doc["payload"]["version"], "1.2");
+    // Plan 4.4: the plugin announces that it reads the room read grant.
+    assert_eq!(doc["payload"]["capabilities"], json!(["roomReadGrant/1"]));
     assert_eq!(doc["payload"]["at"], doc["issuedAt"]);
     let issued = doc["issuedAt"].as_str().unwrap();
     assert!(issued.ends_with('Z') && !issued.contains('.'), "{issued}");
@@ -1703,7 +1705,7 @@ async fn the_heartbeat_is_the_document_keyring_reads() {
         .map(String::as_str)
         .collect();
     payload.sort_unstable();
-    assert_eq!(payload, ["at", "version"]);
+    assert_eq!(payload, ["at", "capabilities", "version"]);
     assert_eq!(doc["proof"]["proofPurpose"], "assertionMethod");
     assert_eq!(doc["proof"]["cryptosuite"], "eddsa-jcs-2022");
 }
@@ -1745,13 +1747,14 @@ async fn a_known_host_makes_the_heartbeat_1_1_with_the_claim_as_given() {
     f.owner.queue_heartbeat_if_due(f.now).await.unwrap();
     let out = f.owner.take_outgoing();
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].msg_type, "keyring/agent/heartbeat/1.1");
+    assert_eq!(out[0].msg_type, "keyring/agent/heartbeat/1.2");
     let doc = &out[0].body;
     let accepted = accept_heartbeat(&f, doc)
         .await
         .expect("a 1.1 heartbeat passes every rule");
-    assert_eq!(accepted.kind, "keyring/agent/heartbeat/1.1");
-    assert_eq!(doc["payload"]["version"], "1.1");
+    assert_eq!(accepted.kind, "keyring/agent/heartbeat/1.2");
+    assert_eq!(doc["payload"]["version"], "1.2");
+    assert_eq!(doc["payload"]["capabilities"], json!(["roomReadGrant/1"]));
     assert_eq!(doc["payload"]["at"], doc["issuedAt"]);
     assert_eq!(
         doc["payload"]["host"],
@@ -1771,18 +1774,18 @@ async fn a_known_host_makes_the_heartbeat_1_1_with_the_claim_as_given() {
 #[tokio::test]
 async fn heartbeats_stay_compatible_in_both_directions() {
     use vta_agent_memory::connect::envelope::Refusal;
-    // A 1.0 heartbeat (no host, no cell content) is what it always was, and passes.
+    // No host known: a 1.2 heartbeat without `host` (left out, not null), which passes.
     let mut f = introduced_hb_fixture().await;
     f.owner.queue_heartbeat_if_due(f.now).await.unwrap();
     let out = f.owner.take_outgoing();
-    assert_eq!(out[0].msg_type, "keyring/agent/heartbeat/1.0");
-    assert_eq!(out[0].body["payload"]["version"], "1.0");
+    assert_eq!(out[0].msg_type, "keyring/agent/heartbeat/1.2");
+    assert_eq!(out[0].body["payload"]["version"], "1.2");
     assert!(out[0].body["payload"].get("host").is_none());
     accept_heartbeat(&f, &out[0].body)
         .await
-        .expect("1.0 passes");
-    // A receiver that does not know `host` sees a 1.1 with an extra member as any higher minor: accepted, the
-    // member just not read. A member it needs (`at`) may not be missing from it.
+        .expect("1.2 without host passes");
+    // A receiver that does not know `host` or `capabilities` sees a 1.2 as any higher minor: accepted, the
+    // members just not read. A member it needs (`at`) may not be missing from it.
     let cell = vta_agent_memory::connect::host::HostClaimCell::default();
     cell.set(vta_agent_memory::connect::host::HostClaim::new("x", None));
     let mut g = hb_fixture_with(cell).await;
@@ -1811,6 +1814,79 @@ async fn heartbeats_stay_compatible_in_both_directions() {
         accept_heartbeat(&g, &no_at).await,
         Err(Refusal::VersionMismatch(_))
     ));
+}
+
+#[tokio::test]
+async fn the_room_read_log_goes_to_the_offering_chat_in_batches_once() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::room_read_log::{
+        self as log, MAX_ENTRIES_PER_REPORT, REPORT_TYPE, Shown, ShownRecord,
+    };
+    let mut f = introduced_hb_fixture().await;
+    let config = f._dir.path().join("config.json");
+    let shown = |offered_by: &'static str, n: u64| Shown {
+        offered_by,
+        room_id: "did:web:room.example",
+        grant_id: None,
+        mention_key: None,
+        records: vec![ShownRecord {
+            key: format!("k{n}"),
+            version: n,
+            author: "did:key:z6Mkauthor".into(),
+        }],
+    };
+    let chat: &'static str = Box::leak(f.chat_did.clone().into_boxed_str());
+    for n in 0..(MAX_ENTRIES_PER_REPORT as u64 + 1) {
+        log::append(&config, shown(chat, n), f.now).unwrap();
+    }
+    // A line for an earlier pairing is passed over, never sent to this chat.
+    log::append(&config, shown("did:key:z6Mkearlier", 99), f.now).unwrap();
+    // Nothing shown, nothing kept.
+    log::append(
+        &config,
+        Shown {
+            records: vec![],
+            ..shown(chat, 0)
+        },
+        f.now,
+    )
+    .unwrap();
+    f.owner.queue_room_read_reports().await.unwrap();
+    let out: Vec<_> = f
+        .owner
+        .take_outgoing()
+        .into_iter()
+        .filter(|o| o.msg_type == REPORT_TYPE)
+        .collect();
+    assert_eq!(out.len(), 2, "two batches");
+    assert!(out.iter().all(|o| o.recipient == f.chat_did));
+    let entries = |o: &vta_agent_memory::connect::mediator::Outgoing| {
+        o.body["payload"]["entries"].as_array().unwrap().clone()
+    };
+    assert_eq!(entries(&out[0]).len(), MAX_ENTRIES_PER_REPORT);
+    assert_eq!(entries(&out[1]).len(), 1);
+    assert_eq!(out[0].body["type"], REPORT_TYPE);
+    assert_eq!(out[0].body["payload"]["version"], "1.0");
+    let first = &entries(&out[0])[0];
+    assert_eq!(first["roomId"], "did:web:room.example");
+    assert_eq!(
+        first["records"],
+        json!([{ "key": "k0", "version": 0, "author": "did:key:z6Mkauthor" }])
+    );
+    assert!(
+        first.get("grantId").is_none()
+            && first.get("offeredBy").is_none()
+            && first.get("seq").is_none()
+    );
+    // Reported once: the cursor has moved past every line.
+    assert!(log::pending(&config).unwrap().is_empty());
+    f.owner.queue_room_read_reports().await.unwrap();
+    assert!(
+        f.owner
+            .take_outgoing()
+            .iter()
+            .all(|o| o.msg_type != REPORT_TYPE)
+    );
 }
 
 #[tokio::test]
@@ -2093,7 +2169,7 @@ async fn the_owner_loop_sends_a_heartbeat_through_the_session_and_logs_it_withou
     assert_eq!(source.connects, 3);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].0, f.chat_did);
-    assert_eq!(sent[0].1, types::HEARTBEAT);
+    assert_eq!(sent[0].1, types::HEARTBEAT_1_2);
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<&str> = text
         .lines()

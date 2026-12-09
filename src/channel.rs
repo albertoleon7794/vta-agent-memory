@@ -87,33 +87,79 @@ pub fn event_view(event: &Event) -> Value {
 /// ([`crate::connect::room_recent::earlier_in`]): only while the room is on in the registry at this moment, so a
 /// mention queued before the room was turned off is shown alone. The line itself holds the mention alone, so no other
 /// member's words are kept in the inbox.
-pub fn room_event_view(paths: &Paths, event: &Event) -> Value {
+///
+/// `with_window` is true only for a headless room turn, which handles one room ([`peek_turn_views`]). The interactive
+/// room session reads every room's lines in one conversation, so it is shown the mention alone (step R1): no room's
+/// earlier posts are put beside another room's mentions.
+pub fn room_event_view(paths: &Paths, event: &Event, with_window: bool) -> Value {
+    room_event_view_logged(paths, event, with_window).0
+}
+
+/// [`room_event_view`], and what the view showed of the room's earlier posts, for the read log
+/// ([`crate::connect::room_read_log`]): `None` when it showed none.
+fn room_event_view_logged<'a>(
+    paths: &Paths,
+    event: &'a Event,
+    with_window: bool,
+) -> (Value, Option<WindowShown<'a>>) {
     let mut view = event_view(event);
     if event.kind != crate::connect::inbox::ROOM_MENTION {
-        return view;
+        return (view, None);
     }
     let (Some(text), Some(payload)) = (&event.text, &event.payload) else {
-        return view;
+        return (view, None);
     };
     let (Some(room_id), Some(offered_by), Some(version)) = (
         payload.get("roomId").and_then(Value::as_str),
         payload.get("offeredBy").and_then(Value::as_str),
         payload.get("version").and_then(Value::as_u64),
     ) else {
-        return view;
+        return (view, None);
     };
     // The mention alone: the line's last fence. A line queued by an earlier build carries the room's earlier posts as
     // they were then, before the mention; those are never shown, so a room turned off since shows none of them, and a
     // room still on shows its window as it is now, once.
     let mention = crate::fence::Fence::last_block(text);
-    let earlier =
-        crate::connect::room_recent::earlier_in(&paths.config, room_id, offered_by, version);
+    let (grant_id, earlier) = if with_window {
+        crate::connect::room_recent::earlier_under_grant(
+            &paths.config,
+            room_id,
+            offered_by,
+            version,
+        )
+        .unwrap_or_default()
+    } else {
+        Default::default()
+    };
     view["content"] = json!(format!(
         "{}{}",
         crate::connect::inbox::earlier_block(&event.issuer, &earlier),
         mention
     ));
-    view
+    let shown = (!earlier.is_empty()).then(|| WindowShown {
+        offered_by,
+        room_id,
+        grant_id,
+        mention_key: payload.get("key").and_then(Value::as_str),
+        records: earlier
+            .iter()
+            .map(|r| crate::connect::room_read_log::ShownRecord {
+                key: r.key.clone(),
+                version: r.version,
+                author: r.author.clone(),
+            })
+            .collect(),
+    });
+    (view, shown)
+}
+
+/// What a headless turn's view showed of a room's earlier posts.
+struct WindowShown<'a> {
+    offered_by: &'a str,
+    room_id: &'a str,
+    grant_id: String,
+    mention_key: Option<&'a str>,
+    records: Vec<crate::connect::room_read_log::ShownRecord>,
 }
 
 /// One inbox line as a channel notification: [`event_view`]'s `content`, and its identifiers in `meta`.
@@ -121,11 +167,12 @@ pub fn notification_for(event: &Event) -> CustomNotification {
     notification_of(event, event_view(event))
 }
 
-/// One line of the inbox `paths` as a channel notification, from [`room_event_view`]: a room mention carries the
-/// room's earlier posts while the room is on (plan D69), as `room_inbox` shows it; any other line is as
-/// [`notification_for`] sends it. What [`deliver_pending_settled`] sends.
+/// One line of the inbox `paths` as a channel notification, from [`room_event_view`] without a window: the channel
+/// serves the interactive room session, which reads every room's lines, so a room mention goes alone (step R1), as the
+/// interactive `room_inbox` shows it; any other line is as [`notification_for`] sends it. What
+/// [`deliver_pending_settled`] sends.
 pub fn notification_in(paths: &Paths, event: &Event) -> CustomNotification {
-    notification_of(event, room_event_view(paths, event))
+    notification_of(event, room_event_view(paths, event, false))
 }
 
 fn notification_of(event: &Event, view: Value) -> CustomNotification {
@@ -140,42 +187,106 @@ fn notification_of(event: &Event, view: Value) -> CustomNotification {
     )
 }
 
-/// What the `inbox` tool answers: every line after the cursor as [`room_event_view`] shows it, the cursor moved past
-/// them. The same view the channel sends ([`notification_in`]), so the tool can never hand the model more than a
+/// What the `inbox` tool answers: every line after the cursor as [`room_event_view`] shows it without a window (the
+/// interactive session, step R1), the cursor moved past them. The same view the channel sends ([`notification_in`]), so the tool can never hand the model more than a
 /// notification would, nor less.
 pub fn take_pending_views(paths: &Paths) -> anyhow::Result<Vec<Value>> {
-    let (views, last) = peek_pending_views(paths)?;
+    let events = pending(paths)?;
+    let last = events.last().map(|e| e.seq);
+    let views = events
+        .iter()
+        .filter(|e| crate::connect::inbox::room_line_shown(e, &paths.settings))
+        .map(|e| room_event_view(paths, e, false))
+        .collect();
     if let Some(last) = last {
         advance_cursor(paths, last)?;
     }
     Ok(views)
 }
 
-/// [`take_pending_views`] without moving the cursor: the views, and the last pending line's `seq` (a hidden one
-/// included), for a headless room turn, whose cursor moves as its replies are queued
-/// ([`crate::room_server::advance_past_answered`]) and, once it ends cleanly, past what it read.
-pub fn peek_pending_views(paths: &Paths) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
-    peek_pending_views_after(paths, 0)
+/// What one headless room turn has been shown so far, kept between its `room_inbox` calls
+/// (`room-session/turn-seen.json`, [`crate::room_server::turn_seen_path`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TurnSeen {
+    /// The room inbox's cursor may pass to here once the turn ends cleanly: every waiting line up to it was either
+    /// shown to this turn or is one no session is shown. A line of another room stops it.
+    pub seq: u64,
+    /// The last line shown to this turn; a later `room_inbox` shows only what came after it.
+    #[serde(default)]
+    pub shown: u64,
+    /// The one room this turn handles (step R1): the room of the first waiting line it was shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
 }
 
-/// [`peek_pending_views`] of the waiting lines after `after` only (a turn's second `room_inbox` shows what arrived
-/// since its first), and the last waiting line's `seq`.
-pub fn peek_pending_views_after(
-    paths: &Paths,
-    after: u64,
-) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
+/// A room-inbox line's room, as its payload names it.
+fn room_of(event: &Event) -> Option<&str> {
+    event
+        .payload
+        .as_ref()?
+        .get("roomId")
+        .and_then(Value::as_str)
+}
+
+/// What a headless room turn's `room_inbox` shows, without moving the cursor (step R1, plan D-new-4): **one room per
+/// turn.** The turn's room is the room of the first waiting line a session is shown, fixed by its first call; only
+/// that room's lines are shown, each with that room's earlier posts while the room is on ([`room_event_view`]), and a
+/// later call shows only that room's lines that arrived since. Another room's lines wait for a turn of their own.
+/// Answers the views and what the turn has now been shown; the cursor moves as replies are queued
+/// ([`crate::room_server::advance_past_answered`]) and, once the turn ends cleanly, to [`TurnSeen::seq`].
+pub fn peek_turn_views(paths: &Paths, prior: &TurnSeen) -> anyhow::Result<(Vec<Value>, TurnSeen)> {
     let events = pending(paths)?;
-    let last = events.last().map(|e| e.seq);
-    // Another member's mention kept before "Answers other people" was turned off is passed over, never shown.
-    Ok((
-        events
+    let shown_to_sessions = |e: &Event| crate::connect::inbox::room_line_shown(e, &paths.settings);
+    let room: Option<String> = match &prior.room {
+        Some(r) => Some(r.clone()),
+        None => events
             .iter()
-            .filter(|e| e.seq > after)
-            .filter(|e| crate::connect::inbox::room_line_shown(e, &paths.settings))
-            .map(|e| room_event_view(paths, e))
-            .collect(),
-        last,
-    ))
+            .find(|e| shown_to_sessions(e))
+            .and_then(|e| room_of(e).map(str::to_string)),
+    };
+    let in_room = |e: &Event| room.is_some() && room_of(e) == room.as_deref();
+    let mut seen = TurnSeen {
+        room: room.clone(),
+        ..prior.clone()
+    };
+    let mut views = Vec::new();
+    // Another member's mention kept before "Answers other people" was turned off is passed over, never shown.
+    for e in events.iter().filter(|e| e.seq > prior.shown) {
+        if shown_to_sessions(e) && in_room(e) {
+            let (view, window) = room_event_view_logged(paths, e, true);
+            // The read log (step R4): one line per mention shown with the room's earlier posts, keys and authors only.
+            if let Some(w) = window {
+                crate::connect::room_read_log::append_or_warn(
+                    &paths.config,
+                    crate::connect::room_read_log::Shown {
+                        offered_by: w.offered_by,
+                        room_id: w.room_id,
+                        grant_id: Some(&w.grant_id),
+                        mention_key: w.mention_key,
+                        records: w.records,
+                    },
+                    chrono::Utc::now(),
+                );
+            }
+            views.push(view);
+            seen.shown = seen.shown.max(e.seq);
+        }
+    }
+    for e in &events {
+        if !shown_to_sessions(e) || (in_room(e) && e.seq <= seen.shown) {
+            seen.seq = seen.seq.max(e.seq);
+        } else {
+            break;
+        }
+    }
+    Ok((views, seen))
+}
+
+/// [`peek_turn_views`] for a turn's first `room_inbox`: the views, and how far the cursor may pass once the turn ends
+/// cleanly (`None` when no line may).
+pub fn peek_pending_views(paths: &Paths) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
+    let (views, seen) = peek_turn_views(paths, &TurnSeen::default())?;
+    Ok((views, Some(seen.seq).filter(|s| *s > 0)))
 }
 
 /// The kind a refusal of one of this agent's sends is told to the session as.

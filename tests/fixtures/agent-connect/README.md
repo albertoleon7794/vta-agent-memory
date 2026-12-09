@@ -81,6 +81,13 @@ unknown key, with what the plugin keeps and the slot a save goes to. Keyring cop
 and checks its sender against it. `tests/connect_settings_vector.rs` drives this crate's settings parser and slot
 resolution from it.
 
+`room-agent-context-opt-out-1.0.json` is copied unchanged from keyring-wallet
+(`packages/core/src/modules/connected-agents/vectors/`, step R6), which owns it. It holds the cases of the member
+opt-out record (`kind: agentContextOptOut`, `agentContext: "exclude"` or `"include"`): the newest record per author by
+host `createdAt` as an instant, then `version`, then `key`, and anything but an exact `"include"` counting as out.
+`tests/connect_room_opt_out_vector.rs` holds `connect::room_opt_out` to every case, read at once and one record per
+poll.
+
 `room-offer-1.2.json` is written in this repository, not copied: the plugin owns it and Keyring copies it. It holds the
 cases of room offer 1.2's `recordMembers` (no listing, a valid one, malformed ones, and a listing from a sender that is
 not the paired chat), each with the listing the plugin keeps. `tests/connect_room_offer_vector.rs` drives every case

@@ -173,9 +173,46 @@ fn every_recent_posts_case_is_on_or_off_as_the_vector_says() {
         )
         .unwrap()
         .unwrap();
-        // What the room loop reads: only the paired chat's rooms, and on only where the case says.
+        // From room offer 1.4 (step R4), `recentPosts` alone never turns the window on: a 1.3 offer carries no read
+        // grant, so every case is off in the registry, the one the parser reads as on included.
         let read_on = room_offer::current(&config).iter().any(|r| r.recent_posts);
-        assert_eq!(read_on, expect, "{name}: kept switch");
+        assert!(!read_on, "{name}: kept switch is off without a grant");
+        // Control: the case the vector turns on, with a valid read grant for this agent (offer 1.4), is on.
+        if expect {
+            let agent = "did:key:z6MkAgentForTheVector";
+            let mut with_grant = payload.clone();
+            with_grant.insert(
+                "readGrant".into(),
+                json!({
+                    "type": "keyring/agent/room-read-grant/1.0",
+                    "grantId": "6f1c2a9e-4b7d-4c1e-9a53-2f8d0b7e1c44",
+                    "room": payload["roomId"],
+                    "agent": agent,
+                    "grantor": chat,
+                    "scope": "recentPosts",
+                    "window": { "maxPosts": 20, "maxChars": 1000, "maxBytes": 12288 },
+                    "notBefore": "2026-12-06T09:00:00Z",
+                    "notBeforeVersion": 1,
+                    "endsAt": null,
+                    "issuedAt": "2026-12-06T09:00:05Z",
+                }),
+            );
+            room_offer::apply_as_agent(
+                &config,
+                &with_grant,
+                from,
+                at("2026-12-06T10:00:01Z"),
+                "urn:uuid:00000000-0000-4000-8000-000000000002",
+                None,
+                agent,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                room_offer::current(&config)[0].recent_posts,
+                "{name}: on with a grant"
+            );
+        }
         on += usize::from(expect);
     }
     assert_eq!(on, 1, "exactly one case turns it on (control)");

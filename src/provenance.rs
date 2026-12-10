@@ -132,6 +132,12 @@ pub enum Evidence {
         room_id: String,
         /// The record's key within the room.
         key: String,
+        /// Who wrote the cited post, as the agent was shown it: set by the plugin when it saves, from its room read
+        /// log, never taken from the caller (step R4, "a memory saved from room text carries its source room and
+        /// author"). Absent when the log does not hold the post.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(skip)]
+        author: Option<String>,
     },
 }
 
@@ -153,8 +159,16 @@ impl Evidence {
                 MemoryKey::parse(key).map_err(|e| format!("evidence cites {e}"))?;
                 vec![("key", key.as_str())]
             }
-            Evidence::Record { room_id, key } => {
-                vec![("roomId", room_id.as_str()), ("key", key.as_str())]
+            Evidence::Record {
+                room_id,
+                key,
+                author,
+            } => {
+                let mut v = vec![("roomId", room_id.as_str()), ("key", key.as_str())];
+                if let Some(a) = author {
+                    v.push(("author", a.as_str()));
+                }
+                v
             }
         };
         for (field, id) in ids {
@@ -276,6 +290,7 @@ mod tests {
         let empty = [Evidence::Record {
             room_id: " ".into(),
             key: "k".into(),
+            author: None,
         }];
         assert!(check(Basis::Observed, None, &empty).is_err());
     }
@@ -293,11 +308,22 @@ mod tests {
         let r = Evidence::Record {
             room_id: "did:web:room".into(),
             key: "k".into(),
+            author: None,
         };
         assert_eq!(
             serde_json::to_value(&r).unwrap(),
             json!({ "kind": "record", "roomId": "did:web:room", "key": "k" })
         );
+        // The author the plugin stamps (step R4) rides as one more member, which a reader that does not know it
+        // ignores.
+        let stamped = Evidence::Record {
+            room_id: "did:web:room".into(),
+            key: "k".into(),
+            author: Some("did:key:z6Mkauthor".into()),
+        };
+        let v = serde_json::to_value(&stamped).unwrap();
+        assert_eq!(v["author"], "did:key:z6Mkauthor");
+        assert_eq!(serde_json::from_value::<Evidence>(v).unwrap(), stamped);
     }
 
     #[test]

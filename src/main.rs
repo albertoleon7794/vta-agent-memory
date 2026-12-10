@@ -1338,6 +1338,10 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
 
     // A paired agent's rooms (plan D53, D56): read here, on the one VTA connection, for the room-only session, and
     // its replies written here. Nothing of a room reaches this session's model: room lines go to the room inbox.
+    // The room read grant's first start (step R4): no window without a grant, no earlier posts baked into a queued line.
+    if paired.is_some() && _chat_lock.is_some() {
+        vta_agent_memory::connect::room_recent::upgrade(config_path);
+    }
     let rooms_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rooms = paired.clone().map(|session_key| {
         let lazy = lazy.clone();

@@ -93,6 +93,14 @@ pub enum RoomAuthorship {
 }
 
 impl RoomAuthorship {
+    /// The author's DID, verified or as the host reported it.
+    pub fn did(&self) -> Option<&str> {
+        match self {
+            RoomAuthorship::Verified { author } => Some(author),
+            RoomAuthorship::HostReported { author } => author.as_deref(),
+        }
+    }
+
     fn to_json(&self, member: Option<&str>) -> Value {
         match self {
             RoomAuthorship::Verified { author } => json!({

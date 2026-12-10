@@ -240,6 +240,49 @@ pub fn is_await_identity(store: &SessionStore, did: &str) -> bool {
         .is_some_and(|s| s.client_did == did)
 }
 
+/// [`keep_await_for_vta`] after the phone has already named the VTA: a failure to keep the identity (a store that
+/// cannot be written) is logged and the connect goes on, since the one-scan answer is already in hand and only the
+/// later `--vta-did` re-ask would miss it. Whether the identity is now kept for the VTA.
+pub fn keep_await_for_vta_or_warn(store: &SessionStore, id: &HcpIdentity, vta_did: &str) -> bool {
+    match keep_await_for_vta(store, id, vta_did) {
+        Ok(KeptForVta::Kept | KeptForVta::Already) => true,
+        Ok(KeptForVta::Other(did)) => {
+            tracing::warn!(
+                vta = %vta_did,
+                kept = %did,
+                "HCP: the identity store already keeps another key for this VTA; a later --vta-did ask uses that one"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                vta = %vta_did,
+                error = %e,
+                "HCP: could not keep the one-scan identity for this VTA; a later --vta-did ask will use a new key"
+            );
+            false
+        }
+    }
+}
+
+/// The one-scan slot's owner lock, taken as well by a `--vta-did` connect that loaded the one-scan identity (`did`)
+/// from an identity store, so one DID is still owned by one process at a time. None when the identity was given (the
+/// one-scan connect itself holds that lock), when the store is not an identity store, or when `did` is not the
+/// one-scan identity. An error when another process holds the lock.
+pub fn take_await_lock(
+    lock_dir: &Path,
+    store: &SessionStore,
+    service: &str,
+    did: &str,
+    given: bool,
+    in_identity_store: bool,
+) -> anyhow::Result<Option<OwnerLock>> {
+    if given || !in_identity_store || !is_await_identity(store, did) {
+        return Ok(None);
+    }
+    OwnerLock::acquire(lock_dir, service, AWAIT_SESSION_KEY).map(Some)
+}
+
 /// A session store kept in one directory of its own (`--identity-store <dir>`), whatever backend the rest of this
 /// program uses: one file per entry, written owner-only (0600) in a directory made owner-only (0700). The directory
 /// is the site's to keep between visits and to keep private (not in an image, not in version control).
@@ -489,6 +532,21 @@ mod tests {
         }
     }
 
+    /// Reads what `0` holds, but every write fails.
+    struct FailingSave(MemBackend);
+
+    impl SessionBackend for FailingSave {
+        fn load(&self, key: &str) -> Option<String> {
+            self.0.load(key)
+        }
+        fn save(&self, _key: &str, _value: &str) -> Result<(), Box<dyn std::error::Error>> {
+            Err("disk full".into())
+        }
+        fn clear(&self, key: &str) {
+            self.0.clear(key)
+        }
+    }
+
     #[test]
     fn a_re_ask_naming_the_vta_after_a_one_scan_connect_is_the_same_requester() {
         // The first visit: `hcp connect --await-vta --label "Lincoln High School" --identity-store <dir>`.
@@ -521,6 +579,67 @@ mod tests {
             KeptForVta::Already
         );
         assert!(is_await_identity(&again, &re_ask.did));
+    }
+
+    #[test]
+    fn a_store_that_cannot_keep_the_vta_entry_warns_and_goes_on() {
+        // The one-scan identity is in the store, but the write for the VTA's slot fails.
+        let backend = MemBackend::default();
+        let store = SessionStore::with_backend(Box::new(backend.clone()));
+        let (w, _) = load_or_create_await(&store).unwrap();
+        let failing = SessionStore::with_backend(Box::new(FailingSave(backend)));
+        assert!(keep_await_for_vta(&failing, &w, VTA).is_err());
+        assert!(!keep_await_for_vta_or_warn(&failing, &w, VTA));
+        // Nothing was kept, and the one-scan identity is untouched.
+        assert!(stored_did(&store, VTA).is_none());
+        assert!(is_await_identity(&store, &w.did));
+        // A store that works keeps it.
+        assert!(keep_await_for_vta_or_warn(&store, &w, VTA));
+        assert_eq!(stored_did(&store, VTA).as_deref(), Some(w.did.as_str()));
+        // Another key already kept for the VTA is left alone (a warning, not a failure).
+        let (other, _) = load_or_create(&store, "did:webvh:QmOther:vta.example").unwrap();
+        assert!(!keep_await_for_vta_or_warn(&store, &other, VTA));
+    }
+
+    #[test]
+    fn a_vta_connect_that_loads_the_one_scan_identity_also_takes_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = dir.path().join("locks");
+        let store = SessionStore::with_backend(Box::new(MemBackend::default()));
+        let (w, _) = load_or_create_await(&store).unwrap();
+        keep_await_for_vta(&store, &w, VTA).unwrap();
+        // Loaded from an identity store, not given: the one-scan slot's lock is taken, and one process at a time.
+        let held = take_await_lock(&locks, &store, "svc", &w.did, false, true).unwrap();
+        assert!(held.is_some());
+        let err = take_await_lock(&locks, &store, "svc", &w.did, false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(AWAIT_SESSION_KEY), "{err}");
+        // The one-scan connect itself (identity given) already holds it, and the default store has no such slot.
+        assert!(
+            take_await_lock(&locks, &store, "svc", &w.did, true, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            take_await_lock(&locks, &store, "svc", &w.did, false, false)
+                .unwrap()
+                .is_none()
+        );
+        // A key that is not the one-scan identity needs no one-scan lock.
+        let (other, _) = load_or_create(&store, "did:webvh:QmOther:vta.example").unwrap();
+        assert!(
+            take_await_lock(&locks, &store, "svc", &other.did, false, true)
+                .unwrap()
+                .is_none()
+        );
+        // Once let go, it can be taken again.
+        drop(held);
+        assert!(
+            take_await_lock(&locks, &store, "svc", &w.did, false, true)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

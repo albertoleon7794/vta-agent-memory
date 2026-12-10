@@ -1020,16 +1020,14 @@ pub mod owner {
         // The one-scan identity kept for this VTA too (`keep_await_for_vta`) is one DID under two entries: own it under
         // the one-scan entry's lock as well, so a one-scan connect running now refuses this one, or this one it. The
         // one-scan connect itself already holds that lock (`identity` is given).
-        let await_lock =
-            if !given && in_identity_store && identity::is_await_identity(&store, &hcp.did) {
-                Some(OwnerLock::acquire(
-                    &identity::owner_lock_dir()?,
-                    &service,
-                    identity::AWAIT_SESSION_KEY,
-                )?)
-            } else {
-                None
-            };
+        let await_lock = identity::take_await_lock(
+            &identity::owner_lock_dir()?,
+            &store,
+            &service,
+            &hcp.did,
+            given,
+            in_identity_store,
+        )?;
         writeln!(
             out,
             "HCP identity {}{}",

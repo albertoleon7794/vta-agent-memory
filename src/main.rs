@@ -1039,14 +1039,7 @@ async fn hcp_await_vta(
             // The phone named the VTA: keep this identity for it too, so a later `--vta-did` ask from the same store
             // is the same requester (the name the phone kept for it), not a new, unnamed key.
             if let Some(store) = &kept_store {
-                match identity::keep_await_for_vta(store, &identity, &vta_did)? {
-                    identity::KeptForVta::Kept | identity::KeptForVta::Already => {}
-                    identity::KeptForVta::Other(did) => tracing::warn!(
-                        vta = %vta_did,
-                        kept = %did,
-                        "HCP: the identity store already keeps another key for this VTA; a later --vta-did ask uses that one"
-                    ),
-                }
+                identity::keep_await_for_vta_or_warn(store, &identity, &vta_did);
             }
             Ok((vta_did, identity, code.thread_id(), lock))
         }

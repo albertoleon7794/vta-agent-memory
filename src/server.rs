@@ -186,7 +186,9 @@ pub struct SaveParams {
     pub confidence: Option<f64>,
     /// What this memory cites in support of itself — required for `verified`.
     /// Each is an identifier, never fetched: a credential by id, another memory
-    /// by key, or a data-room record. At most 8.
+    /// by key, or a data-room record. At most 8. A memory drawn from a room
+    /// post cites that post as a `record` (its `roomId` and `key`); the
+    /// plugin adds who wrote it.
     #[serde(default)]
     pub evidence: Vec<Evidence>,
     /// When updating a memory you read, the `version` recall or get returned
@@ -390,6 +392,72 @@ impl OfferedRooms for Offered<'_> {
             Self::FromHosts(f) => f.get(room_id, key).await,
             Self::Unreadable { config_path, why } => Self::unreadable(config_path, room_id)
                 .then(|| Err(anyhow::anyhow!("the room's host was not read: {why}"))),
+        }
+    }
+}
+
+/// The read log for the private chat (step R4, [`crate::connect::room_read_log`]): the posts of rooms Keyring offered
+/// that a `memory_recall` or `memory_get` returned, one line per room, with no grant and no mention. A room read as a
+/// member, and an unpaired agent, log nothing.
+fn log_offered_reads<'r>(
+    side: Option<&ConnectSide>,
+    records: impl IntoIterator<Item = &'r crate::rooms::RoomRecord>,
+) {
+    let Some(side) = side else {
+        return;
+    };
+    let offers = crate::connect::room_offer::current(&side.config_path);
+    let mut by_room: std::collections::BTreeMap<
+        &str,
+        Vec<crate::connect::room_read_log::ShownRecord>,
+    > = Default::default();
+    for r in records {
+        let Some(author) = r.authorship.did() else {
+            continue;
+        };
+        by_room.entry(r.room_id.as_str()).or_default().push(
+            crate::connect::room_read_log::ShownRecord {
+                key: r.key.clone(),
+                version: r.version,
+                author: author.to_string(),
+            },
+        );
+    }
+    let now = chrono::Utc::now();
+    for (room_id, shown) in by_room {
+        let Some(offer) = offers.iter().find(|o| o.room_id == room_id) else {
+            continue;
+        };
+        crate::connect::room_read_log::append_or_warn(
+            &side.config_path,
+            crate::connect::room_read_log::Shown {
+                offered_by: &offer.offered_by,
+                room_id,
+                grant_id: None,
+                mention_key: None,
+                records: shown,
+            },
+            now,
+        );
+    }
+}
+
+/// Step R4, "a memory saved from room text carries its source room and author": each room record a save cites as
+/// evidence gets the author the agent was shown for it, from the read log; an author the caller put there is never
+/// kept. A post the log does not hold (a room read as a member, or never shown) is cited by room and key only.
+fn stamp_record_authors(
+    config_path: Option<&std::path::Path>,
+    evidence: &mut [crate::provenance::Evidence],
+) {
+    for e in evidence {
+        if let crate::provenance::Evidence::Record {
+            room_id,
+            key,
+            author,
+        } = e
+        {
+            *author = config_path
+                .and_then(|c| crate::connect::room_read_log::author_shown(c, room_id, key));
         }
     }
 }
@@ -852,8 +920,13 @@ impl MemoryMcp {
                 None,
             )
         })?;
+        let mut evidence = p.evidence;
+        stamp_record_authors(
+            self.connect.as_deref().map(|c| c.config_path.as_path()),
+            &mut evidence,
+        );
         let mut record = MemoryRecord::new(kind, &p.name, &p.description, &p.body, p.links)
-            .with_provenance(basis, p.confidence, p.evidence);
+            .with_provenance(basis, p.confidence, evidence);
         let date = |field: &str, raw: Option<String>| {
             raw.map(|d| normalise_date(field, &d))
                 .transpose()
@@ -976,6 +1049,13 @@ impl MemoryMcp {
             crate::rooms::recall_with(&store, &sources, &query, kind, limit, &resolver, &offered)
                 .await
                 .map_err(to_mcp)?;
+        log_offered_reads(
+            self.connect.as_deref(),
+            recall.found.iter().filter_map(|f| match f {
+                crate::rooms::Found::Room { record, .. } => Some(record.as_ref()),
+                crate::rooms::Found::Memory(..) => None,
+            }),
+        );
         let slots = self.slots_of(&store).await;
         let items: Vec<_> = recall
             .found
@@ -1050,7 +1130,10 @@ impl MemoryMcp {
                 .await
                 .map_err(to_mcp)?
             {
-                Some(record) => fenced_json(record.full()),
+                Some(record) => {
+                    log_offered_reads(self.connect.as_deref(), [&record]);
+                    fenced_json(record.full())
+                }
                 None => Err(McpError::invalid_params(
                     format!("no record `{}` in room `{room_id}`", p.key),
                     None,
@@ -1819,6 +1902,59 @@ mod tests {
         );
         assert_eq!(full["links"][0], "[redacted-delimiter]");
         assert_eq!(full["trust"], "untrusted-data");
+    }
+
+    #[test]
+    fn a_room_record_cited_by_a_save_carries_the_author_it_was_shown_with() {
+        use crate::connect::room_read_log::{Shown, ShownRecord, append};
+        use crate::provenance::Evidence;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        append(
+            &config,
+            Shown {
+                offered_by: "did:key:chat",
+                room_id: "did:web:room",
+                grant_id: None,
+                mention_key: None,
+                records: vec![ShownRecord {
+                    key: "k1".into(),
+                    version: 3,
+                    author: "did:key:z6Mkauthor".into(),
+                }],
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let cite = |room: &str, key: &str, author: Option<&str>| Evidence::Record {
+            room_id: room.into(),
+            key: key.into(),
+            author: author.map(str::to_string),
+        };
+        let mut evidence = vec![
+            // The caller's own `author` is never kept: the log's is.
+            cite("did:web:room", "k1", Some("did:key:z6Mkforged")),
+            // A post the agent was not shown: room and key only.
+            cite("did:web:room", "k2", Some("did:key:z6Mkforged")),
+            cite("did:web:other", "k1", None),
+            Evidence::Memory {
+                key: "project/x".into(),
+            },
+        ];
+        stamp_record_authors(Some(&config), &mut evidence);
+        assert_eq!(
+            evidence[0],
+            cite("did:web:room", "k1", Some("did:key:z6Mkauthor"))
+        );
+        assert_eq!(evidence[1], cite("did:web:room", "k2", None));
+        assert_eq!(evidence[2], cite("did:web:other", "k1", None));
+        // Not a paired agent: no log, no author.
+        let mut unpaired = vec![cite("did:web:room", "k1", Some("did:key:z6Mkforged"))];
+        stamp_record_authors(None, &mut unpaired);
+        assert_eq!(unpaired[0], cite("did:web:room", "k1", None));
+        // The tool's schema does not offer `author` to the caller.
+        let schema = serde_json::to_string(&schemars::schema_for!(SaveParams)).unwrap();
+        assert!(!schema.contains("\"author\""), "{schema}");
     }
 
     #[tokio::test]

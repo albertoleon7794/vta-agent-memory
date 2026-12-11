@@ -125,14 +125,14 @@ impl RoomMcp {
         }
         // A headless turn: shown, not yet passed. The cursor moves as replies are queued, and past the rest only once
         // the turn ends cleanly (`room_turns`), so a turn ended early loses no mention it read.
-        // Within one turn, what it was already shown is not shown again: only what arrived since.
-        let shown = turn_seen(&self.config_path).unwrap_or(0);
-        let (views, last) =
-            crate::channel::peek_pending_views_after(&paths, shown).map_err(internal)?;
-        if let Some(seq) = last.filter(|s| *s > shown) {
+        // One room per turn (step R1): the first call fixes the room, and a later call shows only that room's lines
+        // that arrived since.
+        let prior = turn_state(&self.config_path).unwrap_or_default();
+        let (views, seen) = crate::channel::peek_turn_views(&paths, &prior).map_err(internal)?;
+        if seen != prior {
             crate::config::write_owner_only(
                 &turn_seen_path(&self.config_path),
-                &json!({ "seq": seq }).to_string(),
+                &serde_json::to_string(&seen).map_err(|e| internal(e.into()))?,
             )
             .map_err(internal)?;
         }
@@ -234,12 +234,17 @@ pub fn turn_seen_path(config_path: &std::path::Path) -> std::path::PathBuf {
     room_session_dir(config_path).join("turn-seen.json")
 }
 
-/// The last room-inbox `seq` this turn's `room_inbox` showed, if it showed any ([`turn_seen_path`]).
-pub fn turn_seen(config_path: &std::path::Path) -> Option<u64> {
+/// What this turn's `room_inbox` has shown, if it showed anything ([`turn_seen_path`]).
+pub fn turn_state(config_path: &std::path::Path) -> Option<crate::channel::TurnSeen> {
     std::fs::read_to_string(turn_seen_path(config_path))
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.get("seq").and_then(Value::as_u64))
+        .and_then(|t| serde_json::from_str(&t).ok())
+}
+
+/// How far the room inbox's cursor may pass once this turn ends cleanly: through every line it was shown and every
+/// line no session is shown, up to the first line of another room ([`crate::channel::TurnSeen::seq`]).
+pub fn turn_seen(config_path: &std::path::Path) -> Option<u64> {
+    turn_state(config_path).map(|t| t.seq).filter(|s| *s > 0)
 }
 
 /// Move the room inbox's cursor through the waiting lines, in order, while each is answered (a reply queued for it) or
@@ -864,6 +869,72 @@ mod tests {
             next.contains(&ids[0]) && next.contains(&ids[1]) && next.contains(&third),
             "{next}"
         );
+    }
+
+    /// A mention in `room`, kept as the next room-inbox line; its line id.
+    fn mention_in(
+        config: &std::path::Path,
+        room: &str,
+        key: &str,
+        version: u64,
+        text: &str,
+    ) -> String {
+        crate::connect::inbox::keep_room_mention(
+            config,
+            room,
+            key,
+            version,
+            "did:key:z6MkOwner",
+            "did:key:z6MkChat",
+            text,
+            chrono::Utc::now(),
+        )
+        .unwrap()
+        .unwrap()
+        .id
+    }
+
+    #[tokio::test]
+    async fn a_turn_handles_one_room_and_another_rooms_line_waits_for_its_own_turn() {
+        const A: &str = "did:webvh:QmRoomA:rooms.example";
+        const B: &str = "did:webvh:QmRoomB:rooms.example";
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let a1 = mention_in(&config, A, "a1", 1, "@notes-helper-7f3k first in A");
+        let b1 = mention_in(&config, B, "b1", 1, "@notes-helper-7f3k secret plans in B");
+        let a2 = mention_in(&config, A, "a2", 2, "@notes-helper-7f3k second in A");
+        let turn = RoomMcp::new(&config).without_channel();
+        let shown = format!("{:?}", turn.room_inbox().await.unwrap());
+        // Room A's lines only: nothing of B, not its event and not its words.
+        assert!(shown.contains(&a1) && shown.contains(&a2), "{shown}");
+        assert!(
+            !shown.contains(&b1) && !shown.contains("secret plans"),
+            "{shown}"
+        );
+        let seen = turn_state(&config).unwrap();
+        assert_eq!(seen.room.as_deref(), Some(A));
+        // The cursor may pass A's first line only: B's line stops it.
+        assert_eq!(turn_seen(&config), Some(1));
+        // A line of B that arrives during the turn is not shown to it either.
+        let b2 = mention_in(&config, B, "b2", 2, "@notes-helper-7f3k more of B");
+        let again = format!("{:?}", turn.room_inbox().await.unwrap());
+        assert!(!again.contains(&b2) && !again.contains(&b1), "{again}");
+        reply(&turn, &a1).await.unwrap();
+        reply(&turn, &a2).await.unwrap();
+        assert_eq!(cursor(&config), 1, "passes A's first line, stops at B's");
+        // The next turn (the runner clears the mark) is B's, and shows B's lines alone.
+        std::fs::remove_file(turn_seen_path(&config)).unwrap();
+        let next = format!("{:?}", turn.room_inbox().await.unwrap());
+        assert!(next.contains(&b1) && next.contains(&b2), "{next}");
+        assert!(
+            !next.contains("first in A") && !next.contains("second in A"),
+            "{next}"
+        );
+        assert_eq!(turn_state(&config).unwrap().room.as_deref(), Some(B));
+        // A's answered line between B's is passed as B's are answered.
+        reply(&turn, &b1).await.unwrap();
+        reply(&turn, &b2).await.unwrap();
+        assert_eq!(cursor(&config), 4);
     }
 
     #[tokio::test]

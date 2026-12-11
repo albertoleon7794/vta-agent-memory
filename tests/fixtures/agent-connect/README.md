@@ -81,6 +81,13 @@ unknown key, with what the plugin keeps and the slot a save goes to. Keyring cop
 and checks its sender against it. `tests/connect_settings_vector.rs` drives this crate's settings parser and slot
 resolution from it.
 
+`room-agent-context-opt-out-1.0.json` is copied unchanged from keyring-wallet
+(`packages/core/src/modules/connected-agents/vectors/`, step R6), which owns it. It holds the cases of the member
+opt-out record (`kind: agentContextOptOut`, `agentContext: "exclude"` or `"include"`): the newest record per author by
+host `createdAt` as an instant, then `version`, then `key`, and anything but an exact `"include"` counting as out.
+`tests/connect_room_opt_out_vector.rs` holds `connect::room_opt_out` to every case, read at once and one record per
+poll.
+
 `room-offer-1.2.json` is written in this repository, not copied: the plugin owns it and Keyring copies it. It holds the
 cases of room offer 1.2's `recordMembers` (no listing, a valid one, malformed ones, and a listing from a sender that is
 not the paired chat), each with the listing the plugin keeps. `tests/connect_room_offer_vector.rs` drives every case
@@ -93,3 +100,10 @@ pushed grant, written from a run of the whole flow against the fake VTA. `code` 
 `legBOtherRequest`, `siteAnswer`, `issued` and `ack` are signed. Keyring copies it unchanged and reads its code and
 leg A from it. `tests/hcp_await_fetch.rs` holds the plugin's reader and writer to it, and rewrites it with
 `WRITE_HCP_FETCH_FIXTURE=1 cargo test --features hcp --test hcp_await_fetch -- --ignored write_the_fixture`.
+
+`room-read-grant-1.0.json` is written in this repository, not copied: the plugin owns it and Keyring copies it. It
+holds the cases of the room read grant `keyring/agent/room-read-grant/1.0` (keyring-wallet
+`docs/plans/agent-connect-plan/2026-12-07-bam.md` §3, step R3): a grant taken with its window capped at D69's bounds,
+and each refusal (unknown scope, another room, another agent, ended, and each malformed member).
+`tests/connect_room_read_grant_vector.rs` drives every case through `connect::room_read_grant::check`. Nothing in the
+plugin calls the reader yet; step R4 wires it into room offer 1.4.

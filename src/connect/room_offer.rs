@@ -28,6 +28,17 @@
 //!   Only an offer whose `recentPosts` is `true` turns it on; absent, `false`, any other value and every older offer is
 //!   off. An offer that is off, or that turns the room on, drops the room's recent window ([`super::room_recent`]), so a
 //!   window holds only what was read while the room was on, from the offer that turned it on.
+//! - **The read grant** (room offer 1.4; step R4 of the room read proposal, Keyring
+//!   `docs/plans/agent-connect-plan/2026-12-07-bam.md` section 4.2): from 1.4 the window is on only when the offer's
+//!   `recentPosts` is `true` **and** its `readGrant` ([`super::room_read_grant`]) is valid for this room and this agent
+//!   and has not ended. `recentPosts` without a valid grant is off. Only [`apply_as_agent`] can check the grant's
+//!   agent; [`apply`] keeps no grant, so a room it records is off. The grant is kept as it came (it goes, unchanged,
+//!   under Keyring's `ext` name on every `read` present for the room, [`super::room_read`]) and its end is checked
+//!   again by the plugin's own clock each time the window is kept or shown ([`super::room_recent`]).
+//! - **`optedOut`** (1.4): the DIDs of members who keep their posts out of agents' context in this room. Their posts are
+//!   never kept in the window nor returned by recall. A list that is not an array of DIDs turns the window off.
+//! - **`offerNoticeAt`** (1.4, **assumed name**): the host `createdAt` of Keyring's offer notice to the room, the start
+//!   of the private chat's room search ([`super::room_read::read_records`]). Absent, no start is applied there.
 //! - **`contexts`:** informational. The agent's memories are its ACL entry's; an offer naming others grants nothing,
 //!   and the difference is recorded on the room (`contextsDiffer`) and logged.
 
@@ -87,6 +98,101 @@ pub struct OfferedRoom {
     /// mentions. Off by default: absent, `false` and any other value are off, and so is every older offer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recent_posts: bool,
+    /// The offer's `readGrant` as it came, kept only when it was valid for this room and this agent when the offer was
+    /// applied and `recentPosts` was `true` (room offer 1.4). The window is on only while it is kept and has not ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_grant: Option<Value>,
+    /// Members who keep their posts out of agents' context here (`optedOut`, room offer 1.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opted_out: Vec<String>,
+    /// The host `createdAt` of Keyring's offer notice to the room (`offerNoticeAt`, room offer 1.4, assumed name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_notice_at: Option<DateTime<Utc>>,
+}
+
+impl OfferedRoom {
+    /// The room's read grant, if one is kept and has not ended at `now` by this machine's clock: the window is on only
+    /// then. A registry entry an earlier build wrote with `recentPosts` and no grant has none.
+    pub fn active_grant(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Option<super::room_read_grant::RoomReadGrant> {
+        if !self.recent_posts {
+            return None;
+        }
+        let grant = super::room_read_grant::parse(self.read_grant.as_ref()?).ok()?;
+        (grant.room == self.room_id && !grant.has_ended(now)).then_some(grant)
+    }
+}
+
+/// The most DIDs an offer's `optedOut` may name.
+pub const MAX_OPTED_OUT: usize = 1024;
+
+/// An offer's `optedOut`: `Some(empty)` when absent, the DIDs sorted and without repeats, or `None` when it is not an
+/// array of at most [`MAX_OPTED_OUT`] DIDs (then the window stays off).
+pub fn opted_out_of(payload: &Map<String, Value>) -> Option<Vec<String>> {
+    let Some(list) = payload.get("optedOut") else {
+        return Some(Vec::new());
+    };
+    let list = list.as_array()?;
+    if list.len() > MAX_OPTED_OUT {
+        return None;
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for did in list {
+        let did = did.as_str()?;
+        if !did.starts_with("did:")
+            || did.len() > super::room_read_grant::MAX_DID_BYTES
+            || did.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        out.push(did.to_string());
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
+/// An offer's `offerNoticeAt`, when it is an RFC 3339 UTC time.
+pub fn offer_notice_at_of(payload: &Map<String, Value>) -> Option<DateTime<Utc>> {
+    let s = payload.get("offerNoticeAt")?.as_str()?;
+    if !s.ends_with('Z') {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// The offer's `readGrant`, kept only when `recentPosts` is `true`, `optedOut` was read, and the grant is valid for
+/// `room_id` and `agent_did` at `now`. A refusal is logged by its code only.
+fn grant_of(
+    payload: &Map<String, Value>,
+    room_id: &str,
+    agent_did: Option<&str>,
+    opted_out_ok: bool,
+    now: DateTime<Utc>,
+) -> Option<Value> {
+    let grant = payload.get("readGrant")?;
+    if !recent_posts_of(payload) {
+        return None;
+    }
+    let Some(agent_did) = agent_did else {
+        tracing::info!(room = %room_tag(room_id), "a room offer's read grant was not kept: no agent to check it against");
+        return None;
+    };
+    if !opted_out_ok {
+        tracing::warn!(room = %room_tag(room_id), "a room offer's optedOut is not a list of DIDs; its read grant was not kept");
+        return None;
+    }
+    match super::room_read_grant::check(grant, room_id, agent_did, now) {
+        Ok(_) => Some(grant.clone()),
+        Err(refusal) => {
+            tracing::warn!(room = %room_tag(room_id), code = refusal.code(), member = ?refusal.member(), "a room offer's read grant was refused; the room's recent posts stay off");
+            None
+        }
+    }
 }
 
 /// An offer's `recentPosts`: on only for the boolean `true`.
@@ -182,6 +288,9 @@ fn text<'a>(
 /// Record the offer `payload` (an accepted envelope's) from `offered_by` (the `chatDid` it came from), issued at
 /// `issued_at` with envelope id `offer_id`, for an agent bound to `bound_contexts`; `None` when the agent's memories could not be read, and then no difference is
 /// judged. A refusal records nothing.
+///
+/// No agent is named here, so no read grant can be checked and none is kept: the room's recent posts stay off. The
+/// owner's session applies offers with [`apply_as_agent`].
 pub fn apply(
     config_path: &Path,
     payload: &Map<String, Value>,
@@ -189,6 +298,47 @@ pub fn apply(
     issued_at: DateTime<Utc>,
     offer_id: &str,
     bound_contexts: Option<&[String]>,
+) -> anyhow::Result<Result<OfferOutcome, OfferRefusal>> {
+    apply_inner(
+        config_path,
+        payload,
+        offered_by,
+        issued_at,
+        offer_id,
+        bound_contexts,
+        None,
+    )
+}
+
+/// [`apply`] for the agent `agent_did` (`K_a`'s DID): the offer's read grant is checked against it and kept when valid.
+pub fn apply_as_agent(
+    config_path: &Path,
+    payload: &Map<String, Value>,
+    offered_by: &str,
+    issued_at: DateTime<Utc>,
+    offer_id: &str,
+    bound_contexts: Option<&[String]>,
+    agent_did: &str,
+) -> anyhow::Result<Result<OfferOutcome, OfferRefusal>> {
+    apply_inner(
+        config_path,
+        payload,
+        offered_by,
+        issued_at,
+        offer_id,
+        bound_contexts,
+        Some(agent_did),
+    )
+}
+
+fn apply_inner(
+    config_path: &Path,
+    payload: &Map<String, Value>,
+    offered_by: &str,
+    issued_at: DateTime<Utc>,
+    offer_id: &str,
+    bound_contexts: Option<&[String]>,
+    agent_did: Option<&str>,
 ) -> anyhow::Result<Result<OfferOutcome, OfferRefusal>> {
     let room_id = match text(payload, "roomId") {
         Ok(r) => r.to_string(),
@@ -255,7 +405,16 @@ pub fn apply(
     if contexts_differ {
         tracing::warn!(room = %room_id, ?contexts, ?bound, "a room offer names memories other than this agent's; nothing was granted on them");
     }
-    let recent_posts = recent_posts_of(payload);
+    let opted_out = opted_out_of(payload);
+    let read_grant = grant_of(
+        payload,
+        &room_id,
+        agent_did,
+        opted_out.is_some(),
+        Utc::now(),
+    );
+    // On only with a valid grant (room offer 1.4): `recentPosts` alone is off.
+    let recent_posts = read_grant.is_some();
     let was_on = registry.rooms.get(&room_id).is_some_and(|r| r.recent_posts);
     registry.rooms.insert(
         room_id.clone(),
@@ -279,6 +438,9 @@ pub fn apply(
                 .map(str::to_string),
             record_members: record_members_of(payload),
             recent_posts,
+            read_grant,
+            opted_out: opted_out.unwrap_or_default(),
+            offer_notice_at: offer_notice_at_of(payload),
         },
     );
     write_replacing(&path, &serde_json::to_string_pretty(&registry)?)?;

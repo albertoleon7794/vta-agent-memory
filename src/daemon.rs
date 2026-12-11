@@ -74,6 +74,9 @@ pub const TURN_GUIDE: &str = "You are the user's own AI agent, reached from thei
 pub const MAX_EARLIER: usize = 6;
 /// The most of one side of an earlier exchange a prompt carries.
 pub const MAX_EARLIER_BYTES: usize = 2000;
+/// How long a pass waits for the memory its turns start with. A VTA that does not answer costs the turns their recall,
+/// not the pass.
+pub const RECALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// One earlier exchange of the owner's chat: what they said (as the core fenced it) and the answer that was sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +106,25 @@ fn cut(text: &str, max: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+/// What the owner said in an earlier exchange, cut to at most `max` bytes. Only their text is cut: the fence the core
+/// put around it stays closed, so what follows in the prompt is never read as part of it.
+fn cut_said(said: &str, max: usize) -> String {
+    if said.len() <= max {
+        return said.to_string();
+    }
+    match crate::cli_inbox::inside_fence(said) {
+        Some((start, end, close)) => {
+            let budget = max.saturating_sub(start + close.len() + 1);
+            format!(
+                "{}{}\n{close}",
+                &said[..start],
+                cut(&said[start..end], budget)
+            )
+        }
+        None => cut(said, max).to_string(),
+    }
 }
 
 /// How a turn command reads its event on stdin.
@@ -160,7 +182,7 @@ pub fn turn_prompt(event: &InboundEvent, ctx: &TurnContext) -> String {
         for e in &ctx.earlier {
             out.push_str(&format!(
                 "user: {}\nyou: {}\n",
-                cut(&e.said, MAX_EARLIER_BYTES),
+                cut_said(&e.said, MAX_EARLIER_BYTES),
                 cut(&e.answered, MAX_EARLIER_BYTES)
             ));
         }
@@ -365,14 +387,23 @@ pub fn owner_chat_waiting(paths: &Paths) -> bool {
 
 /// Before a pass: set the memory the coming turns start with. It is read (by `read`) only when the owner's chat is
 /// waiting; otherwise the host carries none. A turn never starts from an earlier pass's recall, which could name a
-/// memory the agent has since lost.
-pub async fn refresh_recalled<F, Fut>(host: &CommandHost, paths: &Paths, read: F)
+/// memory the agent has since lost. The read has `within` ([`RECALL_TIMEOUT`] in the daemon) to answer; after that the
+/// pass goes on and its turns start without it. They still have the memory tools.
+pub async fn refresh_recalled<F, Fut>(host: &CommandHost, paths: &Paths, within: Duration, read: F)
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
     let recalled = if owner_chat_waiting(paths) {
-        read().await
+        tokio::time::timeout(within, read())
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!(
+                    seconds = within.as_secs(),
+                    "memory recall for the turn did not answer in time; it runs without it"
+                );
+                None
+            })
     } else {
         None
     };
@@ -586,6 +617,46 @@ mod tests {
         assert!(!bare.contains(TURN_GUIDE));
         assert!(!bare.contains("recalled for you"));
         assert_eq!(bare, turn_prompt(&event, &TurnContext::default()));
+    }
+
+    #[test]
+    fn a_long_earlier_message_is_cut_inside_its_fence_and_the_fence_stays_closed() {
+        let fence = crate::fence::Fence::with_nonce(crate::fence::Provenance::Chat, "abc123");
+        let said = fence.wrap(&"\u{e9}".repeat(MAX_EARLIER_BYTES)); // two bytes each
+        assert!(said.len() > MAX_EARLIER_BYTES);
+        let out = cut_said(&said, MAX_EARLIER_BYTES);
+        assert!(out.len() <= MAX_EARLIER_BYTES, "{} bytes", out.len());
+        assert!(
+            out.ends_with(&format!("\u{e9}\n{}", fence.close())),
+            "{out}"
+        );
+        assert_eq!(out.matches(&fence.open()).count(), 1);
+        // In the prompt, the answer comes after the closed fence.
+        let event = InboundEvent {
+            text: "fenced now".into(),
+            sender_role: SenderRole::Owner,
+            from_did: "did:key:z6MkChat".into(),
+            room: None,
+            kind: types::CHAT.into(),
+        };
+        let prompt = turn_prompt(
+            &event,
+            &TurnContext {
+                earlier: vec![Exchange {
+                    said,
+                    answered: "an answer".into(),
+                }],
+                ..TurnContext::default()
+            },
+        );
+        assert!(
+            prompt.contains(&format!("\n{}\nyou: an answer\n", fence.close())),
+            "{prompt}"
+        );
+        // CONTROL: a short message is as it was, and text with no fence is only cut.
+        let short = fence.wrap("hi");
+        assert_eq!(cut_said(&short, MAX_EARLIER_BYTES), short);
+        assert_eq!(cut_said("plain words", 5), "plain");
     }
 
     #[test]

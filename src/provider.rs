@@ -79,9 +79,11 @@ pub const PROVIDERS: &[Provider] = &[
         // `--ephemeral`: the prompt carries the recalled memory and the owner's chat, so no session file is written.
         // `-s read-only`: the model's own shell commands cannot write. `--disable`: Codex's own tools that reach
         // beyond this computer are on by default with a ChatGPT sign-in and are not MCP servers, so ignoring the
-        // configuration leaves them; `apps` alone gives a turn the owner's connected accounts. The turn has the
-        // memory tools and nothing else, as Claude's does. The memory server then comes in line, with its tools
-        // approved, as nothing is there to approve a call in `exec`.
+        // configuration leaves them; `apps` alone gives a turn the owner's connected accounts. Two are settings, not
+        // features: `web_search`, and `agents.enabled`, which takes the sub-agent tools from the models that
+        // `--disable multi_agent` leaves them to. Codex's read-only shell stays, by design (`docs/host-matrix.md`).
+        // The memory server then comes in line, with its tools approved, as nothing is there to approve a call in
+        // `exec`.
         strict_mcp: Some(StrictMcp::Inline(&[
             "--ignore-user-config",
             "--ephemeral",
@@ -101,6 +103,16 @@ pub const PROVIDERS: &[Provider] = &[
             "computer_use",
             "--disable",
             "in_app_browser",
+            "--disable",
+            "hooks",
+            "--disable",
+            "multi_agent",
+            "--disable",
+            "image_generation",
+            "-c",
+            "web_search=\"disabled\"",
+            "-c",
+            "agents.enabled=false",
         ])),
         about: "OpenAI Codex CLI, non-interactive (`codex exec -`, the prompt from stdin)",
     },
@@ -343,6 +355,16 @@ mod tests {
             "computer_use",
             "--disable",
             "in_app_browser",
+            "--disable",
+            "hooks",
+            "--disable",
+            "multi_agent",
+            "--disable",
+            "image_generation",
+            "-c",
+            "web_search=\"disabled\"",
+            "-c",
+            "agents.enabled=false",
         ]
         .map(String::from)
         .to_vec();
@@ -356,6 +378,12 @@ mod tests {
             .map(|w| w[1].as_str())
             .collect();
         assert!(disabled.contains(&"apps"), "{argv:?}");
+        // Web search is a setting, not a feature: no `--disable` turns it off.
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-c", "web_search=\"disabled\""]),
+            "{argv:?}"
+        );
         // The turn's prompt holds the recalled memory and the chat: Codex writes no session file of it.
         assert!(argv.iter().any(|a| a == "--ephemeral"), "{argv:?}");
         // The config file of the other route is not used: the server is in line, so nothing else names a path.
@@ -365,6 +393,52 @@ mod tests {
             by_name("codex").unwrap().argv(None).unwrap(),
             ["exec", "--skip-git-repo-check", "-"]
         );
+    }
+
+    /// The installed Codex knows every feature the adapter turns off, and reports it off with the adapter's own flags.
+    /// It also reads the adapter's settings: Codex refuses to start on an unknown feature or a value of the wrong kind.
+    /// No model runs and no sign-in is needed.
+    #[test]
+    #[ignore = "needs the Codex CLI on PATH; run it when the Codex version in docs/host-matrix.md moves"]
+    fn the_installed_codex_knows_every_feature_the_adapter_turns_off() {
+        let Some(StrictMcp::Inline(flags)) = by_name("codex").unwrap().strict_mcp else {
+            panic!("the codex adapter gives its flags in line");
+        };
+        let pairs = |flag: &str| -> Vec<&str> {
+            flags
+                .windows(2)
+                .filter(|w| w[0] == flag)
+                .map(|w| w[1])
+                .collect()
+        };
+        let mut codex = std::process::Command::new("codex");
+        for setting in pairs("-c") {
+            codex.args(["-c", setting]);
+        }
+        for feature in pairs("--disable") {
+            codex.args(["--disable", feature]);
+        }
+        let out = codex.args(["features", "list"]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let list = String::from_utf8(out.stdout).unwrap();
+        // Each row is the name, the stage (which may be two words), and whether it is on.
+        let row = |name: &str| -> Vec<&str> {
+            list.lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>())
+                .find(|w| w.first() == Some(&name))
+                .unwrap_or_else(|| panic!("`{name}` is not a Codex feature:\n{list}"))
+        };
+        for feature in pairs("--disable") {
+            let row = row(feature);
+            assert_eq!(row.last(), Some(&"false"), "{row:?}");
+            assert_ne!(row[1], "removed", "{row:?}");
+        }
+        // CONTROL: a feature the adapter leaves alone is reported on, so `false` above is the flag's doing.
+        assert_eq!(row("shell_tool").last(), Some(&"true"));
     }
 
     #[test]

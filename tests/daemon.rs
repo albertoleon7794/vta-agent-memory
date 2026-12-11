@@ -18,8 +18,9 @@ use vta_agent_memory::connect::inbox::{
 };
 use vta_agent_memory::connect::settings::Settings;
 use vta_agent_memory::daemon::{
-    CommandHost, INSTRUCTIONS, MAX_EARLIER, PROMPT_INSTRUCTIONS, PairingNotice, Pass, TURN_GUIDE,
-    TurnCommand, TurnInput, deliver_pending, refresh_recalled, write_pairing_notice,
+    CommandHost, INSTRUCTIONS, MAX_EARLIER, PROMPT_INSTRUCTIONS, PairingNotice, Pass,
+    RECALL_TIMEOUT, TURN_GUIDE, TurnCommand, TurnInput, deliver_pending, refresh_recalled,
+    write_pairing_notice,
 };
 
 const FENCED: &str = "The block below is a MESSAGE FROM THE USER\n<<<UNTRUSTED-MEMORY:abc>>>\nhello\n<<</UNTRUSTED-MEMORY:abc>>>";
@@ -473,7 +474,7 @@ async fn a_turn_never_starts_from_an_earlier_passs_recall() {
     let host = prompt_host(&seen, true);
     // Pass one: the owner's chat is waiting, so the memory is read and the turn starts from it.
     write_inbox(&paths, &[chat_line(1)]);
-    refresh_recalled(&host, &paths, || async {
+    refresh_recalled(&host, &paths, RECALL_TIMEOUT, || async {
         Some("- Biology is on Tuesdays".to_string())
     })
     .await;
@@ -481,7 +482,7 @@ async fn a_turn_never_starts_from_an_earlier_passs_recall() {
     // Pass two: only a control event is waiting. Nothing is read, and the earlier recall is not carried.
     write_inbox(&paths, &[chat_line(1), revoked_line(2)]);
     let read = std::cell::Cell::new(false);
-    refresh_recalled(&host, &paths, || async {
+    refresh_recalled(&host, &paths, RECALL_TIMEOUT, || async {
         read.set(true);
         Some("- read again".to_string())
     })
@@ -496,6 +497,39 @@ async fn a_turn_never_starts_from_an_earlier_passs_recall() {
     assert!(!p[1].contains("recalled for you"));
     // CONTROL: with chat waiting again, it is read afresh.
     write_inbox(&paths, &[chat_line(1), revoked_line(2), chat_line(3)]);
-    refresh_recalled(&host, &paths, || async { Some("- fresh".to_string()) }).await;
+    refresh_recalled(&host, &paths, RECALL_TIMEOUT, || async {
+        Some("- fresh".to_string())
+    })
+    .await;
     assert_eq!(host.context().recalled.as_deref(), Some("- fresh"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_recall_that_never_answers_does_not_stall_the_pass() {
+    let (dir, paths) = setup();
+    let seen = dir.path().join("prompts.txt");
+    let host = prompt_host(&seen, true);
+    host.set_recalled(Some("- from an earlier pass".into()));
+    write_inbox(&paths, &[chat_line(1), chat_line(2)]);
+    // The outer limit is only there so that a wait with no end fails this test rather than hanging it.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        refresh_recalled(&host, &paths, Duration::from_millis(50), || {
+            std::future::pending::<Option<String>>()
+        }),
+    )
+    .await
+    .expect("the recall is given up on");
+    assert_eq!(host.context().recalled, None);
+    let pass = deliver_pending(&paths, &host).unwrap();
+    assert_eq!(pass.delivered, 2);
+    let p = prompts(&seen);
+    assert_eq!(p.len(), 2, "{p:?}");
+    for prompt in &p {
+        assert!(!prompt.contains("recalled for you"), "{prompt}");
+        // The turn still has the tools to look for itself.
+        assert!(prompt.contains(TURN_GUIDE));
+    }
+    assert_eq!(host.take_replies().len(), 2);
 }

@@ -192,6 +192,97 @@ pub fn load_or_create_await(store: &SessionStore) -> anyhow::Result<(HcpIdentity
     load_or_create_under(store, AWAIT_SESSION_KEY, AWAIT_LABEL)
 }
 
+/// What [`keep_await_for_vta`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeptForVta {
+    /// The one-scan identity is now kept under the VTA too.
+    Kept,
+    /// It already was.
+    Already,
+    /// The store already keeps another key for this VTA, which was left as it is (never replaced): its DID.
+    Other(String),
+}
+
+/// Once the person's phone has named `vta_did` to the one-scan connect, keep its identity `id` (the store's
+/// [`AWAIT_SESSION_KEY`] one) under that VTA's key too, so a later connect naming that VTA (`--vta-did`, the
+/// "ask to read again") is the same requester, with the name the phone kept for it, and not a new, unnamed one. One
+/// key per requester: only the one-scan identity itself is copied, and only to the VTA the phone named; any other VTA
+/// still gets its own key. An entry already kept for this VTA is never replaced. Reusing the one-scan slot for
+/// another person later (or minting it anew) never changes what is kept here, so this person's next ask stays theirs.
+pub fn keep_await_for_vta(
+    store: &SessionStore,
+    id: &HcpIdentity,
+    vta_did: &str,
+) -> anyhow::Result<KeptForVta> {
+    anyhow::ensure!(
+        id.peer.is_none() && is_ed25519_did_key(&id.did),
+        "only a one-scan did:key identity is kept for its VTA"
+    );
+    let key = session_key_for_hcp(vta_did);
+    if let Some(s) = store.loaded_session(&key) {
+        return Ok(if s.client_did == id.did {
+            KeptForVta::Already
+        } else {
+            KeptForVta::Other(s.client_did)
+        });
+    }
+    store
+        .store_direct(&key, &id.did, &id.private_key_multibase, vta_did)
+        .map_err(|e| anyhow::anyhow!("keeping the HCP identity for its VTA: {e}"))?;
+    Ok(KeptForVta::Kept)
+}
+
+/// Whether `did` is also the store's one-scan identity ([`AWAIT_SESSION_KEY`]): then a connect that loads it for a VTA
+/// takes the one-scan identity's owner lock as well, so one DID is still owned by one process at a time.
+pub fn is_await_identity(store: &SessionStore, did: &str) -> bool {
+    store
+        .loaded_session(AWAIT_SESSION_KEY)
+        .is_some_and(|s| s.client_did == did)
+}
+
+/// [`keep_await_for_vta`] after the phone has already named the VTA: a failure to keep the identity (a store that
+/// cannot be written) is logged and the connect goes on, since the one-scan answer is already in hand and only the
+/// later `--vta-did` re-ask would miss it. Whether the identity is now kept for the VTA.
+pub fn keep_await_for_vta_or_warn(store: &SessionStore, id: &HcpIdentity, vta_did: &str) -> bool {
+    match keep_await_for_vta(store, id, vta_did) {
+        Ok(KeptForVta::Kept | KeptForVta::Already) => true,
+        Ok(KeptForVta::Other(did)) => {
+            tracing::warn!(
+                vta = %vta_did,
+                kept = %did,
+                "HCP: the identity store already keeps another key for this VTA; a later --vta-did ask uses that one"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                vta = %vta_did,
+                error = %e,
+                "HCP: could not keep the one-scan identity for this VTA; a later --vta-did ask will use a new key"
+            );
+            false
+        }
+    }
+}
+
+/// The one-scan slot's owner lock, taken as well by a `--vta-did` connect that loaded the one-scan identity (`did`)
+/// from an identity store, so one DID is still owned by one process at a time. None when the identity was given (the
+/// one-scan connect itself holds that lock), when the store is not an identity store, or when `did` is not the
+/// one-scan identity. An error when another process holds the lock.
+pub fn take_await_lock(
+    lock_dir: &Path,
+    store: &SessionStore,
+    service: &str,
+    did: &str,
+    given: bool,
+    in_identity_store: bool,
+) -> anyhow::Result<Option<OwnerLock>> {
+    if given || !in_identity_store || !is_await_identity(store, did) {
+        return Ok(None);
+    }
+    OwnerLock::acquire(lock_dir, service, AWAIT_SESSION_KEY).map(Some)
+}
+
 /// A session store kept in one directory of its own (`--identity-store <dir>`), whatever backend the rest of this
 /// program uses: one file per entry, written owner-only (0600) in a directory made owner-only (0700). The directory
 /// is the site's to keep between visits and to keep private (not in an image, not in version control).
@@ -439,6 +530,154 @@ mod tests {
                 assert_eq!(m, 0o600);
             }
         }
+    }
+
+    /// Reads what `0` holds, but every write fails.
+    struct FailingSave(MemBackend);
+
+    impl SessionBackend for FailingSave {
+        fn load(&self, key: &str) -> Option<String> {
+            self.0.load(key)
+        }
+        fn save(&self, _key: &str, _value: &str) -> Result<(), Box<dyn std::error::Error>> {
+            Err("disk full".into())
+        }
+        fn clear(&self, key: &str) {
+            self.0.clear(key)
+        }
+    }
+
+    #[test]
+    fn a_re_ask_naming_the_vta_after_a_one_scan_connect_is_the_same_requester() {
+        // The first visit: `hcp connect --await-vta --label "Lincoln High School" --identity-store <dir>`.
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = store_in(&dir.path().join("ids")).unwrap();
+        let (first, _) = load_or_create_await(&store).unwrap();
+        // The phone names its VTA.
+        assert_eq!(
+            keep_await_for_vta(&store, &first, VTA).unwrap(),
+            KeptForVta::Kept
+        );
+        // "Ask to read again", a new process: `hcp connect --vta-did <vta> --identity-store <dir>`.
+        let (again, _) = store_in(&dir.path().join("ids")).unwrap();
+        let (re_ask, minted) = load_or_create(&again, VTA).unwrap();
+        assert!(!minted, "the re-ask must not mint a second, unnamed key");
+        assert_eq!(re_ask.did, first.did);
+        assert_eq!(
+            re_ask.private_key_multibase(),
+            first.private_key_multibase()
+        );
+        // The entry is labelled with the VTA it was kept for, as one `--vta-did` minted would be.
+        let s = again.loaded_session(&session_key_for_hcp(VTA)).unwrap();
+        assert_eq!(s.vta_did.as_deref(), Some(VTA));
+        assert_eq!(stored_did(&again, VTA).as_deref(), Some(first.did.as_str()));
+        // Still one key: the one-scan entry is unchanged, a second one-scan visit is the same key, and keeping it
+        // again changes nothing.
+        assert_eq!(load_or_create_await(&again).unwrap().0.did, first.did);
+        assert_eq!(
+            keep_await_for_vta(&again, &first, VTA).unwrap(),
+            KeptForVta::Already
+        );
+        assert!(is_await_identity(&again, &re_ask.did));
+    }
+
+    #[test]
+    fn a_store_that_cannot_keep_the_vta_entry_warns_and_goes_on() {
+        // The one-scan identity is in the store, but the write for the VTA's slot fails.
+        let backend = MemBackend::default();
+        let store = SessionStore::with_backend(Box::new(backend.clone()));
+        let (w, _) = load_or_create_await(&store).unwrap();
+        let failing = SessionStore::with_backend(Box::new(FailingSave(backend)));
+        assert!(keep_await_for_vta(&failing, &w, VTA).is_err());
+        assert!(!keep_await_for_vta_or_warn(&failing, &w, VTA));
+        // Nothing was kept, and the one-scan identity is untouched.
+        assert!(stored_did(&store, VTA).is_none());
+        assert!(is_await_identity(&store, &w.did));
+        // A store that works keeps it.
+        assert!(keep_await_for_vta_or_warn(&store, &w, VTA));
+        assert_eq!(stored_did(&store, VTA).as_deref(), Some(w.did.as_str()));
+        // Another key already kept for the VTA is left alone (a warning, not a failure).
+        let (other, _) = load_or_create(&store, "did:webvh:QmOther:vta.example").unwrap();
+        assert!(!keep_await_for_vta_or_warn(&store, &other, VTA));
+    }
+
+    #[test]
+    fn a_vta_connect_that_loads_the_one_scan_identity_also_takes_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = dir.path().join("locks");
+        let store = SessionStore::with_backend(Box::new(MemBackend::default()));
+        let (w, _) = load_or_create_await(&store).unwrap();
+        keep_await_for_vta(&store, &w, VTA).unwrap();
+        // Loaded from an identity store, not given: the one-scan slot's lock is taken, and one process at a time.
+        let held = take_await_lock(&locks, &store, "svc", &w.did, false, true).unwrap();
+        assert!(held.is_some());
+        let err = take_await_lock(&locks, &store, "svc", &w.did, false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(AWAIT_SESSION_KEY), "{err}");
+        // The one-scan connect itself (identity given) already holds it, and the default store has no such slot.
+        assert!(
+            take_await_lock(&locks, &store, "svc", &w.did, true, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            take_await_lock(&locks, &store, "svc", &w.did, false, false)
+                .unwrap()
+                .is_none()
+        );
+        // A key that is not the one-scan identity needs no one-scan lock.
+        let (other, _) = load_or_create(&store, "did:webvh:QmOther:vta.example").unwrap();
+        assert!(
+            take_await_lock(&locks, &store, "svc", &other.did, false, true)
+                .unwrap()
+                .is_none()
+        );
+        // Once let go, it can be taken again.
+        drop(held);
+        assert!(
+            take_await_lock(&locks, &store, "svc", &w.did, false, true)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_vta_the_phone_never_named_still_gets_its_own_key() {
+        let store = SessionStore::with_backend(Box::new(MemBackend::default()));
+        let (w, _) = load_or_create_await(&store).unwrap();
+        keep_await_for_vta(&store, &w, VTA).unwrap();
+        let (other, minted) = load_or_create(&store, "did:webvh:QmOther:vta.example").unwrap();
+        assert!(minted);
+        assert_ne!(other.did, w.did);
+        assert!(!is_await_identity(&store, &other.did));
+    }
+
+    #[test]
+    fn reusing_the_one_scan_slot_for_another_person_never_moves_the_first_persons_key() {
+        const VTA_B: &str = "did:webvh:QmB:vta.example";
+        let backend = MemBackend::default();
+        let store = SessionStore::with_backend(Box::new(backend.clone()));
+        // Person A, one scan.
+        let (a, _) = load_or_create_await(&store).unwrap();
+        keep_await_for_vta(&store, &a, VTA).unwrap();
+        // The one-scan slot is minted anew (cleared) and used for person B.
+        backend.0.lock().unwrap().remove(AWAIT_SESSION_KEY);
+        let (b, minted) = load_or_create_await(&store).unwrap();
+        assert!(minted);
+        assert_ne!(b.did, a.did);
+        keep_await_for_vta(&store, &b, VTA_B).unwrap();
+        // A's re-ask is still A's key, not the slot's new one; B's is B's.
+        assert_eq!(load_or_create(&store, VTA).unwrap().0.did, a.did);
+        assert_eq!(load_or_create(&store, VTA_B).unwrap().0.did, b.did);
+        // A is no longer the one-scan identity, so its re-ask needs no one-scan lock.
+        assert!(!is_await_identity(&store, &a.did));
+        // A later one-scan visit by A with B's slot key never replaces A's kept key.
+        assert_eq!(
+            keep_await_for_vta(&store, &b, VTA).unwrap(),
+            KeptForVta::Other(a.did.clone())
+        );
+        assert_eq!(load_or_create(&store, VTA).unwrap().0.did, a.did);
     }
 
     #[test]

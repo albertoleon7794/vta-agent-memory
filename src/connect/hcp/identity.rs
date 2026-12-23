@@ -389,6 +389,12 @@ pub fn owner_lock_path(dir: &Path, service: &str, session_key: &str) -> PathBuf 
     dir.join(format!("hcp-owner-{short}.lock"))
 }
 
+/// How many times [`OwnerLock::acquire`] tries a busy lock before it refuses, [`OWNER_LOCK_RETRY`] apart: about 0.3 s
+/// in all, the same as `connect::holder::claim`.
+pub const OWNER_LOCK_TRIES: u32 = 4;
+/// The wait between two tries of a busy owner lock.
+pub const OWNER_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Proof that this process is the one owner of an HCP identity's socket. Released when dropped (or when the process
 /// ends, however it ends).
 #[derive(Debug)]
@@ -398,21 +404,30 @@ pub struct OwnerLock {
 }
 
 impl OwnerLock {
-    /// Take the owner lock in `dir` for the identity under `session_key` in store `service`, or fail at once when
-    /// another process holds it.
+    /// Take the owner lock in `dir` for the identity under `session_key` in store `service`, or fail when another
+    /// process holds it. A busy lock is tried a few times over a fraction of a second first ([`OWNER_LOCK_TRIES`],
+    /// [`OWNER_LOCK_RETRY`]), as `connect::holder::claim` does: an [`is_held`](Self::is_held) probe takes the lock for
+    /// a moment, and an owner that has just ended may not have let go yet, so neither counts as an owner.
     pub fn acquire(dir: &Path, service: &str, session_key: &str) -> anyhow::Result<Self> {
         use std::io::Write;
         let path = owner_lock_path(dir, service, session_key);
         let mut file = open_lock(&path)?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
-                "another process already owns the HCP identity `{session_key}` (lock {}). One process at a time \
-                 connects as one DID: stop the other `hcp connect`, `hcp ask` or `serve` first.",
-                path.display()
-            ),
-            Err(std::fs::TryLockError::Error(e)) => {
-                return Err(anyhow::anyhow!("locking {}: {e}", path.display()));
+        let mut attempt = 1;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if attempt < OWNER_LOCK_TRIES => {
+                    attempt += 1;
+                    std::thread::sleep(OWNER_LOCK_RETRY);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+                    "another process already owns the HCP identity `{session_key}` (lock {}). One process at a time \
+                     connects as one DID: stop the other `hcp connect`, `hcp ask` or `serve` first.",
+                    path.display()
+                ),
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(anyhow::anyhow!("locking {}: {e}", path.display()));
+                }
             }
         }
         // Who holds it, for a person looking: written only once the lock is ours.
@@ -776,6 +791,39 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn a_lock_let_go_within_the_retries_is_taken_and_one_held_past_them_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = dir.path().join("locks");
+        let key = session_key_for_hcp(VTA);
+        // Held for a moment, as an `is_held` probe or an owner just ending holds it: the start waits and takes it.
+        let brief = OwnerLock::acquire(&locks, "svc", &key).unwrap();
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(brief);
+        });
+        let started = std::time::Instant::now();
+        let taken = OwnerLock::acquire(&locks, "svc", &key);
+        letting_go.join().unwrap();
+        assert!(taken.is_ok(), "{:?}", taken.err());
+        assert!(started.elapsed() < OWNER_LOCK_RETRY * OWNER_LOCK_TRIES);
+        drop(taken);
+        // CONTROL: held for longer than every try: refused, after the tries and not long past them.
+        let held = OwnerLock::acquire(&locks, "svc", &key).unwrap();
+        let started = std::time::Instant::now();
+        let err = OwnerLock::acquire(&locks, "svc", &key)
+            .unwrap_err()
+            .to_string();
+        let took = started.elapsed();
+        assert!(err.contains("already owns"), "{err}");
+        assert!(
+            took >= OWNER_LOCK_RETRY * (OWNER_LOCK_TRIES - 1),
+            "{took:?}"
+        );
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        drop(held);
     }
 
     #[test]

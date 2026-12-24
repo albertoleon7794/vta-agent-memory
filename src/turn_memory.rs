@@ -159,6 +159,36 @@ pub fn memory_server(lazy: Arc<LazyStore>, side: Option<Arc<ConnectSide>>) -> Me
     }
 }
 
+/// The paired daemon's side for its turns' memory server: its configuration path and outbox. The turn's own client
+/// is not the owner's host, so no host claim is kept: its name is not reported.
+///
+/// Giving a turn the paired side is safe only because a daemon turn is never a stranger's. A turn command cannot have
+/// its tools denied, so the daemon hands it only the owner's own messages and its fixed control words, never another
+/// member's mention ([`crate::daemon`]: `can_deny_tools` is false for it). A host that ran a stranger's turn would
+/// have to serve that turn without this side.
+pub fn daemon_side(
+    config_path: &Path,
+    outbox: Arc<std::sync::Mutex<crate::connect::mediator::Outbox>>,
+) -> Arc<ConnectSide> {
+    Arc::new(ConnectSide {
+        config_path: config_path.to_path_buf(),
+        outbox,
+        host_claim: Default::default(),
+    })
+}
+
+/// Serve a paired daemon's turns: [`serve_socket`] with [`daemon_side`]. `daemon` calls this rather than
+/// [`serve_socket`], so the turn is a paired agent's by construction, and the tests of this function pin that wiring.
+#[cfg(unix)]
+pub async fn serve_daemon_socket(
+    listener: tokio::net::UnixListener,
+    lazy: Arc<LazyStore>,
+    config_path: PathBuf,
+    outbox: Arc<std::sync::Mutex<crate::connect::mediator::Outbox>>,
+) {
+    serve_socket(listener, lazy, Some(daemon_side(&config_path, outbox))).await
+}
+
 /// Serve the memory tools on `listener`, each connection its own MCP session over the one `lazy` store, until the
 /// task is aborted. `side` is the paired daemon's [`ConnectSide`], see [`memory_server`].
 #[cfg(unix)]
@@ -516,5 +546,131 @@ mod tests {
         for t in ["suggest_note", "reply", "inbox"] {
             assert!(names.iter().any(|n| n == t), "{t} missing: {names:?}");
         }
+    }
+
+    /// Send one `tools/call` on a memory socket and return the whole JSON-RPC response to it.
+    #[cfg(unix)]
+    async fn call_over_socket(sock: &Path, name: &str, arguments: Value) -> Value {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let c = tokio::net::UnixStream::connect(sock).await.unwrap();
+        let (r, mut w) = c.into_split();
+        let mut lines = tokio::io::BufReader::new(r).lines();
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+        let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        for m in [init.to_string(), ready.to_string(), call.to_string()] {
+            w.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+        }
+        loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .expect("the server answers")
+                .unwrap()
+                .expect("the connection stays open");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == 2 {
+                return v;
+            }
+        }
+    }
+
+    /// Serve one `mcp` on a fresh socket at `sock` (each connection a session), as `serve_socket` does.
+    #[cfg(unix)]
+    fn serve_on(sock: &Path, mcp: MemoryMcp) -> tokio::task::JoinHandle<()> {
+        use rmcp::ServiceExt;
+        let listener = tokio::net::UnixListener::bind(sock).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                let mcp = mcp.clone();
+                tokio::spawn(async move {
+                    if let Ok(service) = mcp.serve(stream.into_split()).await {
+                        let _ = service.waiting().await;
+                    }
+                });
+            }
+        })
+    }
+
+    /// The daemon's own entry point serves its turns as a paired agent's: `suggest_note` gets as far as asking for
+    /// Keyring's introduction (never "not paired"), and `reply` and `inbox` are not listed. `daemon` calls this
+    /// function, so a change that served the turn unpaired fails here.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_daemons_turn_socket_is_a_paired_agents_with_the_chat_tools_hidden() {
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("config.json");
+        let lazy = Arc::new(LazyStore::new(&config));
+        let outbox = Arc::new(std::sync::Mutex::new(
+            crate::connect::mediator::Outbox::new(),
+        ));
+        let sock = d.path().join("daemon.sock");
+        let task = tokio::spawn(serve_daemon_socket(
+            tokio::net::UnixListener::bind(&sock).unwrap(),
+            lazy,
+            config.clone(),
+            outbox,
+        ));
+        let said = suggest_over_socket(&sock).await;
+        let tools = tools_over_socket(&sock).await;
+        task.abort();
+        assert!(said.contains("has not introduced"), "{said}");
+        assert!(!said.contains("not paired"), "{said}");
+        assert!(tools.iter().any(|t| t == "suggest_note"), "{tools:?}");
+        assert!(
+            !tools.iter().any(|t| t == "reply" || t == "inbox"),
+            "{tools:?}"
+        );
+    }
+
+    /// A turn that calls `reply` or `inbox` anyway, though neither is listed, is refused: the call is routed through
+    /// the same tool list. Control: `serve`'s wiring of the same paired side takes both calls to their tools.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_turn_that_calls_a_hidden_chat_tool_is_refused_and_serve_routes_it() {
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("config.json");
+        let lazy = Arc::new(LazyStore::new(&config));
+        let outbox = Arc::new(std::sync::Mutex::new(
+            crate::connect::mediator::Outbox::new(),
+        ));
+        let turn_sock = d.path().join("turn.sock");
+        let turn = tokio::spawn(serve_daemon_socket(
+            tokio::net::UnixListener::bind(&turn_sock).unwrap(),
+            lazy.clone(),
+            config.clone(),
+            outbox.clone(),
+        ));
+        let serve_sock = d.path().join("serve.sock");
+        let serve = serve_on(
+            &serve_sock,
+            MemoryMcp::new(lazy)
+                .with_connect(daemon_side(&config, outbox))
+                .without_channel(),
+        );
+        for (name, args) in [("reply", json!({"text": "hello"})), ("inbox", json!({}))] {
+            let refused = call_over_socket(&turn_sock, name, args.clone()).await;
+            assert_eq!(
+                refused["error"]["message"], "tool not found",
+                "{name} on a daemon turn: {refused}"
+            );
+            assert!(refused.get("result").is_none(), "{refused}");
+            let routed = call_over_socket(&serve_sock, name, args).await;
+            assert_ne!(
+                routed["error"]["message"], "tool not found",
+                "{name} under serve: {routed}"
+            );
+            // It reached the tool: `reply` stops at the missing introduction, `inbox` answers.
+            if name == "reply" {
+                let said = routed["error"]["message"].as_str().unwrap_or_default();
+                assert!(said.contains("has not introduced"), "{routed}");
+            } else {
+                assert!(routed.get("result").is_some(), "{routed}");
+            }
+        }
+        turn.abort();
+        serve.abort();
     }
 }

@@ -1583,17 +1583,16 @@ async fn daemon(
     #[cfg(unix)]
     if memory {
         let listener = vta_agent_memory::turn_memory::bind(config_path)?;
-        memory_socket = Some(tokio::spawn(vta_agent_memory::turn_memory::serve_socket(
-            listener,
-            lazy.clone(),
-            // The daemon is paired (checked above): the turn's memory server is a paired agent's, as in `serve`.
-            Some(Arc::new(vta_agent_memory::server::ConnectSide {
-                config_path: config_path.to_path_buf(),
-                outbox: outbox.clone(),
-                // The turn's own client is not the owner's host: its name is not reported.
-                host_claim: Default::default(),
-            })),
-        )));
+        // The daemon is paired (checked above): the turn's memory server is a paired agent's, as in `serve`. Why that
+        // is safe for a turn is said on `turn_memory::daemon_side`.
+        memory_socket = Some(tokio::spawn(
+            vta_agent_memory::turn_memory::serve_daemon_socket(
+                listener,
+                lazy.clone(),
+                config_path.to_path_buf(),
+                outbox.clone(),
+            ),
+        ));
         turn_env.push((
             vta_agent_memory::room_server::ROLE_ENV.to_string(),
             vta_agent_memory::turn_memory::TURN_ROLE.to_string(),

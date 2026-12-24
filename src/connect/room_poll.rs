@@ -130,11 +130,18 @@ pub async fn poll_rooms_once(
         let polled = match poll(config_path, vta, host, key_a, agent_did, &room.room_id).await {
             Ok(Ok(p)) => p,
             Ok(Err(refusal)) => {
+                // A refusal may mean the leaf no longer holds: the next pass asks the VTA for a new one.
+                if let Some(leaves) = vta.leaves() {
+                    leaves.forget(&room.room_id);
+                }
                 log_refusal(&room.room_id, &refusal);
                 pass.refused.push((room.room_id.clone(), refusal.code()));
                 continue;
             }
             Err(e) => {
+                if let Some(leaves) = vta.leaves() {
+                    leaves.forget(&room.room_id);
+                }
                 tracing::warn!(room = %room.room_id, error = %e, "a room could not be read; the pass goes on");
                 pass.failed.push((room.room_id.clone(), e.to_string()));
                 continue;
@@ -443,6 +450,9 @@ pub async fn run_rooms_watched<V, H, L, Fut, W>(
     use std::time::{Duration, Instant};
     let mut watches = super::room_watch::Watches::default();
     let mut gate = ReadGate::default();
+    // The `read` leaves kept between passes (each present is a row in the VTA's audit log), and the agent they were for.
+    let leaves = super::room_read::LeafCache::default();
+    let mut leaves_for: Option<String> = None;
     let mut schedule = Schedule::standard(interval, Instant::now());
     // The highest queued reply the drain has been tried on, so one waiting on an unreachable host is not retried each second.
     let mut attempted: u64 = 0;
@@ -480,7 +490,12 @@ pub async fn run_rooms_watched<V, H, L, Fut, W>(
                 match link().await {
                     Ok(l) => {
                         if poll_due {
-                            active |= read_and_answer(config_path, &l, host).await;
+                            // Leaves are kept for one agent identity only: a new pairing asks again.
+                            if leaves_for.as_deref() != Some(l.agent_did.as_str()) {
+                                leaves.clear();
+                                leaves_for = Some(l.agent_did.clone());
+                            }
+                            active |= read_and_answer(config_path, &l, host, &leaves).await;
                         }
                         let last = super::room_outbox::queued_since(config_path, 0);
                         match super::room_outbox::drain(
@@ -577,12 +592,21 @@ async fn arm_due_watches<V, H>(
 
 /// One pass over the rooms, then the fixed replies and the report windows. Whether it read a mention (so the
 /// conversation is live).
-async fn read_and_answer<V, H>(config_path: &Path, l: &Linked<V>, host: &H) -> bool
+async fn read_and_answer<V, H>(
+    config_path: &Path,
+    l: &Linked<V>,
+    host: &H,
+    leaves: &super::room_read::LeafCache,
+) -> bool
 where
     V: ReadVta + super::room_write::RoomVta,
     H: HostPort,
 {
-    match poll_rooms_once(config_path, &l.vta, host, &l.key, &l.agent_did, Utc::now()).await {
+    let vta = super::room_read::WithLeaves {
+        vta: &l.vta,
+        leaves,
+    };
+    match poll_rooms_once(config_path, &vta, host, &l.key, &l.agent_did, Utc::now()).await {
         Ok(pass) => {
             tracing::debug!(
                 kept = pass.kept.len(),

@@ -95,6 +95,8 @@ struct FakeVta {
     calls: RefCell<usize>,
     /// The `ext` each `read` present carried.
     exts: RefCell<Vec<Option<Value>>>,
+    /// The `expiresAt` the leaf carries, if any.
+    expires_at: Option<DateTime<Utc>>,
 }
 
 impl vta_agent_memory::connect::room_write::RoomVta for FakeVta {
@@ -114,7 +116,11 @@ impl ReadVta for FakeVta {
                 "no room-present grant for this room".into(),
             ));
         }
-        Ok(json!({ "presentation": { "room": room_id, "leaf": "r" } }))
+        let mut reply = json!({ "presentation": { "room": room_id, "leaf": "r" } });
+        if let Some(at) = self.expires_at {
+            reply["expiresAt"] = json!(at.to_rfc3339());
+        }
+        Ok(reply)
     }
     async fn present_read_with(
         &self,
@@ -3472,5 +3478,177 @@ async fn a_lost_signal_costs_only_the_wait_for_the_usual_read() {
         pending(&Paths::room_beside(&config)).unwrap().len(),
         1,
         "read at the usual cadence"
+    );
+}
+
+// --- the kept read leaf -----------------------------------------------------------------------------------------------
+
+use vta_agent_memory::connect::room_read::{LEAF_MARGIN_SECS, LEAF_TTL, LeafCache, WithLeaves};
+
+#[tokio::test]
+async fn a_kept_read_leaf_is_used_again_and_one_without_an_end_is_not_kept() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did);
+    let vta = FakeVta {
+        expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+        ..Default::default()
+    };
+    let leaves = LeafCache::default();
+    let kept = WithLeaves {
+        vta: &vta,
+        leaves: &leaves,
+    };
+    for _ in 0..3 {
+        assert!(
+            poll(&config, &kept, &h, &agent.key, &agent.did, ROOM)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+    assert_eq!(*vta.calls.borrow(), 1, "three reads, one present");
+    // Control: without a kept leaf, every read presents.
+    for _ in 0..2 {
+        assert!(
+            poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+    assert_eq!(*vta.calls.borrow(), 3);
+    // A leaf whose end the VTA did not say is not kept.
+    let no_end = FakeVta::default();
+    let leaves = LeafCache::default();
+    let kept = WithLeaves {
+        vta: &no_end,
+        leaves: &leaves,
+    };
+    for _ in 0..2 {
+        assert!(
+            poll(&config, &kept, &h, &agent.key, &agent.did, ROOM)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+    assert_eq!(*no_end.calls.borrow(), 2);
+}
+
+#[tokio::test]
+async fn a_refused_read_in_a_pass_drops_the_kept_leaf() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let mut h = FakeHost::new(host, &agent.did);
+    ready(&h, &agent, &config).await;
+    let vta = FakeVta {
+        expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+        ..Default::default()
+    };
+    let leaves = LeafCache::default();
+    let kept = WithLeaves {
+        vta: &vta,
+        leaves: &leaves,
+    };
+    let pass = poll_rooms_once(&config, &kept, &h, &agent.key, &agent.did, now())
+        .await
+        .unwrap();
+    assert!(pass.refused.is_empty());
+    assert_eq!(*vta.calls.borrow(), 1);
+    // The host's answers go to someone else: the read is refused on the kept leaf, and the leaf is dropped.
+    h.answer_to = STRANGER.into();
+    let pass = poll_rooms_once(&config, &kept, &h, &agent.key, &agent.did, now())
+        .await
+        .unwrap();
+    assert_eq!(pass.refused.len(), 1);
+    assert_eq!(
+        *vta.calls.borrow(),
+        1,
+        "the refused read used the kept leaf"
+    );
+    h.answer_to = agent.did.clone();
+    let pass = poll_rooms_once(&config, &kept, &h, &agent.key, &agent.did, now())
+        .await
+        .unwrap();
+    assert!(pass.refused.is_empty());
+    assert_eq!(
+        *vta.calls.borrow(),
+        2,
+        "after a refusal the VTA is asked again"
+    );
+}
+
+fn at(offset_secs: i64) -> DateTime<Utc> {
+    now() + chrono::Duration::seconds(offset_secs)
+}
+
+#[test]
+fn a_leaf_is_kept_for_ten_minutes_never_past_its_own_end_less_a_minute() {
+    let ttl = LEAF_TTL.as_secs() as i64;
+    let leaves = LeafCache::default();
+    let key = LeafCache::key(ROOM, CHAT, None);
+    let leaf = json!({ "leaf": "r" });
+    leaves.put(
+        key.clone(),
+        &json!({ "expiresAt": at(3600).to_rfc3339() }),
+        leaf.clone(),
+        now(),
+    );
+    assert_eq!(leaves.get(&key, at(ttl - 1)), Some(leaf.clone()));
+    assert_eq!(leaves.get(&key, at(ttl)), None);
+    // An end sooner than ten minutes away bounds it, less the margin.
+    leaves.put(
+        key.clone(),
+        &json!({ "expiresAt": at(300).to_rfc3339() }),
+        leaf.clone(),
+        now(),
+    );
+    assert_eq!(
+        leaves.get(&key, at(300 - LEAF_MARGIN_SECS - 1)),
+        Some(leaf.clone())
+    );
+    assert_eq!(leaves.get(&key, at(300 - LEAF_MARGIN_SECS)), None);
+    // An end within the margin, or none, or one that is not a time: not kept at all.
+    leaves.clear();
+    for reply in [
+        json!({ "expiresAt": at(LEAF_MARGIN_SECS).to_rfc3339() }),
+        json!({}),
+        json!({ "expiresAt": "soon" }),
+    ] {
+        leaves.put(key.clone(), &reply, leaf.clone(), now());
+        assert_eq!(leaves.get(&key, now()), None, "{reply}");
+    }
+}
+
+#[test]
+fn a_new_offer_or_grant_asks_again_and_forgetting_a_room_leaves_the_others() {
+    let leaves = LeafCache::default();
+    let reply = json!({ "expiresAt": at(3600).to_rfc3339() });
+    let grant = json!({ "readGrant": { "id": "g1" } });
+    let keys = [
+        LeafCache::key(ROOM, CHAT, None),
+        LeafCache::key(ROOM, CHAT, Some(&grant)),
+        LeafCache::key(ROOM, STRANGER, None),
+        LeafCache::key("did:webvh:QmOther:rooms.example", CHAT, None),
+    ];
+    for (i, k) in keys.iter().enumerate() {
+        leaves.put(k.clone(), &reply, json!(i), now());
+    }
+    for (i, k) in keys.iter().enumerate() {
+        assert_eq!(
+            leaves.get(k, now()),
+            Some(json!(i)),
+            "each offer and grant has its own leaf"
+        );
+    }
+    leaves.forget(ROOM);
+    for k in &keys[..3] {
+        assert_eq!(leaves.get(k, now()), None);
+    }
+    assert_eq!(
+        leaves.get(&keys[3], now()),
+        Some(json!(3)),
+        "another room's leaf stays"
     );
 }

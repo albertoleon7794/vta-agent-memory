@@ -1336,7 +1336,13 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
         if !channel {
             mcp = mcp.without_channel();
         }
+    } else if standby_paired.is_some() {
+        // A standby: its chat tools say why they wait, and no channel is declared (the host is told what it gets at
+        // `initialize`, before any takeover), so after a takeover its session reads the chat with `inbox`.
+        mcp = mcp.as_standby(host_claim.clone()).without_channel();
     }
+    // Where a standby's takeover gives this session the paired side, so `reply` and `inbox` work here from then on.
+    let connect_slot = mcp.connect_slot();
 
     // The chat's background work (rooms, headless turns, the owner's mediator session) starts here for the holder, or
     // later for a standby serve that takes the chat over (see below).
@@ -1358,9 +1364,9 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
         );
         *chat.lock().unwrap() = Some(tasks);
     } else if let Some(session_key) = standby_paired {
-        // Standby: ask again now and then, and take the chat over when its holder has ended. The model's tools were
-        // listed at start (no `reply`/`inbox`/channel here), so a restart of the session gets those back; the owner,
-        // rooms and headless turns start at once.
+        // Standby: ask again now and then, and take the chat over when its holder has ended. Then the owner, rooms and
+        // headless turns start, and the paired side is set on this session's server, so `reply` and `inbox` (listed
+        // from the start, and saying why they waited) work here with no restart. No channel: `inbox` reads the chat.
         let (lazy, config_path, outbox, host_claim) = (
             lazy.clone(),
             config_path.to_path_buf(),
@@ -1382,13 +1388,18 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
             )
             .await;
             let Some(lock) = lock else { return };
-            let line = "the serve that held this agent's chat has ended; this serve now holds it (restart the session to get the reply and inbox tools back)";
+            let line = "the serve that held this agent's chat has ended; this serve now holds it, and reply and inbox work in this session (ask it to check its Keyring inbox)";
             eprintln!("vta-agent-memory: {line}");
             tracing::info!("{line}");
             // A memory call in the standby may already have opened a session that flushes the mailbox. Choose to keep
             // it, then drop that session so the owner's connect (and the next memory call) opens one that does.
             lazy.keep_inbox();
             lazy.reset().await;
+            let _ = connect_slot.set(Arc::new(vta_agent_memory::server::ConnectSide {
+                config_path: config_path.clone(),
+                outbox: outbox.clone(),
+                host_claim: host_claim.clone(),
+            }));
             let tasks = start_chat(
                 &lazy,
                 &config_path,

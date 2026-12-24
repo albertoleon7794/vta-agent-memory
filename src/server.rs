@@ -298,6 +298,13 @@ pub struct ListParams {
     pub stale: bool,
 }
 
+/// The paired side of a [`MemoryMcp`], set once: at start for the `serve` that holds the agent's chat, or when a standby
+/// `serve` takes the chat over.
+pub type ConnectSlot = Arc<std::sync::OnceLock<Arc<ConnectSide>>>;
+
+/// What `reply`, `inbox` and `suggest_note` say in a standby `serve`, before it takes the agent's chat over.
+pub const STANDBY_WORDS: &str = "another session holds this agent's chat; this session takes it over when that one ends, and these tools work here then";
+
 /// The MCP server.
 ///
 /// Holds a [`LazyStore`], not a `Store`: the server must exist even when the
@@ -308,8 +315,12 @@ pub struct MemoryMcp {
     lazy: Arc<LazyStore>,
     /// The names of the bound memories, read from the VTA on first use.
     slot_names: Arc<SlotNames>,
-    /// Set for a paired agent: the channel, `reply` and `inbox`.
-    connect: Option<Arc<ConnectSide>>,
+    /// Set for a paired agent: the channel, `reply` and `inbox`. A cell shared by every clone of this server, so a
+    /// standby `serve` that takes the agent's chat over can set it while its session runs ([`MemoryMcp::connect_slot`]).
+    connect: ConnectSlot,
+    /// For a standby `serve` (another one holds the agent's chat): where the MCP client's name is kept for the owner's
+    /// heartbeat once this one takes the chat over, and what the chat tools say until then.
+    standby_claim: Option<crate::connect::host::HostClaimCell>,
     /// Whether a paired agent's events are pushed as channel events (the Claude Code front-end), or only listed by
     /// `inbox` for a host that polls it (any other MCP host, plan §3.18).
     channel: bool,
@@ -492,7 +503,8 @@ impl MemoryMcp {
         Self {
             lazy,
             slot_names: Arc::new(SlotNames::default()),
-            connect: None,
+            connect: Arc::new(std::sync::OnceLock::new()),
+            standby_claim: None,
             channel: true,
             chat_tools: true,
             #[cfg(feature = "hcp")]
@@ -501,9 +513,28 @@ impl MemoryMcp {
     }
 
     /// The server of a paired agent: the channel, `reply` and `inbox` are live.
-    pub fn with_connect(mut self, side: Arc<ConnectSide>) -> Self {
-        self.connect = Some(side);
+    pub fn with_connect(self, side: Arc<ConnectSide>) -> Self {
+        let _ = self.connect.set(side);
         self
+    }
+
+    /// The server of a standby `serve`: the agent is paired, but another `serve` holds its chat. Until this one takes
+    /// the chat over (by setting [`MemoryMcp::connect_slot`]), `reply`, `inbox` and `suggest_note` say so rather than
+    /// "not paired". The client's name is kept in `host_claim` at once, for the owner's heartbeat after a takeover.
+    pub fn as_standby(mut self, host_claim: crate::connect::host::HostClaimCell) -> Self {
+        self.standby_claim = Some(host_claim);
+        self
+    }
+
+    /// The paired side's cell. Setting it makes this server (and every clone of it) a paired agent's from then on:
+    /// how a standby `serve` gives its own session `reply` and `inbox` when it takes the chat over.
+    pub fn connect_slot(&self) -> ConnectSlot {
+        self.connect.clone()
+    }
+
+    /// The paired side, once set.
+    fn side(&self) -> Option<&ConnectSide> {
+        self.connect.get().map(|s| s.as_ref())
     }
 
     /// The front-end for an MCP host that polls `inbox` (plan §3.18, step 7.24): no channel is declared and nothing
@@ -533,16 +564,21 @@ impl MemoryMcp {
 
     /// Whether this server pushes a paired agent's events as channel events.
     fn pushes_channel(&self) -> bool {
-        self.connect.is_some() && self.channel
+        self.connect.get().is_some() && self.channel
     }
 
     fn connect_side(&self) -> Result<&ConnectSide, McpError> {
-        self.connect.as_deref().ok_or_else(|| {
-            McpError::invalid_request(
-                "this agent is not paired with a Keyring app: run `vta-agent-memory pair`",
-                None,
-            )
-        })
+        self.side()
+            .ok_or_else(|| McpError::invalid_request(self.not_connected_words(), None))
+    }
+
+    /// Why the chat tools cannot run yet: a standby waits for the chat; any other server is not paired.
+    fn not_connected_words(&self) -> &'static str {
+        if self.standby_claim.is_some() {
+            STANDBY_WORDS
+        } else {
+            "this agent is not paired with a Keyring app: run `vta-agent-memory pair`"
+        }
     }
 
     #[tool(
@@ -658,8 +694,12 @@ impl MemoryMcp {
                 "The suggestion could not be sent ({why}). Nothing was suggested or saved."
             ))]))
         };
-        let Some(side) = self.connect.as_deref() else {
-            return not_sent("this agent is not paired with a Keyring app");
+        let Some(side) = self.side() else {
+            return not_sent(if self.standby_claim.is_some() {
+                STANDBY_WORDS
+            } else {
+                "this agent is not paired with a Keyring app"
+            });
         };
         let Some(introduced) = std::fs::read_to_string(owner::introduction_path(&side.config_path))
             .ok()
@@ -783,7 +823,7 @@ impl MemoryMcp {
 
     /// The memory the owner chose as the default in Keyring's settings (`defaultMemory`), if one was sent.
     pub(crate) fn preferred_default(&self) -> Option<String> {
-        let side = self.connect.as_ref()?;
+        let side = self.connect.get()?;
         crate::connect::settings::Settings::load(&crate::connect::settings::path_beside(
             &side.config_path,
         ))
@@ -821,7 +861,7 @@ impl MemoryMcp {
             .map(|c| c.rooms.clone())
             .unwrap_or_default();
         // A paired agent also reads the rooms Keyring offered it, from their registry, read on each call.
-        match &self.connect {
+        match self.connect.get() {
             Some(side) => crate::connect::room_offer::with_offered(configured, &side.config_path),
             None => configured,
         }
@@ -833,7 +873,7 @@ impl MemoryMcp {
     pub(crate) async fn offered_room_parts(
         &self,
     ) -> Option<Result<(crate::connect::room_write::NetworkHost, HolderKey, String), String>> {
-        let side = self.connect.as_ref()?;
+        let side = self.connect.get()?;
         if crate::connect::room_offer::current(&side.config_path).is_empty() {
             return None;
         }
@@ -921,10 +961,7 @@ impl MemoryMcp {
             )
         })?;
         let mut evidence = p.evidence;
-        stamp_record_authors(
-            self.connect.as_deref().map(|c| c.config_path.as_path()),
-            &mut evidence,
-        );
+        stamp_record_authors(self.side().map(|c| c.config_path.as_path()), &mut evidence);
         let mut record = MemoryRecord::new(kind, &p.name, &p.description, &p.body, p.links)
             .with_provenance(basis, p.confidence, evidence);
         let date = |field: &str, raw: Option<String>| {
@@ -1044,13 +1081,13 @@ impl MemoryMcp {
         let resolver = room_resolver(&sources).await;
         // A paired agent's offered rooms are read from their hosts (D53): it holds `room-present`, never `room-open`.
         let parts = self.offered_room_parts().await;
-        let offered = Offered::for_call(self.connect.as_deref(), store.client(), parts.as_ref());
+        let offered = Offered::for_call(self.side(), store.client(), parts.as_ref());
         let recall =
             crate::rooms::recall_with(&store, &sources, &query, kind, limit, &resolver, &offered)
                 .await
                 .map_err(to_mcp)?;
         log_offered_reads(
-            self.connect.as_deref(),
+            self.side(),
             recall.found.iter().filter_map(|f| match f {
                 crate::rooms::Found::Room { record, .. } => Some(record.as_ref()),
                 crate::rooms::Found::Memory(..) => None,
@@ -1124,14 +1161,13 @@ impl MemoryMcp {
             })
             .await;
             let parts = self.offered_room_parts().await;
-            let offered =
-                Offered::for_call(self.connect.as_deref(), store.client(), parts.as_ref());
+            let offered = Offered::for_call(self.side(), store.client(), parts.as_ref());
             return match crate::rooms::get_with(store.client(), source, &p.key, &resolver, &offered)
                 .await
                 .map_err(to_mcp)?
             {
                 Some(record) => {
-                    log_offered_reads(self.connect.as_deref(), [&record]);
+                    log_offered_reads(self.side(), [&record]);
                     fenced_json(record.full())
                 }
                 None => Err(McpError::invalid_params(
@@ -1467,7 +1503,7 @@ impl ServerHandler for MemoryMcp {
         } else {
             ServerCapabilities::builder().enable_tools().build()
         };
-        let delivery = match (&self.connect, self.channel) {
+        let delivery = match (self.connect.get(), self.channel) {
             (Some(_), true) => Some(Delivery::Channel),
             (Some(_), false) => Some(Delivery::Inbox),
             (None, _) => None,
@@ -1493,15 +1529,20 @@ impl ServerHandler for MemoryMcp {
         context: rmcp::service::NotificationContext<rmcp::RoleServer>,
     ) -> impl std::future::Future<Output = ()> + Send + '_ {
         // The client's own name, passed through as it gave it: the owner sends it in the heartbeat as the agent's claim.
-        if let Some(side) = self.connect.as_ref() {
+        // A standby keeps it too, for the heartbeat once it takes the chat over.
+        let claim = self
+            .connect
+            .get()
+            .map(|side| &side.host_claim)
+            .or(self.standby_claim.as_ref());
+        if let Some(claim) = claim {
             let name = context
                 .peer
                 .peer_info()
                 .map(|info| info.client_info.name.clone());
-            side.host_claim
-                .set(name.and_then(|n| crate::connect::host::HostClaim::new(&n, None)));
+            claim.set(name.and_then(|n| crate::connect::host::HostClaim::new(&n, None)));
         }
-        if let Some(side) = self.connect.as_ref().filter(|_| self.channel) {
+        if let Some(side) = self.connect.get().filter(|_| self.channel) {
             let paths = crate::connect::inbox::Paths::beside(&side.config_path);
             tokio::spawn(crate::channel::watch(
                 paths,
@@ -2788,6 +2829,75 @@ mod tests {
             listed["memories"][0]["memory"],
             json!({ "name": "School", "id": "beta" })
         );
+    }
+
+    /// A standby `serve`'s chat tools say another session holds the chat (never "not paired"). Once its takeover sets
+    /// the paired side, the same server, and a clone made before, take `reply`, `inbox` and `suggest_note` to the
+    /// paired agent's code, with no restart; still no channel is pushed. Control: an unpaired server says "not paired".
+    #[tokio::test]
+    async fn a_standby_says_why_its_chat_tools_wait_and_they_work_after_it_takes_the_chat_over() {
+        let reply = |server: MemoryMcp| async move {
+            server
+                .reply(Parameters(ReplyParams {
+                    text: "hello".into(),
+                }))
+                .await
+        };
+        let suggest = |server: MemoryMcp| async move {
+            let out = server
+                .suggest_note(Parameters(SuggestNoteParams {
+                    text: "I run on Fridays".into(),
+                    memory_key: None,
+                }))
+                .await
+                .expect("a plain result");
+            out.content[0].as_text().unwrap().text.clone()
+        };
+
+        // Control: unpaired, not a standby.
+        let unpaired = unconfigured_server();
+        let err = reply(unpaired.clone()).await.unwrap_err();
+        assert!(err.message.contains("not paired"), "{}", err.message);
+        assert!(!err.message.contains(STANDBY_WORDS));
+
+        // A standby, before the takeover.
+        let standby = unconfigured_server()
+            .as_standby(crate::connect::host::HostClaimCell::default())
+            .without_channel();
+        let before = standby.clone();
+        let err = reply(standby.clone()).await.unwrap_err();
+        assert_eq!(err.message, STANDBY_WORDS);
+        let err = standby.inbox().await.unwrap_err();
+        assert_eq!(err.message, STANDBY_WORDS);
+        let said = suggest(standby.clone()).await;
+        assert!(said.contains(STANDBY_WORDS), "{said}");
+        assert!(!said.contains("not paired"), "{said}");
+
+        // The takeover sets the paired side on the shared cell.
+        let d = tempfile::tempdir().unwrap();
+        let side = Arc::new(ConnectSide {
+            config_path: d.path().join("config.json"),
+            outbox: Arc::new(std::sync::Mutex::new(
+                crate::connect::mediator::Outbox::new(),
+            )),
+            host_claim: Default::default(),
+        });
+        assert!(standby.connect_slot().set(side).is_ok());
+
+        // The clone made before the takeover reaches the paired code: `reply` stops at the missing introduction,
+        // `inbox` answers, and `suggest_note` no longer waits.
+        let err = reply(before.clone()).await.unwrap_err();
+        assert!(
+            err.message.contains("has not introduced"),
+            "{}",
+            err.message
+        );
+        assert!(before.inbox().await.is_ok());
+        let said = suggest(before.clone()).await;
+        assert!(!said.contains(STANDBY_WORDS), "{said}");
+        assert!(!said.contains("not paired"), "{said}");
+        // The host was told at `initialize` that there is no channel: none is pushed after the takeover either.
+        assert!(!before.pushes_channel());
     }
 }
 

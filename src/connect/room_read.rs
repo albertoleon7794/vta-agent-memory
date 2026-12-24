@@ -92,6 +92,103 @@ pub trait ReadVta {
         let _ = ext;
         self.present_read(room_id)
     }
+
+    /// Where `read` leaves are kept between passes, if anywhere ([`LeafCache`]). None by default: every read presents.
+    fn leaves(&self) -> Option<&LeafCache> {
+        None
+    }
+}
+
+/// How long a `read` leaf is used again before a new one is asked for. Each `present` is a row in the VTA's audit log,
+/// and the rooms are read every 30 s (every 5 s while a conversation is live), so asking each time grows that log by
+/// thousands of rows a day. The trade-off: access withdrawn at the VTA alone can take up to this long longer to stop
+/// the reads; a refusal from the host, or a change of offer, grant or pairing, drops the kept leaf at once.
+pub const LEAF_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// A kept leaf is not used in the last minute before the `expiresAt` the VTA gave it.
+pub const LEAF_MARGIN_SECS: i64 = 60;
+
+/// `read` leaves kept per room, offer and grant for [`LEAF_TTL`], never past their own `expiresAt` less
+/// [`LEAF_MARGIN_SECS`]. A reply without a readable `expiresAt` is not kept. The clock is passed in so the expiry is
+/// testable.
+#[derive(Default)]
+pub struct LeafCache {
+    kept: std::sync::Mutex<std::collections::HashMap<String, (DateTime<Utc>, Value)>>,
+}
+
+impl LeafCache {
+    /// The key a leaf is kept under: the room, who offered it, and the read grant it was asked under, so a new offer
+    /// or grant asks again.
+    pub fn key(room_id: &str, offered_by: &str, ext: Option<&Value>) -> String {
+        let ext = ext.map(Value::to_string).unwrap_or_default();
+        format!("{room_id}\n{offered_by}\n{ext}")
+    }
+
+    /// The presentation kept under `key`, while it may still be used at `now`.
+    pub fn get(&self, key: &str, now: DateTime<Utc>) -> Option<Value> {
+        let kept = self.kept.lock().ok()?;
+        let (until, presentation) = kept.get(key)?;
+        (now < *until).then(|| presentation.clone())
+    }
+
+    /// Keep `presentation`, from the VTA's `reply`, under `key` from `now`.
+    pub fn put(&self, key: String, reply: &Value, presentation: Value, now: DateTime<Utc>) {
+        let Some(expires) = reply
+            .get("expiresAt")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+        else {
+            return;
+        };
+        let Ok(ttl) = chrono::Duration::from_std(LEAF_TTL) else {
+            return;
+        };
+        let until = (now + ttl).min(expires - chrono::Duration::seconds(LEAF_MARGIN_SECS));
+        if until <= now {
+            return;
+        }
+        if let Ok(mut kept) = self.kept.lock() {
+            kept.insert(key, (until, presentation));
+        }
+    }
+
+    /// Drop every leaf kept for `room_id`.
+    pub fn forget(&self, room_id: &str) {
+        let prefix = format!("{room_id}\n");
+        if let Ok(mut kept) = self.kept.lock() {
+            kept.retain(|k, _| !k.starts_with(&prefix));
+        }
+    }
+
+    /// Drop every kept leaf.
+    pub fn clear(&self) {
+        if let Ok(mut kept) = self.kept.lock() {
+            kept.clear();
+        }
+    }
+}
+
+/// `vta`, with its `read` leaves kept in `leaves` between passes.
+pub struct WithLeaves<'a, V> {
+    pub vta: &'a V,
+    pub leaves: &'a LeafCache,
+}
+
+impl<V: ReadVta> ReadVta for WithLeaves<'_, V> {
+    fn present_read(&self, room_id: &str) -> impl Future<Output = Result<Value, VtaError>> {
+        self.vta.present_read(room_id)
+    }
+    fn present_read_with(
+        &self,
+        room_id: &str,
+        ext: Option<Value>,
+    ) -> impl Future<Output = Result<Value, VtaError>> {
+        self.vta.present_read_with(room_id, ext)
+    }
+    fn leaves(&self) -> Option<&LeafCache> {
+        Some(self.leaves)
+    }
 }
 
 /// The reverse-DNS name the read grant travels under on `present` (Keyring's application id; **assumption** of the
@@ -353,13 +450,34 @@ pub(crate) async fn reach(
         )));
     };
     endpoint_allowed(&endpoint).map_err(ReadRefusal::NoReachableEndpoint)?;
-    // The leaf is minted only for a host that passed the checks above.
-    let presentation = match vta
-        .present_read_with(room_id, grant_ext(&room, Utc::now()))
-        .await
-    {
-        Ok(reply) => reply.get("presentation").cloned().unwrap_or(reply),
-        Err(e) => return Err(ReadRefusal::NoReadLeaf(e.to_string())),
+    // The leaf is minted only for a host that passed the checks above, or one kept from an earlier pass is used again.
+    let now = Utc::now();
+    let ext = grant_ext(&room, now);
+    let key = LeafCache::key(room_id, &room.offered_by, ext.as_ref());
+    if let Some(presentation) = vta.leaves().and_then(|c| c.get(&key, now)) {
+        return Ok(Reach {
+            room,
+            endpoint,
+            presentation,
+        });
+    }
+    let presentation = match vta.present_read_with(room_id, ext).await {
+        Ok(reply) => {
+            let presentation = reply
+                .get("presentation")
+                .cloned()
+                .unwrap_or_else(|| reply.clone());
+            if let Some(leaves) = vta.leaves() {
+                leaves.put(key, &reply, presentation.clone(), now);
+            }
+            presentation
+        }
+        Err(e) => {
+            if let Some(leaves) = vta.leaves() {
+                leaves.forget(room_id);
+            }
+            return Err(ReadRefusal::NoReadLeaf(e.to_string()));
+        }
     };
     Ok(Reach {
         room,

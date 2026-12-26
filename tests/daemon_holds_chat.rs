@@ -153,3 +153,46 @@ fn a_daemon_holds_the_chat_and_runs_the_room_turns_until_it_stops() {
         "the room turns' lock was let go"
     );
 }
+
+/// A daemon that holds the chat and then cannot bind its memory socket (here, a socket path too long for the
+/// platform) stops its rooms and turns and lets the chat go before it exits with the error: nothing of the chat's work
+/// outlives it.
+#[test]
+fn a_daemon_that_cannot_bind_its_memory_socket_exits_and_lets_the_chat_go() {
+    let dir = tempfile::tempdir().unwrap();
+    // A socket path is limited to about 104 bytes on macOS and 108 on Linux; this folder alone is longer.
+    let deep = dir.path().join("a".repeat(120));
+    std::fs::create_dir_all(&deep).unwrap();
+    let config = paired_config(&deep);
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_vta-agent-memory"))
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "daemon",
+            "--provider",
+            "claude",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let Some(status) = exited_within(&mut daemon, Duration::from_secs(20)) else {
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        panic!("the daemon stayed up after its memory socket could not be bound");
+    };
+    assert!(!status.success());
+    let err = std::io::read_to_string(daemon.stderr.take().unwrap()).unwrap();
+    assert!(err.contains("could not be bound"), "{err}");
+    assert!(
+        current(&path_beside(&config)).is_none(),
+        "the chat was let go"
+    );
+    assert!(
+        SessionLock::try_acquire(&config, SessionLock::TURNS)
+            .unwrap()
+            .is_some(),
+        "the room turns' lock was let go"
+    );
+}

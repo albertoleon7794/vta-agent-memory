@@ -1285,7 +1285,7 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
             Ok(vta_agent_memory::connect::holder::Claim::Held(lock)) => Some(lock),
             Ok(vta_agent_memory::connect::holder::Claim::Taken(holder)) => {
                 let line = holder.map_or_else(
-                    || "another serve already holds this agent's chat; this one will not run chat. Memory tools still work here.".to_string(),
+                    || "another serve or daemon already holds this agent's chat; this one will not run chat. Memory tools still work here.".to_string(),
                     |h| h.message(),
                 );
                 eprintln!("vta-agent-memory: {line}");
@@ -1577,6 +1577,10 @@ async fn daemon(
             "this agent is not paired with a Keyring yet: run `vta-agent-memory pair` first"
         );
     };
+    #[cfg(not(unix))]
+    if memory {
+        anyhow::bail!("the turn's memory tools need a unix socket; this platform has none");
+    }
     // One process at a time holds the agent's chat. The daemon has no standby: it says who holds it and stops.
     let lock = match vta_agent_memory::connect::holder::claim(
         &vta_agent_memory::connect::holder::path_beside(config_path),
@@ -1626,7 +1630,16 @@ async fn daemon(
     let mut turn_env = Vec::new();
     #[cfg(unix)]
     if memory {
-        let listener = vta_agent_memory::turn_memory::bind(config_path)?;
+        // Bound after the chat is held, never before: binding replaces a socket file already there, which would take
+        // a running daemon's away. A failure here stops the chat's work before the error is returned.
+        let listener = match vta_agent_memory::turn_memory::bind(config_path) {
+            Ok(listener) => listener,
+            Err(e) => {
+                stop_chat(chat, &rooms_stop, &turns_stop).await;
+                lazy.shutdown().await;
+                return Err(e);
+            }
+        };
         // The daemon is paired (checked above): the turn's memory server is a paired agent's, as in `serve`. Why that
         // is safe for a turn is said on `turn_memory::daemon_side`.
         memory_socket = Some(tokio::spawn(
@@ -1642,10 +1655,6 @@ async fn daemon(
             vta_agent_memory::turn_memory::TURN_ROLE.to_string(),
         ));
     }
-    #[cfg(not(unix))]
-    if memory {
-        anyhow::bail!("the turn's memory tools need a unix socket; this platform has none");
-    }
     let paths = vta_agent_memory::connect::inbox::Paths::beside(config_path);
     let prompts = input == vta_agent_memory::daemon::TurnInput::Prompt;
     let host = Arc::new(
@@ -1656,6 +1665,8 @@ async fn daemon(
     let recall = vta_agent_memory::daemon::RecallRead::default();
     let stop = shutdown_signal();
     tokio::pin!(stop);
+    // Every way out of the loop goes through the teardown below, so the chat's work never outlives the daemon's error.
+    let mut failed = None;
     loop {
         let refused = outbox.lock().ok().and_then(|mut o| o.take_unreported());
         if let Some(refusal) = refused {
@@ -1684,7 +1695,13 @@ async fn daemon(
         }
         let pass = {
             let (paths, host) = (paths.clone(), host.clone());
-            tokio::task::spawn_blocking(move || deliver_pending(&paths, &*host)).await?
+            match tokio::task::spawn_blocking(move || deliver_pending(&paths, &*host)).await {
+                Ok(pass) => pass,
+                Err(e) => {
+                    failed = Some(anyhow::Error::from(e));
+                    break;
+                }
+            }
         };
         if let Err(e) = pass {
             tracing::warn!(error = %e, "the inbox could not be read; it is tried again");
@@ -1705,7 +1722,7 @@ async fn daemon(
     }
     stop_chat(chat, &rooms_stop, &turns_stop).await;
     lazy.shutdown().await;
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 /// The memory a daemon's prompt turn starts with: what `recall --format json` gives a Claude Code session's

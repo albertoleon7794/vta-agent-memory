@@ -91,8 +91,8 @@ plugin you chose to run. An organisation can approve the plugin instead (the `al
 
 Installed at user scope, every Claude Code session on the machine starts its own `serve` as the same agent. Only one
 can own the agent's chat, so the first holds it and every later one goes to standby: its memory tools work, but it
-starts no chat and prints `another serve already holds this agent's chat (started <time>, pid N); this one will not
-run chat.` `vta-agent-memory status` shows the holder as `chatHeldBy`. A holder that dies releases the chat at once;
+starts no chat and prints `another serve or daemon already holds this agent's chat (started <time>, pid N); this one
+will not run chat.` `vta-agent-memory status` shows the holder as `chatHeldBy`. A holder that dies releases the chat at once;
 a standby `serve` asks again every 10 seconds and takes it over, starting the chat, rooms and headless turns, and a
 `serve` started later takes it too. In a standby, `reply`, `inbox` and `suggest_note` say that another session holds
 the chat; once it takes the chat over they work in that same session, with no restart. A standby declares no channel,
@@ -456,8 +456,9 @@ sign-in, whatever `--provider` it runs; see "Room mentions are answered in the b
 command. It does not start while a `serve` holds the agent's chat, and says which process does; a `serve` started
 beside it waits. To keep it running across logouts and reboots, run
 it under a service manager, for example a systemd user unit with
-`ExecStart=/path/to/vta-agent-memory daemon -- /path/to/turn-command` and `Restart=on-failure` (with
-`loginctl enable-linger`). To pair a headless host, run `pair --notice-file FILE` there and read the link from FILE;
+`ExecStart=/path/to/vta-agent-memory daemon -- /path/to/turn-command`, `Restart=on-failure` and `RestartSec=30` (with
+`loginctl enable-linger`). A daemon started while a `serve` holds the agent's chat exits; the 30-second pause keeps
+systemd trying until the chat is free, instead of giving up after five quick starts. To pair a headless host, run `pair --notice-file FILE` there and read the link from FILE;
 the approval stays on your phone.
 
 `daemon --provider NAME` runs a model CLI in print mode as the turn command, in place of one you write (agent connect

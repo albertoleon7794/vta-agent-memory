@@ -22,7 +22,7 @@ fn a_second_serve_is_told_who_holds_the_chat_in_plain_words() {
     assert_eq!(holder.started_at, at(9));
     let line = holder.message();
     assert!(
-        line.starts_with("another serve already holds this agent's chat (started 2026-12-01 09:00:00 UTC, pid 4242)"),
+        line.starts_with("another serve or daemon already holds this agent's chat (started 2026-12-01 09:00:00 UTC, pid 4242)"),
         "{line}"
     );
     assert!(line.contains("this one will not run chat"), "{line}");

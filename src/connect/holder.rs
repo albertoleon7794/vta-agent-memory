@@ -36,11 +36,12 @@ pub struct Holder {
 }
 
 impl Holder {
-    /// The plain refusal a second `serve` gives.
+    /// The plain refusal a second `serve` gives. The holder may be a `serve` or a `daemon`: the note does not say which.
     pub fn message(&self) -> String {
         format!(
-            "another serve already holds this agent's chat (started {}, pid {}); this one will not run chat. Memory \
-             tools still work here. To avoid this, install the plugin at project scope in one folder (see the README).",
+            "another serve or daemon already holds this agent's chat (started {}, pid {}); this one will not run chat. \
+             Memory tools still work here. If the other one is a Claude Code session, install the plugin at project \
+             scope in one folder (see the README); if it is the agent's daemon, run the agent one way or the other.",
             self.started_at.format("%Y-%m-%d %H:%M:%S UTC"),
             self.pid
         )

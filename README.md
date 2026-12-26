@@ -387,7 +387,7 @@ vta-agent-memory daemon [--turn-timeout S] -- <turn command> [args]   # headless
 vta-agent-memory daemon --provider NAME [--model M]   # headless, with a model CLI as the turn: claude, codex, ollama, llm
 vta-agent-memory pair [--force | --name NAME]  # with a pairing already working for this VTA, stops unless --force (replace it; the old entry is removed on the VTA once the new one is confirmed) or a new --name (a second agent)
 vta-agent-memory pair --notice-file FILE     # also write the pairing link and its outcome to FILE (owner-only), for a headless host
-vta-agent-memory room-session [--print] [--share-login | --no-share-login] [-- <claude args>]   # the room-only session, by hand (optional: serve answers rooms in the background)
+vta-agent-memory room-session [--print] [--share-login | --no-share-login] [-- <claude args>]   # the room-only session, by hand (optional: serve or daemon answers rooms in the background)
 vta-agent-memory recall [--query Q] [--type T] [--limit N] [--full] [--format text|json]
 vta-agent-memory list [--type T]
 vta-agent-memory forget <key>
@@ -408,7 +408,7 @@ folder, so your CLAUDE.md, plugins, hooks and history stay out. The token is nev
 part of it in the room session's own configuration folder, separate from yours.
 
 **Room mentions are answered in the background.** While a paired agent has rooms, its `serve` (the plugin, started
-with your Claude Code session) answers each new room mention with one headless turn: `claude -p` with the room
+with your Claude Code session), or its `daemon`, answers each new room mention with one headless turn: `claude -p` with the room
 session's isolation (the room server alone and without its channel, no built-in tool, only `room_inbox` and
 `room_reply` allowed, the hook gate, its own configuration folder and a cleared environment). One turn runs at a time
 and is stopped after three minutes. So you need no second terminal; `room-session` stays available, and while it runs
@@ -416,7 +416,7 @@ no turn is started. A turn signs in with the room session folder's own login (ru
 with your own credential once you chose `--share-login`, which is remembered (it holds no credential) until
 `--no-share-login`. Turns are billed to that account. A turn that does not answer (not signed in, say) is tried again
 after five minutes, and the log says why once. **At most 12 turns start in any hour**, counted across restarts
-(`room-session/turn-starts.json`); set `VTA_AGENT_MEMORY_ROOM_TURNS_PER_HOUR` in the shell Claude Code starts from to
+(`room-session/turn-starts.json`); set `VTA_AGENT_MEMORY_ROOM_TURNS_PER_HOUR` in the shell Claude Code (or the daemon) starts from to
 change it. Past the cap, mentions wait in the room inbox, are answered once the oldest turn of the hour ages out, and
 the log says so once. A room session started by hand waits for a turn already running to end, and a turn running when
 one starts is ended. An ended turn loses no mention: in a turn a room line passes only once its reply is queued (and
@@ -450,7 +450,11 @@ its answer on stdout. A non-empty answer to your own chat message goes back to y
 would send it. The daemon contains no model SDK and reads no sign-in; the turn command brings its own. Each message
 is handed on at most once: a turn that fails, or runs past `--turn-timeout` (300 s by default), is logged and not
 run again. A turn command cannot have its tools denied, so another room member's mention is never handed to it, even
-with "Answers other people" on. Rooms are not read by the daemon. To keep it running across logouts and reboots, run
+with "Answers other people" on. The daemon holds the agent's chat as `serve` does: it reads the agent's rooms and
+answers your mentions there with the same headless room turns (`claude -p` with the room session's isolation and
+sign-in, whatever `--provider` it runs; see "Room mentions are answered in the background" above), never with the turn
+command. It does not start while a `serve` holds the agent's chat, and says which process does; a `serve` started
+beside it waits. To keep it running across logouts and reboots, run
 it under a service manager, for example a systemd user unit with
 `ExecStart=/path/to/vta-agent-memory daemon -- /path/to/turn-command` and `Restart=on-failure` (with
 `loginctl enable-linger`). To pair a headless host, run `pair --notice-file FILE` there and read the link from FILE;

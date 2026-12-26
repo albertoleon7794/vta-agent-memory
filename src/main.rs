@@ -84,8 +84,9 @@ enum Command {
     /// `serve` does, and hand each message from your Keyring to a turn command, one model turn per message. The
     /// command reads the event as one JSON line on stdin and writes its answer on stdout, which goes back to your
     /// Keyring. `--provider` runs a model CLI (claude, codex, ollama, llm) as the turn command instead, with the
-    /// message as a plain prompt. Do not run `serve` for the same agent at the same time: the mediator allows one
-    /// session per agent.
+    /// message as a plain prompt. It also reads the agent's rooms and answers mentions there as `serve` does, with
+    /// headless room turns. It holds the agent's chat: it does not start while a `serve` holds it, and a `serve` started
+    /// beside it waits.
     Daemon {
         /// How long one turn may run, in seconds, before it is stopped.
         #[arg(long, default_value_t = vta_agent_memory::daemon::DEFAULT_TURN_TIMEOUT.as_secs())]
@@ -108,7 +109,8 @@ enum Command {
 
     /// Start the room-only session (plan D56): Claude Code with only the room server, in room mode, so the room
     /// replies never see the owner's memories. Arguments after `--` go to Claude Code as they are. Optional: `serve`
-    /// answers room mentions in the background with the same isolation, and starts none while this session runs.
+    /// (or `daemon`) answers room mentions in the background with the same isolation, and starts none while this
+    /// session runs.
     ///
     /// It signs in on its own: it has a Claude Code configuration folder of its own, so its first run asks you to log
     /// in, and a sign-in held in your environment (an ANTHROPIC_* key or an OAuth token variable) is not passed to it,
@@ -1435,25 +1437,34 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
         let _ = takeover.await;
     }
     let tasks = chat.lock().unwrap().take();
-    if let Some(ChatTasks {
+    if let Some(tasks) = tasks {
+        stop_chat(tasks, &rooms_stop, &turns_stop).await;
+    }
+    lazy.shutdown().await;
+    served
+}
+
+/// Stop the chat's background work ([`start_chat`]) before the store's session is closed, then let the chat go.
+async fn stop_chat(
+    tasks: ChatTasks,
+    rooms_stop: &std::sync::atomic::AtomicBool,
+    turns_stop: &std::sync::atomic::AtomicBool,
+) {
+    let ChatTasks {
         owner,
         rooms,
         turns,
         _lock,
-    }) = tasks
-    {
-        // The owner first: it uses the client `lazy` is about to close. Aborted only at an await, never between a seen
-        // id's claim and its inbox line, which run without one.
-        owner.abort();
-        let _ = owner.await;
-        rooms_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        turns_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = turns.await;
-        // It looks at the flag at least once a second between passes.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rooms).await;
-    }
-    lazy.shutdown().await;
-    served
+    } = tasks;
+    // The owner first: it uses the client `lazy` is about to close. Aborted only at an await, never between a seen
+    // id's claim and its inbox line, which run without one.
+    owner.abort();
+    let _ = owner.await;
+    rooms_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    turns_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = turns.await;
+    // It looks at the flag at least once a second between passes.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rooms).await;
 }
 
 /// What a `serve` that holds the agent's chat runs in the background, and the lock that keeps it the only one.
@@ -1465,7 +1476,7 @@ struct ChatTasks {
 }
 
 /// Start the chat's background work: the rooms, the headless room turns and the owner's mediator session. Called by
-/// the `serve` that holds the chat, at start, or by a standby one that has taken it over.
+/// the `serve` that holds the chat, at start, or by a standby one that has taken it over, and by `daemon`.
 #[allow(clippy::too_many_arguments)]
 fn start_chat(
     lazy: &Arc<vta_agent_memory::lazy::LazyStore>,
@@ -1496,8 +1507,9 @@ fn start_chat(
             ));
         })
     };
-    // Headless room turns (Alberto, 2026-12-05): this `serve` answers room mentions in the background, one `claude -p`
-    // turn at a time, while no interactive room session runs. Each turn has the room session's isolation (D56).
+    // Headless room turns (Alberto, 2026-12-05): this `serve` (or `daemon`) answers room mentions in the background,
+    // one `claude -p` turn at a time, while no interactive room session runs. Each turn has the room session's
+    // isolation (D56).
     let turns = {
         let config_path = config_path.to_path_buf();
         let stop = turns_stop.clone();
@@ -1549,7 +1561,9 @@ fn start_chat(
 
 /// `daemon` (plan §3.12, step 7.19): the owner's mediator session as `serve` runs it, with a turn command as the host
 /// in place of an MCP client ([`vta_agent_memory::daemon`]). Runs until SIGINT or SIGTERM; a stop waits for the turn
-/// under way, which `--turn-timeout` bounds. Rooms are not read here: the room-only session runs beside `serve`.
+/// under way, which `--turn-timeout` bounds. It holds the agent's chat as `serve` does, so it also reads the agent's
+/// rooms and answers mentions there with headless room turns, each with the room session's isolation, never with the
+/// turn command.
 async fn daemon(
     config_path: &std::path::Path,
     turn: vta_agent_memory::daemon::TurnCommand,
@@ -1558,35 +1572,54 @@ async fn daemon(
     host_claim: Option<vta_agent_memory::connect::host::HostClaim>,
 ) -> anyhow::Result<()> {
     use vta_agent_memory::daemon::{CommandHost, WATCH_EVERY, deliver_pending};
-    if paired_session(config_path).is_none() {
+    let Some(session_key) = paired_session(config_path) else {
         anyhow::bail!(
             "this agent is not paired with a Keyring yet: run `vta-agent-memory pair` first"
         );
-    }
+    };
+    // One process at a time holds the agent's chat. The daemon has no standby: it says who holds it and stops.
+    let lock = match vta_agent_memory::connect::holder::claim(
+        &vta_agent_memory::connect::holder::path_beside(config_path),
+        std::process::id(),
+        chrono::Utc::now(),
+    )
+    .map_err(|e| {
+        anyhow::anyhow!("could not check whether another process holds this agent's chat: {e}")
+    })? {
+        vta_agent_memory::connect::holder::Claim::Held(lock) => lock,
+        vta_agent_memory::connect::holder::Claim::Taken(holder) => {
+            let line = holder.map_or_else(
+                || "another process already holds this agent's chat. The daemon runs only while it holds the chat: end that one, then start the daemon again.".to_string(),
+                |h| h.daemon_message(),
+            );
+            anyhow::bail!("{line}");
+        }
+    };
     tracing::info!(
         config = %config_path.display(),
         command = %turn.program.display(),
         "running headless: each message from Keyring is one turn of the turn command"
     );
     let lazy = Arc::new(vta_agent_memory::lazy::LazyStore::new(config_path));
-    // The headless daemon owns the agent's chat (paired, checked above): keep what was queued while it was away.
-    lazy.keep_inbox();
     let outbox = Arc::new(std::sync::Mutex::new(
         vta_agent_memory::connect::mediator::Outbox::new(),
     ));
     let host_cell = vta_agent_memory::connect::host::HostClaimCell::default();
     host_cell.set(host_claim);
-    let owner = {
-        let host_claim = host_cell;
-        let lazy = lazy.clone();
-        let config_path = config_path.to_path_buf();
-        let outbox = outbox.clone();
-        tokio::spawn(async move {
-            if let Err(e) = run_connect_owner(&lazy, &config_path, outbox, host_claim).await {
-                tracing::warn!(error = %e, "the agent's mediator session stopped");
-            }
-        })
-    };
+    // The chat's background work, as the `serve` that holds the chat runs it: the owner's mediator session (which keeps
+    // what was queued while the daemon was away), the rooms, and the headless room turns.
+    let rooms_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let turns_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let chat = start_chat(
+        &lazy,
+        config_path,
+        session_key,
+        &outbox,
+        &host_cell,
+        &rooms_stop,
+        &turns_stop,
+        lock,
+    );
 
     // The memory tools for the turn, served here over the one session's store, bound before any turn can start.
     let mut memory_socket = None;
@@ -1669,8 +1702,7 @@ async fn daemon(
     if let Some(socket) = memory_socket {
         socket.abort();
     }
-    owner.abort();
-    let _ = owner.await;
+    stop_chat(chat, &rooms_stop, &turns_stop).await;
     lazy.shutdown().await;
     Ok(())
 }

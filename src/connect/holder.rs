@@ -45,6 +45,16 @@ impl Holder {
             self.pid
         )
     }
+
+    /// The plain refusal `daemon` gives: it has no standby, so it stops.
+    pub fn daemon_message(&self) -> String {
+        format!(
+            "another process already holds this agent's chat (started {}, pid {}): a `serve` in a Claude Code session, \
+             or another daemon. The daemon runs only while it holds the chat: end that one, then start the daemon again.",
+            self.started_at.format("%Y-%m-%d %H:%M:%S UTC"),
+            self.pid
+        )
+    }
 }
 
 /// The held lock: dropping it (or the process ending) hands the agent's chat to the next `serve`.

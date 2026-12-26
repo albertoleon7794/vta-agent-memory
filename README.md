@@ -93,9 +93,10 @@ Installed at user scope, every Claude Code session on the machine starts its own
 can own the agent's chat, so the first holds it and every later one goes to standby: its memory tools work, but it
 starts no chat and prints `another serve already holds this agent's chat (started <time>, pid N); this one will not
 run chat.` `vta-agent-memory status` shows the holder as `chatHeldBy`. A holder that dies releases the chat at once;
-a standby `serve` asks again every 10 seconds and takes it over, starting the chat, rooms and headless turns (its
-model keeps the tool list it started with, so restart that session to get `reply` and `inbox` back), and a `serve`
-started later takes it too.
+a standby `serve` asks again every 10 seconds and takes it over, starting the chat, rooms and headless turns, and a
+`serve` started later takes it too. In a standby, `reply`, `inbox` and `suggest_note` say that another session holds
+the chat; once it takes the chat over they work in that same session, with no restart. A standby declares no channel,
+so after a takeover its session reads the chat with `inbox` (ask it to check its Keyring inbox).
 
 To have chat in exactly the session you want, install the plugin at project scope in one folder instead of user scope:
 

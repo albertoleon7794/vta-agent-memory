@@ -410,6 +410,41 @@ where
     host.set_recalled(recalled);
 }
 
+/// The daemon's memory read for [`refresh_recalled`]: at most one runs at a time.
+///
+/// The read runs as a task of its own, so running out of time stops the wait and not the read (it may be the one
+/// connecting the daemon's only session). A pass that wants the memory while an earlier pass's read is still running
+/// waits on that same read, for its own `within`, rather than starting a second one: with a slow VTA, reads would
+/// otherwise pile up, one more each pass. Waiting on it keeps [`refresh_recalled`]'s contract: what a turn starts from
+/// is a read that has not yet been handed to any turn, or nothing. A read that finished while no pass was waiting is
+/// dropped unread and a fresh one started, so a turn never starts from an answer left over from an earlier pass.
+#[derive(Clone, Default)]
+pub struct RecallRead {
+    in_flight: std::sync::Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<Option<String>>>>>,
+}
+
+impl RecallRead {
+    /// The memory the read answers: the read already running if there is one, else a new one from `start`. Dropped
+    /// before the read answers (the pass's time ran out), it leaves the read running for the next pass to wait on.
+    pub fn read<F, Fut>(&self, start: F) -> impl std::future::Future<Output = Option<String>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<String>> + Send + 'static,
+    {
+        let in_flight = self.in_flight.clone();
+        async move {
+            let mut slot = in_flight.lock_owned().await;
+            if slot.as_ref().is_some_and(|read| read.is_finished()) {
+                *slot = None;
+            }
+            let read = slot.get_or_insert_with(|| tokio::spawn(start()));
+            let recalled = read.await.unwrap_or_default();
+            *slot = None;
+            recalled
+        }
+    }
+}
+
 /// What one pass over the inbox did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Pass {
@@ -669,5 +704,98 @@ mod tests {
             agent_did: "did:key:z6MkA".into(),
         };
         assert_eq!(a.to_json()["state"], "approved");
+    }
+
+    /// [`RecallRead`]: one memory read at a time, and never an answer left over from an earlier pass.
+    mod recall_read {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::time::Duration;
+
+        use tokio::sync::Notify;
+
+        use crate::daemon::RecallRead;
+
+        type Read = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
+
+        /// A read that counts its starts and answers `answer`, once `go` is notified when there is a `go`.
+        fn read(
+            started: &Arc<AtomicUsize>,
+            go: Option<&Arc<Notify>>,
+            answer: &'static str,
+        ) -> impl FnOnce() -> Read {
+            let (started, go) = (started.clone(), go.cloned());
+            move || {
+                started.fetch_add(1, SeqCst);
+                Box::pin(async move {
+                    if let Some(go) = go {
+                        go.notified().await;
+                    }
+                    Some(answer.to_string())
+                })
+            }
+        }
+
+        #[tokio::test]
+        async fn a_recall_read_still_running_is_waited_on_and_not_started_again() {
+            let recall = RecallRead::default();
+            let started = Arc::new(AtomicUsize::new(0));
+            let go = Arc::new(Notify::new());
+            // Pass one runs out of time; its read goes on.
+            let first = tokio::time::timeout(
+                Duration::from_millis(50),
+                recall.read(read(&started, Some(&go), "first")),
+            )
+            .await;
+            assert!(first.is_err(), "the held read does not answer in time");
+            assert_eq!(started.load(SeqCst), 1);
+            // Pass two wants the memory while that read is still running: it waits on that read and starts none.
+            let second = recall.read(read(&started, Some(&go), "second"));
+            go.notify_one();
+            // The outer limit only turns a wait with no end into a failure rather than a hang.
+            let second = tokio::time::timeout(Duration::from_secs(5), second)
+                .await
+                .expect("the running read answers pass two");
+            assert_eq!(started.load(SeqCst), 1, "one read at a time");
+            assert_eq!(second.as_deref(), Some("first"));
+        }
+
+        #[tokio::test]
+        async fn once_a_recall_read_finishes_the_next_pass_starts_a_fresh_one() {
+            let recall = RecallRead::default();
+            let started = Arc::new(AtomicUsize::new(0));
+            // A read that answers in time is released: the next pass reads again.
+            let one = recall.read(read(&started, None, "one")).await;
+            assert_eq!(one.as_deref(), Some("one"));
+            let two = tokio::time::timeout(
+                Duration::from_secs(5),
+                recall.read(read(&started, None, "two")),
+            )
+            .await
+            .expect("a finished read does not hold the next one up");
+            assert_eq!(two.as_deref(), Some("two"));
+            assert_eq!(started.load(SeqCst), 2);
+            // A read that ran out of time and then finished with no pass waiting: its answer is dropped unread and
+            // the next pass reads afresh.
+            let go = Arc::new(Notify::new());
+            let late = tokio::time::timeout(
+                Duration::from_millis(50),
+                recall.read(read(&started, Some(&go), "late")),
+            )
+            .await;
+            assert!(late.is_err(), "the held read does not answer in time");
+            go.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let fresh = tokio::time::timeout(
+                Duration::from_secs(5),
+                recall.read(read(&started, None, "fresh")),
+            )
+            .await
+            .expect("a finished read does not hold the next one up");
+            assert_eq!(fresh.as_deref(), Some("fresh"));
+            assert_eq!(started.load(SeqCst), 4);
+        }
     }
 }

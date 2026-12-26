@@ -1653,6 +1653,7 @@ async fn daemon(
             .with_env(turn_env)
             .with_memory_tools(memory),
     );
+    let recall = vta_agent_memory::daemon::RecallRead::default();
     let stop = shutdown_signal();
     tokio::pin!(stop);
     loop {
@@ -1673,10 +1674,10 @@ async fn daemon(
                 || {
                     // A task of its own, so running out of time stops the wait and not the read. The read may be the
                     // one connecting the daemon's only session: dropped half way, that session would be left open with
-                    // no one holding it.
+                    // no one holding it. `recall` runs one at a time: a pass whose earlier read is still running waits
+                    // on that read rather than starting another.
                     let lazy = lazy.clone();
-                    let read = tokio::spawn(async move { daemon_recall(&lazy).await });
-                    async move { read.await.unwrap_or_default() }
+                    recall.read(move || async move { daemon_recall(&lazy).await })
                 },
             )
             .await;

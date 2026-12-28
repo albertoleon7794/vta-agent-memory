@@ -3036,7 +3036,14 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
     for (context, live) in &found {
         println!("  memory      {context} ({live} on its first page)");
     }
-    if let Some(old) = previous.filter(|p| p.identity.session_key != cfg.identity.session_key) {
+    // An identity this pairing replaces is retired below, which says what became of it; any other earlier one is
+    // named here.
+    if let Some(old) = previous.filter(|p| {
+        p.identity.session_key != cfg.identity.session_key
+            && replaced
+                .as_ref()
+                .is_none_or(|r| r.old_key != p.identity.session_key)
+    }) {
         println!(
             "\nThis machine used to sign in to its memories under the session `{}`. That identity keeps its access \
              until you remove it on your phone.",
@@ -3234,7 +3241,14 @@ async fn pair_v1(c: PairCommand) -> anyhow::Result<()> {
     for (context, live) in &found {
         println!("  memory      {context} ({live} on its first page)");
     }
-    if let Some(old) = previous.filter(|p| p.identity.session_key != cfg.identity.session_key) {
+    // An identity this pairing replaces is retired below, which says what became of it; any other earlier one is
+    // named here.
+    if let Some(old) = previous.filter(|p| {
+        p.identity.session_key != cfg.identity.session_key
+            && replaced
+                .as_ref()
+                .is_none_or(|r| r.old_key != p.identity.session_key)
+    }) {
         println!(
             "\nThis machine used to sign in to its memories under the session `{}`. That identity keeps its access \
              until you remove it on your phone.",

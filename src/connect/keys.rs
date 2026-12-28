@@ -72,6 +72,15 @@ pub fn check_agent_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuses a VTA DID that could make one agent's slot look like another's, or like one pairing in a slot: the slot
+/// takes the DID as it is, and `#` and `@` are its separators ([`check_agent_name`]).
+pub fn check_vta_did(vta_did: &str) -> anyhow::Result<()> {
+    if vta_did.contains(['#', '@']) {
+        anyhow::bail!("a VTA DID for a pairing cannot contain `#` or `@`: {vta_did:?}");
+    }
+    Ok(())
+}
+
 /// What the agent asks for in the pairing link: the phone shows it on Approve as a starting choice the owner can
 /// change. Names only, never a key or a grant: what is granted is the owner's choice, written by the phone.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

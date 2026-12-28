@@ -441,6 +441,7 @@ impl OpenStarted {
     ) -> anyhow::Result<(PendingPairing, Option<Replaced>)> {
         let name = agent_name.unwrap_or_default();
         super::keys::check_agent_name(name)?;
+        super::keys::check_vta_did(vta_did)?;
         let slot = super::keys::session_key_for_agent(vta_did, name);
         let replaced = claim_slot(
             config_path,
@@ -498,6 +499,7 @@ pub fn begin_in(
     refuse_if_under_way(&pending_path, args.force, now)?;
     let name = args.agent_name.as_deref().unwrap_or_default();
     super::keys::check_agent_name(name)?;
+    super::keys::check_vta_did(&args.vta_did)?;
     let slot = super::keys::session_key_for_agent(&args.vta_did, name);
     // Before anything is written: a finished pairing in this slot is kept unless the person says to replace it.
     let replaced = claim_slot(

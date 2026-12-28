@@ -795,3 +795,23 @@ fn a_config_that_cannot_be_read_refuses_a_plain_pair() {
     std::fs::remove_file(dir.path().join("config.json")).unwrap();
     assert!(begin_mem(&mem, args(dir.path()), dir.path()).is_ok());
 }
+
+#[test]
+fn a_vta_did_cannot_borrow_another_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    for vta in [format!("{VTA}#other"), format!("{VTA}@link")] {
+        let a = PairArgs {
+            vta_did: vta.clone(),
+            ..args(dir.path())
+        };
+        let mem = Mem::default();
+        let err = begin_mem(&mem, a, dir.path())
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains("cannot contain"), "{vta}: {err}");
+        assert!(mem.0.lock().unwrap().is_empty(), "no key was written");
+    }
+    // Control: the plain DID starts.
+    assert!(begin_mem(&Mem::default(), args(dir.path()), dir.path()).is_ok());
+}

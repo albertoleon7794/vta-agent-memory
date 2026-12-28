@@ -2787,8 +2787,10 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
         match given.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
             Some(d) => {
                 anyhow::ensure!(
-                    d.starts_with("did:") && !d.chars().any(char::is_whitespace),
-                    "`{d}` is not a DID, so nothing was started. Check --{what}."
+                    d.starts_with("did:")
+                        && !d.chars().any(char::is_whitespace)
+                        && !d.contains(['#', '@']),
+                    "`{d}` is not a DID this pairing can use, so nothing was started. Check --{what}."
                 );
                 Ok(Some(d.to_string()))
             }

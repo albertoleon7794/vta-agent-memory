@@ -199,8 +199,14 @@ pub async fn serve_socket(
 ) {
     use rmcp::ServiceExt;
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                // A lasting error (out of file descriptors) would otherwise spin a core: wait a moment first.
+                tracing::warn!(error = %e, "the turn memory socket could not accept a connection");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
         };
         let mcp = memory_server(lazy.clone(), side.clone());
         tokio::spawn(async move {

@@ -309,8 +309,25 @@ impl Config {
     pub async fn connect_without_mailbox(
         &self,
     ) -> Result<vta_sdk::client::VtaClient, vta_sdk::error::VtaError> {
+        self.connect_without_mailbox_with(|attempt| async move { attempt.connect().await })
+            .await
+    }
+
+    /// [`connect_without_mailbox`](Self::connect_without_mailbox) with the connect itself supplied, so a test can see
+    /// which attempts it makes without a VTA. It makes one attempt, [`mailbox_free_connect`](Self::mailbox_free_connect),
+    /// and no other, whatever that returns.
+    pub async fn connect_without_mailbox_with<F, Fut>(
+        &self,
+        mut connect: F,
+    ) -> Result<vta_sdk::client::VtaClient, vta_sdk::error::VtaError>
+    where
+        F: FnMut(vta_sdk::agent_connect::AgentConnect) -> Fut,
+        Fut: std::future::Future<
+                Output = Result<vta_sdk::client::VtaClient, vta_sdk::error::VtaError>,
+            >,
+    {
         let paired = self.is_paired();
-        self.mailbox_free_connect().connect().await.map_err(|e| {
+        connect(self.mailbox_free_connect()).await.map_err(|e| {
             if paired {
                 vta_sdk::error::VtaError::UnsupportedTransport(format!(
                     "outside the process that holds this paired agent's chat, memory is reached over the VTA's REST \
@@ -532,6 +549,51 @@ mod tests {
             keeping.mode().unwrap(),
             cfg.to_agent_connect().mode().unwrap()
         );
+    }
+
+    /// A paired agent whose VTA cannot be reached over REST gets an error that says where memory works, after one
+    /// attempt: never a second one over the mediator, which would take the chat's socket and the owner's mail.
+    #[tokio::test]
+    async fn a_paired_agent_with_no_rest_gets_an_error_and_no_mediator_session() {
+        use vta_sdk::session::TransportChoice;
+        let no_rest = || async {
+            Err::<vta_sdk::client::VtaClient, _>(vta_sdk::error::VtaError::Validation(
+                "no REST endpoint".into(),
+            ))
+        };
+        let mut paired = agent_config();
+        paired.identity.session_key = "connect:did:webvh:vta.example@link".into();
+        let mut attempts = Vec::new();
+        let result = paired
+            .connect_without_mailbox_with(|attempt| {
+                attempts.push(attempt.transport);
+                no_rest()
+            })
+            .await;
+        let Err(e) = result else {
+            panic!("a VTA with no REST endpoint cannot be reached here")
+        };
+        assert_eq!(
+            attempts,
+            vec![TransportChoice::Rest],
+            "one attempt, over REST; a second would be a mediator session"
+        );
+        assert!(e.to_string().contains("holds the chat"), "{e}");
+
+        // Control: a memory agent that is not paired makes its one attempt as the SDK chooses, with its own error.
+        let plain = agent_config();
+        let mut attempts = Vec::new();
+        let result = plain
+            .connect_without_mailbox_with(|attempt| {
+                attempts.push(attempt.transport);
+                no_rest()
+            })
+            .await;
+        let Err(e) = result else {
+            panic!("the supplied connect failed")
+        };
+        assert_eq!(attempts, vec![plain.to_agent_connect().transport]);
+        assert!(!e.to_string().contains("holds the chat"), "{e}");
     }
 
     #[test]

@@ -221,20 +221,109 @@ impl Replaced {
 ///
 /// Read from the configuration, not from the slot: a pairing under way keeps its throwaway under a key of its own, so
 /// a leftover `pending-pairing.json` (even another agent's, long expired) neither hides a working pairing from this
-/// check nor makes one look finished.
+/// check nor makes one look finished. No configuration is no finished pairing; one that is there and cannot be read
+/// is an error, since it may name the working agent.
 pub fn finished_pairing_in(
     config_path: &Path,
     store: &SessionStore,
     slot: &str,
-) -> Option<(String, String)> {
-    let key = crate::config::Config::load(config_path)
-        .ok()?
-        .identity
-        .session_key;
+) -> anyhow::Result<Option<(String, String)>> {
+    let Some(cfg) = config_if_any(config_path)? else {
+        return Ok(None);
+    };
+    let key = cfg.identity.session_key;
     if !super::keys::is_in_slot(&key, slot) {
-        return None;
+        return Ok(None);
     }
-    store.loaded_session(&key).map(|s| (s.client_did, key))
+    Ok(store.loaded_session(&key).map(|s| (s.client_did, key)))
+}
+
+/// The configuration at `config_path`: `None` when there is none, an error when it is there and cannot be read.
+fn config_if_any(config_path: &Path) -> anyhow::Result<Option<Config>> {
+    if !config_path.exists() {
+        return Ok(None);
+    }
+    Config::load(config_path).map(Some).with_context(|| {
+        format!(
+            "{} is there but cannot be read, so nothing was started: it may name the agent that works now. Fix or \
+             move it, then run `pair` again.",
+            config_path.display()
+        )
+    })
+}
+
+/// Remove a pairing's key `session_key` from `store`, when it is a pairing's (`connect:`) and is not the key the
+/// configuration beside `config_path` signs in with. For a pairing given up before its configuration was written: a
+/// later start over it, or a step after the grant that failed. Returns whether it was removed. A configuration that
+/// is there and cannot be read removes nothing.
+pub fn drop_pairing_key(config_path: &Path, store: &SessionStore, session_key: &str) -> bool {
+    if !session_key.starts_with("connect:") {
+        return false;
+    }
+    match config_if_any(config_path) {
+        Ok(Some(cfg)) if cfg.identity.session_key == session_key => false,
+        Ok(_) => {
+            store.logout(session_key);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Held from the moment a pairing's key is in the session store until its configuration is written: dropped before
+/// [`Self::keep`], it removes that key ([`drop_pairing_key`]), so a step that fails on the way (the sign-in check,
+/// the granter check, registering, the probe, writing the configuration) leaves no key that no configuration names.
+pub struct PairingKeyGuard {
+    config_path: PathBuf,
+    session_key: String,
+    store: Option<SessionStore>,
+}
+
+impl PairingKeyGuard {
+    /// For `pending`'s key, in the session store its record names.
+    pub fn new(config_path: &Path, pending: &PendingPairing) -> Self {
+        let store = SessionStore::new(crate::enrol::SERVICE_NAME, pending.sessions_dir.clone());
+        Self::in_store(config_path, pending, store)
+    }
+
+    /// [`Self::new`] over `store` (a test passes an in-memory one).
+    pub fn in_store(config_path: &Path, pending: &PendingPairing, store: SessionStore) -> Self {
+        Self {
+            config_path: config_path.to_path_buf(),
+            session_key: pending.session_key.clone(),
+            store: Some(store),
+        }
+    }
+
+    /// The pairing finished and its configuration is written: its key stays.
+    pub fn keep(mut self) {
+        self.store = None;
+    }
+}
+
+impl Drop for PairingKeyGuard {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.take()
+            && drop_pairing_key(&self.config_path, &store, &self.session_key)
+        {
+            tracing::info!("the pairing did not finish, so its key is removed");
+        }
+    }
+}
+
+/// Before a new pairing's record replaces the one beside `config_path` (a lapsed one, or one started over with
+/// `--force`): remove that earlier pairing's key ([`drop_pairing_key`]), from the sessions folder its record names.
+fn drop_superseded_pending(config_path: &Path, open_store: impl Fn(&Path) -> SessionStore) {
+    let Ok(earlier) = PendingPairing::load(&PendingPairing::path_beside(config_path)) else {
+        return;
+    };
+    if drop_pairing_key(
+        config_path,
+        &open_store(&earlier.sessions_dir),
+        &earlier.session_key,
+    ) {
+        tracing::info!("the key of the pairing this one starts over is removed");
+    }
 }
 
 /// Refuses, writing nothing, when a finished pairing holds the slot and `force` is not given. With `force` the old
@@ -247,7 +336,7 @@ pub fn claim_slot(
     slot: &str,
     force: bool,
 ) -> anyhow::Result<Option<Replaced>> {
-    let Some((did, old_key)) = finished_pairing_in(config_path, store, slot) else {
+    let Some((did, old_key)) = finished_pairing_in(config_path, store, slot)? else {
         return Ok(None);
     };
     let note = pairing_note(sessions_dir, &old_key);
@@ -361,6 +450,9 @@ impl OpenStarted {
             &slot,
             force,
         )?;
+        drop_superseded_pending(config_path, |dir| {
+            SessionStore::new(crate::enrol::SERVICE_NAME, dir.to_path_buf())
+        });
         // This pairing's own key: the working agent's stays as it is until this one is confirmed.
         let session_key = super::keys::session_key_in_slot(&slot, &self.request_id);
         let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
@@ -421,6 +513,7 @@ pub fn begin_in(
     }
     let deadline = link_deadline(now, args.lifetime_secs)?;
     let link_id = new_request_id()?;
+    drop_superseded_pending(&args.config_path, &open_store);
 
     // This pairing's own key: the working agent's stays as it is until this one is confirmed.
     let session_key = super::keys::session_key_in_slot(&slot, &link_id);

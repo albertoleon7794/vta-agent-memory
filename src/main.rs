@@ -2920,6 +2920,8 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
         Some(&c.name),
         c.force,
     )?;
+    // Until the configuration is written, a step that fails removes this pairing's key.
+    let key_guard = pair::PairingKeyGuard::new(&c.config_path, &pending);
     println!("\nWaiting for your approval on the phone.");
 
     let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
@@ -2999,6 +3001,7 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
     let cfg =
         vta_agent_memory::connect::agent_enrol::agent_config(&pending, &granted, previous.as_ref());
     cfg.save(&c.config_path)?;
+    key_guard.keep();
     std::fs::remove_file(&pending_path).ok();
     if let Err(e) = vta_agent_memory::connect::pair::record_pairing(
         &pending.sessions_dir,
@@ -3098,6 +3101,8 @@ async fn pair_v1(c: PairCommand) -> anyhow::Result<()> {
     )?;
     let pending = started.pending;
     let replaced = started.replaced;
+    // Until the configuration is written, a step that fails removes this pairing's key.
+    let key_guard = pair::PairingKeyGuard::new(&c.config_path, &pending);
     println!("Scan this with Keyring on your phone, or open the link there:\n");
     println!("{}", pair::terminal_qr(&started.link, !c.light_terminal)?);
     println!("  {}\n", started.link);
@@ -3194,6 +3199,7 @@ async fn pair_v1(c: PairCommand) -> anyhow::Result<()> {
     let cfg =
         vta_agent_memory::connect::agent_enrol::agent_config(&pending, &granted, previous.as_ref());
     cfg.save(&c.config_path)?;
+    key_guard.keep();
     std::fs::remove_file(&pending_path).ok();
     if let Err(e) = vta_agent_memory::connect::pair::record_pairing(
         &pending.sessions_dir,

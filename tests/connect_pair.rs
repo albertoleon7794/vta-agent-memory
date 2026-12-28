@@ -682,3 +682,116 @@ fn an_old_pairing_without_a_record_prints_the_did_only() {
     std::fs::write(dir.path().join("pairing-notes.json"), "{\"x\":{}}").unwrap();
     assert!(vta_agent_memory::connect::pair::pairing_note(dir.path(), "x").is_none());
 }
+
+// --- a pairing that does not finish leaves no key -----------------------------------------------------------------
+
+/// A pairing's record in the default slot under `link`, beside the config in `dir`, its key in `mem`.
+fn earlier_pairing(
+    mem: &Mem,
+    dir: &std::path::Path,
+    link: &str,
+    link_exp: u64,
+    granted: bool,
+) -> PendingPairing {
+    let record = PendingPairing {
+        authenticated_at: granted.then_some(900),
+        ..PendingPairing::new(AGENT, VTA, link, link_exp, None, dir.join("sessions"))
+    }
+    .in_slot(&session_key_for_agent(VTA, ""));
+    mem_store(mem)
+        .store_direct(&record.session_key, AGENT, "z-earlier-private-key", VTA)
+        .unwrap();
+    record
+        .save(&PendingPairing::path_beside(&dir.join("config.json")))
+        .unwrap();
+    record
+}
+
+#[test]
+fn starting_over_a_pairing_that_did_not_finish_removes_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    let store = mem_store(&mem);
+    // A lapsed pairing that was never granted: a plain `pair` starts over it, and its key goes.
+    let lapsed = earlier_pairing(&mem, dir.path(), "lapsed-link", 1, false);
+    let started = begin_mem(&mem, args(dir.path()), dir.path()).unwrap();
+    assert!(!store.has_session(&lapsed.session_key));
+    assert!(store.has_session(&started.pending.session_key));
+
+    // One that was granted and then stopped before its configuration was written: refused without --force, its key
+    // kept meanwhile...
+    let granted = earlier_pairing(&mem, dir.path(), "granted-link", 1, true);
+    assert!(begin_mem(&mem, args(dir.path()), dir.path()).is_err());
+    assert!(store.has_session(&granted.session_key));
+    // ...and with --force the new pairing starts and the earlier key is removed.
+    let forced = PairArgs {
+        force: true,
+        ..args(dir.path())
+    };
+    let started = begin_mem(&mem, forced, dir.path()).unwrap();
+    assert!(!store.has_session(&granted.session_key));
+    assert!(store.has_session(&started.pending.session_key));
+}
+
+#[test]
+fn starting_over_never_removes_the_key_the_config_signs_in_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    let store = seed_finished_pairing(&mem, dir.path());
+    // A record left beside the config names the very key the config signs in with.
+    let left = earlier_pairing(&mem, dir.path(), "old-link", 1, true);
+    assert_eq!(left.session_key, old_key());
+    let forced = PairArgs {
+        force: true,
+        ..args(dir.path())
+    };
+    begin_mem(&mem, forced, dir.path()).unwrap();
+    let kept = store.loaded_session(&old_key()).unwrap();
+    assert_eq!(kept.private_key_multibase, "z-earlier-private-key");
+}
+
+#[test]
+fn a_pairing_that_stops_before_its_configuration_is_written_leaves_no_key() {
+    use vta_agent_memory::connect::pair::PairingKeyGuard;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let mem = Mem::default();
+    let store = mem_store(&mem);
+    let pending = earlier_pairing(&mem, dir.path(), "link-a", 2_000, true);
+    // A step after the grant failed: the guard goes out of scope unkept, and the key goes with it.
+    drop(PairingKeyGuard::in_store(
+        &config,
+        &pending,
+        mem_store(&mem),
+    ));
+    assert!(!store.has_session(&pending.session_key));
+    // Control: a pairing whose configuration was written keeps its key.
+    let pending = earlier_pairing(&mem, dir.path(), "link-b", 2_000, true);
+    PairingKeyGuard::in_store(&config, &pending, mem_store(&mem)).keep();
+    assert!(store.has_session(&pending.session_key));
+    // And an unkept guard never removes the key the config signs in with.
+    seed_finished_pairing(&mem, dir.path());
+    let current = earlier_pairing(&mem, dir.path(), "old-link", 2_000, true);
+    drop(PairingKeyGuard::in_store(
+        &config,
+        &current,
+        mem_store(&mem),
+    ));
+    assert!(store.has_session(&old_key()));
+}
+
+#[test]
+fn a_config_that_cannot_be_read_refuses_a_plain_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    std::fs::write(dir.path().join("config.json"), "{ not json").unwrap();
+    let err = begin_mem(&mem, args(dir.path()), dir.path())
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("cannot be read"), "{err}");
+    assert!(mem.0.lock().unwrap().is_empty(), "no key was written");
+    // Control: with no config at all, a plain pair starts.
+    std::fs::remove_file(dir.path().join("config.json")).unwrap();
+    assert!(begin_mem(&mem, args(dir.path()), dir.path()).is_ok());
+}

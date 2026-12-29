@@ -454,8 +454,8 @@ pub struct Pass {
     pub failed: usize,
     /// Another member's mentions passed over, because this host cannot deny tools.
     pub not_for_this_host: usize,
-    /// Control messages passed over (a credential, a room offer or withdrawal, a revocation): the plugin keeps and
-    /// acts on them itself, and they are never a turn of their own.
+    /// Control messages passed over (a credential, a room offer or withdrawal, a revocation): they stay in the inbox for
+    /// the plugin, and are never a turn of their own.
     pub control: usize,
 }
 

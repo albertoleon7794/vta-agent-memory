@@ -5519,6 +5519,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
  "jsonschema 0.63.2",
+ "libc",
  "multibase",
  "proptest",
  "qrcode",

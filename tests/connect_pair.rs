@@ -24,6 +24,18 @@ fn pending(link_exp: u64) -> PendingPairing {
     )
 }
 
+/// What is in `dir`, by name, less the pairing lock each run takes (`pairing.lock`): a run that is refused or has
+/// not reached the phone yet leaves nothing else.
+fn written_beside(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "pairing.lock")
+        .collect();
+    names.sort();
+    names
+}
+
 // --- the pinned VTA ---------------------------------------------------------------------------------------------
 
 #[test]
@@ -284,9 +296,9 @@ fn a_scope_that_cannot_go_in_the_link_or_a_bad_lifetime_is_refused_before_a_key_
         ..args(dir.path())
     };
     assert!(begin(too_long, 1_000, dir.path().to_path_buf()).is_err());
-    // Nothing was written: no record, and nothing in the sessions folder.
+    // Nothing was written: no record, and nothing in the sessions folder (the pairing lock aside).
     assert!(!PendingPairing::path_beside(&dir.path().join("config.json")).exists());
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert_eq!(written_beside(dir.path()), Vec::<String>::new());
 }
 
 // --- the no-VTA start (D63) ---------------------------------------------------------------------------------------
@@ -309,10 +321,13 @@ fn a_pairing_without_a_vta_writes_nothing_until_the_vta_is_known() {
     let started = begin_open(&open, TempKey::mint().unwrap(), 1_000).unwrap();
     assert!(started.link.contains("_m=mb.example") && started.link.contains("_n=my"));
     assert!(started.link.contains(&format!("_exp={}", 1_300)));
-    assert!(
-        std::fs::read_dir(dir.path()).unwrap().next().is_none(),
-        "nothing is written before the phone names the VTA"
+    assert_eq!(
+        written_beside(dir.path()),
+        Vec::<String>::new(),
+        "nothing is written before the phone names the VTA, but this run's pairing lock"
     );
+    // That run ends here; the next ones are other runs.
+    drop(started);
     // A pairing under way still stops a new one, as for `begin`.
     pending(10_000)
         .save(&PendingPairing::path_beside(&config))
@@ -414,8 +429,8 @@ fn a_second_pair_for_a_working_vta_is_refused_and_writes_nothing() {
     assert!(err.contains(AGENT), "{err}");
     assert_eq!(*mem.0.lock().unwrap(), before, "no key was written");
     assert_eq!(
-        std::fs::read_dir(dir.path()).unwrap().count(),
-        1,
+        written_beside(dir.path()),
+        vec!["config.json".to_string()],
         "no record was written beside the config"
     );
 }
@@ -717,6 +732,8 @@ fn starting_over_a_pairing_that_did_not_finish_removes_its_key() {
     let started = begin_mem(&mem, args(dir.path()), dir.path()).unwrap();
     assert!(!store.has_session(&lapsed.session_key));
     assert!(store.has_session(&started.pending.session_key));
+    // That run ends here; the next ones are other runs.
+    drop(started);
 
     // One that was granted and then stopped before its configuration was written: refused without --force, its key
     // kept meanwhile...
@@ -814,9 +831,14 @@ fn a_config_folder_that_cannot_be_searched_refuses_a_plain_pair() {
     let mem = Mem::default();
     let result = begin_mem(&mem, args(&folder), dir.path());
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let err = result.err().expect("refused").to_string();
-    // Not read as "no configuration": the run stops before any key is minted.
-    assert!(err.contains("cannot tell whether"), "{err}");
+    let err = format!("{:#}", result.err().expect("refused"));
+    // Not read as "no configuration": the run stops before any key is minted, and names the folder it cannot use
+    // (where its pairing lock cannot be opened, or where it cannot tell whether the configuration is there).
+    assert!(
+        err.contains(&folder.display().to_string())
+            && (err.contains("cannot tell whether") || err.contains("cannot open")),
+        "{err}"
+    );
     assert!(mem.0.lock().unwrap().is_empty(), "no key was written");
 }
 
@@ -929,4 +951,136 @@ fn a_d63_start_with_force_replaces_a_pairing_saved_while_it_waited() {
         .session_key,
         pending.session_key
     );
+}
+
+// --- one `pair` run at a time per configuration -----------------------------------------------------------------
+
+#[test]
+fn a_second_run_is_refused_while_the_first_holds_the_pairing_lock() {
+    use vta_agent_memory::connect::pair::PairingLock;
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    let first = begin_mem(&mem, args(dir.path()), dir.path()).unwrap();
+    let record =
+        std::fs::read(PendingPairing::path_beside(&dir.path().join("config.json"))).unwrap();
+    // Another run, even with --force, while the first is still running: refused, and it says who holds the lock.
+    let forced = PairArgs {
+        force: true,
+        ..args(dir.path())
+    };
+    let err = begin_mem(&mem, forced, dir.path())
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("another `pair` is running"), "{err}");
+    assert!(
+        err.contains(&format!("process {}", std::process::id())),
+        "{err}"
+    );
+    // The D63 start too.
+    assert!(
+        PairingLock::acquire(&dir.path().join("config.json")).is_err(),
+        "the lock is held"
+    );
+    // The first run's record and key are untouched.
+    assert_eq!(
+        std::fs::read(PendingPairing::path_beside(&dir.path().join("config.json"))).unwrap(),
+        record
+    );
+    assert!(mem_store(&mem).has_session(&first.pending.session_key));
+    assert_eq!(
+        mem.0.lock().unwrap().len(),
+        1,
+        "the second run minted nothing"
+    );
+}
+
+#[test]
+fn a_d63_start_is_refused_while_another_run_holds_the_pairing_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let _first =
+        vta_agent_memory::connect::pair::PairingLock::acquire(&dir.path().join("config.json"))
+            .unwrap();
+    use vta_agent_memory::connect::pair::{OpenArgs, begin_open};
+    use vta_agent_memory::connect::pair_mailbox::TempKey;
+    let open = OpenArgs {
+        requested: None,
+        lifetime_secs: 300,
+        config_path: dir.path().join("config.json"),
+        force: true,
+        mediator: "wm".into(),
+        name: None,
+    };
+    let err = begin_open(&open, TempKey::mint().unwrap(), 1_000)
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("another `pair` is running"), "{err}");
+}
+
+#[test]
+fn a_pairing_lock_left_by_a_run_that_ended_is_taken() {
+    use vta_agent_memory::connect::pair::PairingLock;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    // A run that ended (here: its lock dropped) leaves its lock file and the text naming it.
+    drop(PairingLock::acquire(&config).unwrap());
+    assert!(PairingLock::path_beside(&config).exists());
+    // The next run takes it, and starts.
+    let mem = Mem::default();
+    assert!(begin_mem(&mem, args(dir.path()), dir.path()).is_ok());
+}
+
+// --- the pairing lock: where it is, and what it never follows -----------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn a_config_reached_through_a_link_shares_the_lock_of_the_one_it_links_to() {
+    use vta_agent_memory::connect::pair::PairingLock;
+    let real = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(real.path().join("config.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(
+        real.path().join("config.json"),
+        elsewhere.path().join("config.json"),
+    )
+    .unwrap();
+    // A run on the real path holds the lock...
+    let _held = PairingLock::acquire(&real.path().join("config.json")).unwrap();
+    // ...and a run through the link, in another folder, is refused by it.
+    let err = begin_mem(&Mem::default(), args(elsewhere.path()), elsewhere.path())
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("another `pair` is running"), "{err}");
+    assert!(!elsewhere.path().join("pairing.lock").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pairing_lock_that_is_a_link_is_refused_and_its_target_left_alone() {
+    use vta_agent_memory::connect::pair::PairingLock;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("precious.txt");
+    std::fs::write(&target, "keep me").unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join("pairing.lock")).unwrap();
+    let err = format!(
+        "{:#}",
+        PairingLock::acquire(&dir.path().join("config.json")).expect_err("refused")
+    );
+    assert!(err.contains("pairing.lock"), "{err}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+    // A run refuses too, and mints nothing.
+    let mem = Mem::default();
+    assert!(begin_mem(&mem, args(dir.path()), dir.path()).is_err());
+    assert!(mem.0.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+}
+
+#[test]
+fn a_pairing_lock_that_is_not_a_regular_file_is_refused() {
+    use vta_agent_memory::connect::pair::PairingLock;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("pairing.lock")).unwrap();
+    assert!(PairingLock::acquire(&dir.path().join("config.json")).is_err());
 }

@@ -48,8 +48,9 @@ configured one, tell them that, and do not work around it.
 
 The pairing link keeps the format released apps read until the new one is switched on.
 Only when the user asks for the new link (and their Keyring has it switched on),
-run `vta-agent-memory pair --d63` (or set `VTA_AGENT_MEMORY_PAIR_D63=1`) instead,
-and follow this part in place of the steps above.
+run `vta-agent-memory pair --d63 --pair-mediator <host>` (or set `VTA_AGENT_MEMORY_PAIR_D63=1`) instead,
+and follow this part in place of the steps above. `--pair-mediator` is required: there is no default
+mediator, so ask the user which mediator host their Keyring uses, and never guess one.
 
 In the user's terminal, where they can see it, the command prints a QR code and a link, then waits up to five minutes for the phone. The
 user scans the code with Keyring, and this terminal shows a six-digit number

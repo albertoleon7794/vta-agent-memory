@@ -19,7 +19,7 @@ use vta_agent_memory::connect::pair_protocol::{MAX_RESENDS, number};
 use vta_sdk::did_key::generate_did_key;
 use vta_sdk::trust_task_sign::{HolderKey, sign_object_for_assertion};
 
-const HOST: &str = "mediator-v2.asml.berkmancenter.org";
+const HOST: &str = "mb.example";
 const REQUEST: &str = "AAAAAAAAAAAAAAAAAAAAAA";
 const VTA: &str = "did:web:vta.example.org";
 const GRANTER: &str = "did:webvh:QmScid:admin.example.org";
@@ -46,12 +46,12 @@ fn link(agent: &HolderKey) -> ScannedLink {
     ScannedLink {
         from: agent.holder_did().to_string(),
         id: REQUEST.into(),
-        mediator: "wm".into(),
+        mediator: HOST.into(),
     }
 }
 
 fn agent_half(k_t: HolderKey, pin: Pin) -> AgentHalf {
-    AgentHalf::new(k_t, REQUEST, "wm", AgentHalf::deadline(t0()), pin).unwrap()
+    AgentHalf::new(k_t, REQUEST, HOST, AgentHalf::deadline(t0()), pin).unwrap()
 }
 
 fn number_of(h: &Handled) -> String {

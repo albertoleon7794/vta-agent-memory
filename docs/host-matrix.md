@@ -78,7 +78,7 @@ host that captures the tool's output cannot read it.
 | A host with no visible terminal (a headless daemon, a CI-style runner, a tool that captures all output) | The person runs `vta-agent-memory pair --notice-file <path>` themselves. The link, then the number, are written to that file, readable by them alone. Without a terminal or a notice file, `pair` refuses before anything is made. |
 | A machine that is already paired | A new pairing must name the same VTA and administrator. `pair --force` replaces that pin (it still needs the number and prints what it replaces) and also starts over a pairing still under way. |
 
-- `--pair-mediator <id-or-host>` chooses the mediator the pairing messages go through (default `wm`, Keyring's own).
+- `--pair-mediator <id-or-host>` names the mediator the pairing messages go through: a mediator host, or a registry id Keyring knows. It is required: there is no default mediator.
   It is the pairing step only: the VTA and its own mediator come from the phone and the VTA's DID document.
 - `--vta-did` and `--granter-did` are optional asserts that make `pair` refuse any other VTA or administrator.
   They never replace the phone's answer.

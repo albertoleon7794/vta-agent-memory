@@ -1,14 +1,18 @@
 //! The `_m` registry and the mediator forms (bam-5 R10, R11).
 //!
 //! The registry is a shared vector, `connected-agents/vectors/mediators.json` in Keyring's repository, copied
-//! unchanged to `tests/fixtures/agent-connect/mediators.json`. Its `mediators` member maps an id to a host. A test holds the table below
-//! to that file, so adding an id is a change to the file in both repositories and then to this table.
+//! unchanged to `tests/fixtures/agent-connect/mediators.json`. Its `mediators` member maps an id to a host, and its
+//! `retired` member lists the ids and hosts no link may use any more. A test holds the tables below to that file, so
+//! adding or retiring an id is a change to the file in both repositories and then to these tables.
+//!
+//! There is no default mediator: `pair --d63` takes one by hand (`--pair-mediator`).
 
-/// The registry, as the vector has it. 1.0 holds one entry: the wallet mailbox.
-pub const MEDIATORS: &[(&str, &str)] = &[("wm", "mediator-v2.asml.berkmancenter.org")];
+/// The registry, as the vector has it. Version 2 holds no entry.
+pub const MEDIATORS: &[(&str, &str)] = &[];
 
-/// The mediator the plugin writes in the link when nothing else is chosen: the wallet mailbox's host (bam-4 finding 4).
-pub const DEFAULT_HOST: &str = "mediator-v2.asml.berkmancenter.org";
+/// Retired ids and the hosts they named (version 2). A link naming either, as an id or as a host, reads as an unknown
+/// id: the phone claims nothing, so it never signs in there, and the plugin does not write one.
+pub const RETIRED: &[(&str, &str)] = &[("wm", "mediator-v2.asml.berkmancenter.org")];
 
 /// Why a `_m` value was not turned into a host. The phone claims nothing in either case.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +58,15 @@ fn is_registry_id(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
-/// The host a `_m` value names. A value with a dot is a host; one without is a registry id.
+/// The host a `_m` value names. A value with a dot is a host; one without is a registry id. A retired id or host
+/// reads as an unknown id.
 pub fn resolve(value: &str) -> Result<String, MediatorError> {
+    if RETIRED
+        .iter()
+        .any(|(id, host)| value == *id || value == *host)
+    {
+        return Err(MediatorError::UnknownId(value.to_string()));
+    }
     if value.contains('.') {
         return if is_host(value) {
             Ok(value.to_string())
@@ -101,7 +112,11 @@ mod tests {
         for (id, host) in MEDIATORS {
             assert_eq!(map[*id], *host);
         }
-        assert_eq!(MEDIATORS[0].1, DEFAULT_HOST);
+        let retired = vector["retired"].as_object().expect("an id-to-host map");
+        assert_eq!(retired.len(), RETIRED.len());
+        for (id, host) in RETIRED {
+            assert_eq!(retired[*id], *host);
+        }
     }
 
     #[test]
@@ -134,9 +149,16 @@ mod tests {
     }
 
     #[test]
-    fn wm_is_the_wallet_mailbox_and_a_host_stands_for_itself() {
-        // R10's test.
-        assert_eq!(resolve("wm").unwrap(), "mediator-v2.asml.berkmancenter.org");
+    fn a_retired_id_or_host_reads_as_unknown_and_a_host_stands_for_itself() {
+        // Version 2 retires version 1's one id and the host it named: neither is a mediator any more.
+        for (id, host) in RETIRED {
+            assert_eq!(resolve(id), Err(MediatorError::UnknownId(id.to_string())));
+            assert_eq!(
+                resolve(host),
+                Err(MediatorError::UnknownId(host.to_string()))
+            );
+        }
+        // Control: any other host stands for itself.
         assert_eq!(
             resolve("mediator.example.org").unwrap(),
             "mediator.example.org"
@@ -171,7 +193,7 @@ mod tests {
 
     #[test]
     fn a_reply_mediator_is_the_link_host_or_its_did_web_and_nothing_else() {
-        let host = "mediator-v2.asml.berkmancenter.org";
+        let host = "mediator.example.org";
         assert!(reply_mediator_is(host, host));
         assert!(reply_mediator_is(&format!("did:web:{host}"), host));
         assert!(!reply_mediator_is("other.example.org", host));
@@ -186,7 +208,7 @@ mod tests {
 
     #[test]
     fn a_reply_mediator_in_did_webvh_form_is_refused() {
-        let host = "mediator-v2.asml.berkmancenter.org";
+        let host = "mediator.example.org";
         for bad in [
             format!("did:webvh:QmScid:{host}"),
             format!("did:webvh:QmScid:{host}:path"),

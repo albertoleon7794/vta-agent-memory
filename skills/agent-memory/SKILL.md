@@ -298,7 +298,7 @@ the number or the link to anyone.
   `pair --force` only if the user agrees to replace that agent (its old entry on the VTA is removed once the new
   pairing is confirmed; if that fails the output names the entry for the user to remove in Keyring), or
   `pair --name <other name>` to add a second agent (give it its own `--config`). It still needs the number.
-- `--pair-mediator <id-or-host>` picks the mediator the pairing messages use (default: Keyring's own).
+- `--pair-mediator <id-or-host>` names the mediator the pairing messages use (a mediator host, or a registry id Keyring knows). It is required: there is no default mediator.
 - If it says the code expired, the number was wrong, or the VTA or administrator differs from the pin, say so
   plainly and offer to run it again. Do not work around a refusal.
 - On Linux with no desktop keyring (a server, a systemd user service, a container), `pair` and the other commands

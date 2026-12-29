@@ -478,6 +478,10 @@ pub fn inbound_event(event: &Event) -> InboundEvent {
 /// nothing is handed on twice. A stranger's text goes only to a host that can deny tools, on a turn marked so.
 pub fn deliver_pending<H: HostContract>(paths: &Paths, host: &H) -> anyhow::Result<Pass> {
     let mut pass = Pass::default();
+    // A pairing its owner revoked runs no more turns (`connect::revoked`). What waits stays in the inbox.
+    if crate::connect::revoked::current(&paths.config).is_some() {
+        return Ok(pass);
+    }
     for line in pending(paths)? {
         advance_cursor(paths, line.seq)?;
         if !room_line_shown(&line, &paths.settings) {

@@ -41,6 +41,7 @@ pub mod room_read_grant;
 pub mod room_read_log;
 pub mod room_recent;
 pub mod room_watch;
+pub mod revoked;
 pub mod room_write;
 pub mod seen;
 pub mod settings;

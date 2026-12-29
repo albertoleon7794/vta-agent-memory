@@ -2220,3 +2220,65 @@ async fn the_reconnect_loop_tells_the_owner_of_each_session_that_comes_up() {
     assert_eq!(source.connects, 3);
     assert_eq!(ups.0, 2, "connects 1 and 3 came up; 2 failed");
 }
+
+// --- a revocation from the owner ends the pairing --------------------------------------------------------------
+
+async fn revoked_message(
+    signer: &HolderKey,
+    agent_did: &str,
+    n: u32,
+    issued: DateTime<Utc>,
+) -> String {
+    let payload = json!({ "revokedAt": issued.to_rfc3339() })
+        .as_object()
+        .unwrap()
+        .clone();
+    let doc = sign(
+        signer,
+        types::REVOKED,
+        &format!("urn:uuid:00000000-0000-4000-8000-{n:012}"),
+        agent_did,
+        issued,
+        payload,
+    )
+    .await
+    .unwrap();
+    json!({ "id": doc["id"], "type": doc["type"], "body": doc }).to_string()
+}
+
+#[tokio::test]
+async fn a_revocation_from_chat_did_ends_the_pairing_and_one_from_anyone_else_does_not() {
+    use vta_agent_memory::connect::revoked;
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let config = f._dir.path().join("config.json");
+    let agent_did = f.agent_did.clone();
+    let mut owner = f.owner;
+    // Anyone else's revocation is not taken, and changes nothing.
+    let (other_did, other_private) = common::did_key();
+    let other = HolderKey::from_did_key(&other_did, &other_private).unwrap();
+    let forged = revoked_message(&other, &agent_did, 960, f.now - Duration::seconds(20)).await;
+    assert!(matches!(
+        owner.handle(&forged, f.now).await.unwrap(),
+        Handled::Dropped(_)
+    ));
+    assert_eq!(
+        revoked::current(&config),
+        None,
+        "a stranger's revocation is ignored"
+    );
+    // The owner's (chatDid's) is kept, and recorded against this pairing.
+    let msg = revoked_message(&f.chat, &agent_did, 961, f.now - Duration::seconds(10)).await;
+    assert!(matches!(
+        owner.handle(&msg, f.now).await.unwrap(),
+        Handled::Taken(Taken::Kept(_))
+    ));
+    let recorded = revoked::current(&config).expect("the pairing is revoked");
+    assert_eq!(recorded.chat_did, f.chat.holder_did());
+    // `status` says so.
+    let status = vta_agent_memory::cli_inbox::status(&config);
+    assert_eq!(status["revoked"]["chatDid"], f.chat.holder_did(), "{status}");
+    // A new pairing starts without it.
+    vta_agent_memory::connect::owner::start_after_pairing(&config, f.now, None).unwrap();
+    assert_eq!(revoked::current(&config), None, "a re-pair clears it");
+}

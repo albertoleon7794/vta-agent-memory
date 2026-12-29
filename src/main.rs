@@ -1273,6 +1273,15 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
     );
 
     let mut paired = paired_session(config_path);
+    // A pairing the owner revoked is not offered: no chat, rooms or channel. The memory tools still start.
+    if paired.is_some() && vta_agent_memory::connect::revoked::current(config_path).is_some() {
+        tracing::info!("{}", vta_agent_memory::connect::revoked::LINE);
+        eprintln!(
+            "vta-agent-memory: {}",
+            vta_agent_memory::connect::revoked::LINE
+        );
+        paired = None;
+    }
     // The session key of a paired agent that went to standby: it asks for the chat again later.
     let mut standby_paired: Option<String> = None;
     // One `serve` at a time holds the agent's chat. A later one (another Claude Code session on this machine) goes to
@@ -1578,6 +1587,10 @@ async fn daemon(
             "this agent is not paired with a Keyring yet: run `vta-agent-memory pair` first"
         );
     };
+    if vta_agent_memory::connect::revoked::current(config_path).is_some() {
+        tracing::info!("{}", vta_agent_memory::connect::revoked::LINE);
+        anyhow::bail!("{}", vta_agent_memory::connect::revoked::LINE);
+    }
     #[cfg(not(unix))]
     if memory {
         anyhow::bail!("the turn's memory tools need a unix socket; this platform has none");
@@ -1668,6 +1681,7 @@ async fn daemon(
     tokio::pin!(stop);
     // Every way out of the loop goes through the teardown below, so the chat's work never outlives the daemon's error.
     let mut failed = None;
+    let mut revoked_said = false;
     loop {
         let refused = outbox.lock().ok().and_then(|mut o| o.take_unreported());
         if let Some(refusal) = refused {
@@ -1693,6 +1707,11 @@ async fn daemon(
                 },
             )
             .await;
+        }
+        // Once the owner revokes this pairing, no more turns: said once, at info.
+        if !revoked_said && vta_agent_memory::connect::revoked::current(config_path).is_some() {
+            tracing::info!("{}", vta_agent_memory::connect::revoked::LINE);
+            revoked_said = true;
         }
         let pass = {
             let (paths, host) = (paths.clone(), host.clone());

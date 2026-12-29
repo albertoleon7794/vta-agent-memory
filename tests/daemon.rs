@@ -533,3 +533,40 @@ async fn a_recall_that_never_answers_does_not_stall_the_pass() {
     }
     assert_eq!(host.take_replies().len(), 2);
 }
+
+#[test]
+fn a_revoked_pairing_runs_no_turn_until_it_is_paired_again() {
+    use vta_agent_memory::connect::revoked;
+    let (_dir, paths) = setup();
+    write_inbox(&paths, &[chat_line(1)]);
+    revoked::record(&paths.config, "did:key:z6MkChat", None, chrono::Utc::now()).unwrap();
+    let host = Recording::default();
+    assert_eq!(deliver_pending(&paths, &host).unwrap(), Pass::default());
+    assert!(host.events.borrow().is_empty(), "no turn while revoked");
+    // A new pairing clears it, and what waited is a turn again.
+    vta_agent_memory::connect::owner::start_after_pairing(&paths.config, chrono::Utc::now(), None)
+        .unwrap();
+    assert_eq!(deliver_pending(&paths, &host).unwrap().delivered, 1);
+    assert_eq!(host.events.borrow().len(), 1);
+}
+
+#[test]
+fn a_revocation_of_an_earlier_pairing_does_not_stop_this_one() {
+    use vta_agent_memory::connect::revoked;
+    let (_dir, paths) = setup();
+    write_inbox(&paths, &[chat_line(1)]);
+    // Recorded against another session key than the configuration's: an earlier pairing's.
+    std::fs::write(
+        revoked::path_beside(&paths.config),
+        json!({ "sessionKey": "connect:did:webvh:old@link", "chatDid": "did:key:z6MkChat", "receivedAt": "2026-12-01T00:00:00Z" }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &paths.config,
+        json!({ "version": 1, "contextId": "c", "identity": { "serviceName": "s", "sessionKey": "connect:did:webvh:new@link", "sessionsDir": "/tmp", "vtaDid": "did:webvh:new" } }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(revoked::current(&paths.config), None);
+    let host = Recording::default();
+    assert_eq!(deliver_pending(&paths, &host).unwrap().delivered, 1);
+}

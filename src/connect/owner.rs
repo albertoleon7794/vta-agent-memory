@@ -173,6 +173,8 @@ pub fn start_after_pairing(
     // The room registry belongs to the pairing that offered its rooms, and so does the send queue.
     std::fs::remove_file(super::room_offer::registry_path(config_path)).ok();
     std::fs::remove_file(outgoing_path(config_path)).ok();
+    // A revocation ended the last pairing, not this one.
+    super::revoked::clear(config_path);
     // The owner's settings (answersOthers, locale, handle) are the last agent's too: a re-pair starts from the defaults.
     std::fs::remove_file(super::settings::path_beside(config_path)).ok();
     // The owner's report of others' mentions belongs to the pairing too, and so do the agent's name records.
@@ -939,6 +941,26 @@ impl Owner {
                         Ok(outcome) => Handled::RoomOffer(event, outcome),
                         Err(e) => Handled::RoomOfferNotRecorded(event, e.to_string()),
                     }
+                }
+                Ok(Taken::Kept(event))
+                    if super::envelope::base_type(&event.kind)
+                        == super::envelope::base_type(super::envelope::types::REVOKED) =>
+                {
+                    // The inbox took it from `chatDid` alone, so it is the owner's: this pairing ends here. The key is
+                    // kept; a new `pair` replaces the pairing.
+                    let revoked_at = event
+                        .payload
+                        .as_ref()
+                        .and_then(|p| p.get("revokedAt"))
+                        .and_then(Value::as_str);
+                    match super::revoked::record(&self.config_path, &event.issuer, revoked_at, now)
+                    {
+                        Ok(_) => tracing::info!("{}", super::revoked::LINE),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "a revocation from the owner could not be recorded")
+                        }
+                    }
+                    Handled::Taken(Taken::Kept(event))
                 }
                 Ok(Taken::Kept(event))
                     if super::envelope::base_type(&event.kind) == "keyring/agent/room-withdraw" =>

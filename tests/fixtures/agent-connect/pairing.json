@@ -37,7 +37,7 @@
   "link": {
     "_id": "Q7m2X9k4Lr8Vd1nT3pW6sA",
     "_from": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
-    "_m": "wm",
+    "_m": "mb.example",
     "_n": "Notes helper"
   },
   "valid": [
@@ -46,7 +46,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -59,7 +59,7 @@
           "version": "1.0",
           "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
           "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "replyMediator": "mediator-v2.asml.berkmancenter.org"
+          "replyMediator": "mb.example"
         },
         "proof": {
           "type": "DataIntegrityProof",
@@ -67,7 +67,7 @@
           "proofPurpose": "assertionMethod",
           "created": "2026-12-04T12:00:00Z",
           "verificationMethod": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h#z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "proofValue": "z5YC6rnmmAB6ChWeaFgNn1Jhh2JDCWrxWjq4ad6gZsyzrzQsZ8KVDFHs2erCmREY5P6iTj3kyrgE27sMhpGfJCPEp"
+          "proofValue": "z4sb6iHzURCP8vHL6Bb8MaoJaLWssrMCFq56J6k7CsP8qzNueAC2bcxqPNvrH1dHz27JgFyFo1vgqWpBok5nkWHDv"
         }
       },
       "expect": "accept"
@@ -77,7 +77,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -90,7 +90,7 @@
           "version": "1.0",
           "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
           "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "replyMediator": "did:web:mediator-v2.asml.berkmancenter.org"
+          "replyMediator": "did:web:mb.example"
         },
         "proof": {
           "type": "DataIntegrityProof",
@@ -98,7 +98,7 @@
           "proofPurpose": "assertionMethod",
           "created": "2026-12-04T12:00:00Z",
           "verificationMethod": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h#z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "proofValue": "z3rtF9kVZkTnbCLRE152i2gtU7MSZT4nATb1e7R4GF88jvQ94NMMwST2riy21kJCz7oLDX9K8CPhDKCg3WLatjVwu"
+          "proofValue": "zWY3VFkFUgPkMicQ7Pq9EebGyLsdGfWKB3uNXNVV4No9bfhE25ah7UAcStLsvsg6uP1xPb2iH2s6ZZacQ61a7dPx"
         }
       },
       "expect": "accept"
@@ -108,7 +108,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -142,7 +142,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -387,7 +387,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -400,7 +400,7 @@
           "version": "1.0",
           "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
           "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "replyMediator": "mediator-v2.asml.berkmancenter.org",
+          "replyMediator": "mb.example",
           "note": "hello"
         },
         "proof": {
@@ -409,7 +409,7 @@
           "proofPurpose": "assertionMethod",
           "created": "2026-12-04T12:00:00Z",
           "verificationMethod": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h#z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "proofValue": "z3XtvK2jnqKspUFEyh9WPLK7JMXnqMPQSzkgPqmmzQS4urYNBRT1N1N79NEFmE62WEBitiB65GtWmPm4vLQ7Sft75"
+          "proofValue": "z3mJ9epzpuL46GT2xN2EMrj6ieE2dLya4Y7EjAXn5UDRPsWBLkgwGL3JLRR8DUHVfqqxV1jzqQh3f2JejViDBCWSr"
         }
       },
       "expect": "refuse",
@@ -420,7 +420,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -451,7 +451,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -486,7 +486,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -521,7 +521,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -556,7 +556,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -591,7 +591,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -626,7 +626,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -661,7 +661,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -757,7 +757,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -770,7 +770,7 @@
           "version": "1.1",
           "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
           "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "replyMediator": "mediator-v2.asml.berkmancenter.org"
+          "replyMediator": "mb.example"
         },
         "proof": {
           "type": "DataIntegrityProof",
@@ -778,7 +778,7 @@
           "proofPurpose": "assertionMethod",
           "created": "2026-12-04T12:00:00Z",
           "verificationMethod": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h#z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "proofValue": "z5rhxq2hSgbXVopEd58AJLQHAhaoP6JbL7regLg5vb6kuhhajUiQYmV3EFDtY8z7GnHhb6nYgqArc68xE57jh8ENP"
+          "proofValue": "z4Q96kpa7mfa9dGqHyGBJSeJKNdDFUdAqNa4Et9G6PWgYWBWGBogXT1kNTuprH7aGUVWULdoYeeALynEY34z6Z63u"
         }
       },
       "expect": "refuse",
@@ -789,7 +789,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -824,7 +824,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -837,7 +837,7 @@
           "version": "1.0",
           "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
           "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "replyMediator": "did:web:mediator-v2.asml.berkmancenter.org"
+          "replyMediator": "did:web:mb.example"
         },
         "proof": {
           "type": "DataIntegrityProof",
@@ -845,7 +845,7 @@
           "proofPurpose": "assertionMethod",
           "created": "2026-12-04T12:00:00Z",
           "verificationMethod": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h#z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "proofValue": "z21eyjqeCyU1cLAHVwdZx94hNPaJ7dQSHNvxbu7gtWkAg421S7TuZ3X7pbdjjtfuHiCbuoNc3UKTKTU4VW2pVWPa7"
+          "proofValue": "z67QzWjmgMRUzpYtX3oXZZDwV2NvjFWik8Bv72VWu2miQaJbRBc6XbxDwMSv21h2PSgEYEcTX51M4hHdesPHx8YMN"
         }
       },
       "expect": "refuse",
@@ -856,7 +856,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -869,7 +869,7 @@
           "version": "1.0",
           "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
           "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "replyMediator": "mediator-v2.asml.berkmancenter.org"
+          "replyMediator": "mb.example"
         },
         "proof": {
           "type": "DataIntegrityProof",
@@ -877,7 +877,7 @@
           "proofPurpose": "authentication",
           "created": "2026-12-04T12:00:00Z",
           "verificationMethod": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h#z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "proofValue": "z2EgkSwq8TkX6fH9NJWrrRbLHk3MJ9QFLymdsL1BxWyeZKSqVSfB1YSVhKGGw1eCaowWY9Mx1GzMARMnGmFsCLfUp"
+          "proofValue": "zpf88VJ6qDcCtzk6Uj85czVWi7CyhQTxi561Jn7mk7U8gk6PCVJ3LrGxpGAwBCBFBqW8tMneG7nTTuMTU7GSkMxS"
         }
       },
       "expect": "refuse",
@@ -888,7 +888,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -901,7 +901,7 @@
           "version": "1.0",
           "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
           "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "replyMediator": "mediator-v2.asml.berkmancenter.org"
+          "replyMediator": "mb.example"
         },
         "proof": {
           "type": "DataIntegrityProof",
@@ -909,7 +909,7 @@
           "proofPurpose": "assertionMethod",
           "created": "2026-12-04T12:00:00Z",
           "verificationMethod": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h#z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "proofValue": "z4Uku1EWZp86AxUoMeMoi4yi4P23gHEgDwYz2AjM9horuTCUy2tnLTfPUkndrv8fKn78dzEFH7bnt3rMejQHoT2F8"
+          "proofValue": "z3UKidWGvnGPJzWSDVSRz1LhD8kxMCMKWCxJaN9Rq31fhbvLsCQW1J4ocohtR86ggnZJBEqxeU3WAcGLuzJbaxTHJ"
         }
       },
       "expect": "refuse",
@@ -920,7 +920,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -955,7 +955,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -968,7 +968,7 @@
           "version": "1.0",
           "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
           "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "replyMediator": "mediator-v2.asml.berkmancenter.org"
+          "replyMediator": "mb.example"
         },
         "proof": {
           "type": "DataIntegrityProof",
@@ -976,7 +976,7 @@
           "proofPurpose": "assertionMethod",
           "created": "2026-12-04T12:00:00Z",
           "verificationMethod": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h#z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "proofValue": "z5mLpNdLnpyJ7qUAVbYUTqXs5X2hs1ssS7i5MPr43Mx8r2sfU5Fpco9HHE39eHQ9DjYF3KFoFnNX4Jjw96ANwjEBR"
+          "proofValue": "zztujoL7BCVsbyz4fe7J2YPz71DxTUj6SGcVv34z4nWMdnnH2wYBvdheKd4fwwBxb13KiYMXYhLozyNhkRpUtEWT"
         }
       },
       "expect": "refuse",
@@ -987,7 +987,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -1022,7 +1022,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -1035,7 +1035,7 @@
           "version": "1.0",
           "requestId": "J5b8Nq2Zt6Hc9Rw1Ym4UeD",
           "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "replyMediator": "mediator-v2.asml.berkmancenter.org"
+          "replyMediator": "mb.example"
         },
         "proof": {
           "type": "DataIntegrityProof",
@@ -1043,7 +1043,7 @@
           "proofPurpose": "assertionMethod",
           "created": "2026-12-04T12:00:00Z",
           "verificationMethod": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h#z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "proofValue": "zohhw7dkNVGcin3ro8CxmPmk5NtBVTZns6YCtLbdcoteytYfNjtEDnCTr4M3wMt5ccRovKr1p3ZerfSnFMtoFHX6"
+          "proofValue": "z4vtsk3KfLn7H9jaN2VzVMqtJZSsxVWY9jSG51Rxh7quyTcCN6wxHBPYQZ4tyi2JJYQoK79W3tepqRA3EG5iHpTbm"
         }
       },
       "expect": "refuse",
@@ -1054,7 +1054,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -1089,7 +1089,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -1124,7 +1124,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -1137,7 +1137,7 @@
           "version": "1.0",
           "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
           "claimant": "did:key:z6MkpaGT6Hb7MTnXsr553vKt75KPKG9SkyutpsB932guNCKD",
-          "replyMediator": "mediator-v2.asml.berkmancenter.org"
+          "replyMediator": "mb.example"
         },
         "proof": {
           "type": "DataIntegrityProof",
@@ -1145,7 +1145,7 @@
           "proofPurpose": "assertionMethod",
           "created": "2026-12-04T12:00:00Z",
           "verificationMethod": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h#z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
-          "proofValue": "z381otZmyUn3mDepABReaE7WEQ1zJzGSmxkp9F82euXEHFnt4D58BrDv7BLkVStQyh6Ve7j4AAQCu6pvHzCSsYxR8"
+          "proofValue": "z5SetfSh9s5vi2MY4uogy6eHJohJkzaQxyoJxS3oZwHpa1A9mGm8ppxWWMHRf9JE9w84mFACn6XNC6q6V3W5Jypys"
         }
       },
       "expect": "refuse",
@@ -1156,7 +1156,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -1184,11 +1184,11 @@
       "reason": "replyMediator"
     },
     {
-      "name": "a claim whose replyMediator is the link's raw id, not its host (R11)",
+      "name": "a claim whose replyMediator is a registry id, not a host (R11)",
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h"
       },
       "document": {
@@ -1495,7 +1495,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
         "drew": "004217"
       },
@@ -1532,7 +1532,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
         "drew": "004217",
         "pinnedVta": "did:webvh:QmVtaScid:vta.example.org",
@@ -1571,7 +1571,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
         "drew": "004217"
       },
@@ -1609,7 +1609,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
         "drew": "004217",
         "pinnedVta": "did:webvh:QmVtaScid:vta.example.org",
@@ -1649,7 +1649,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
         "drew": "004217",
         "pinnedVta": "did:webvh:QmVtaScid:vta.example.org",
@@ -1689,7 +1689,7 @@
       "receiver": {
         "did": "did:key:z6MkvqZfFzjjGUqJUmvqQ1UPvdrAayc3xtWAmTmvbV6TdRtm",
         "requestId": "Q7m2X9k4Lr8Vd1nT3pW6sA",
-        "mediator": "mediator-v2.asml.berkmancenter.org",
+        "mediator": "mb.example",
         "claimant": "did:key:z6MkpME74PrjiHT97Qw2x3n6qEpaUWHF1WhWrVmzZS2bJr4h",
         "drew": "004217",
         "pinnedVta": "did:webvh:QmVtaScid:vta.example.org",

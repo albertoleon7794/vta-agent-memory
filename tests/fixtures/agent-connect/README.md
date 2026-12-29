@@ -56,12 +56,14 @@ where it does not. `tests/connect_profile.rs` holds the plugin's builder to it b
 `delegationRecord.ts` (`verifyDelegationRecord`) is its reader; the rolling plugin pin carries the file to Keyring.
 
 `pairing.json`, `fingerprint.json` and `mediators.json` are copied unchanged from the same repository
-(`packages/core/src/modules/connected-agents/vectors/`, as of `43b8acaa3` on `feat/agent-connect`, wallet pull request
-#1603), generated there by `scripts/agent-connect/pairing_vectors.py`. SHA-256 of each copy:
+(`packages/core/src/modules/connected-agents/vectors/`), generated there by `scripts/agent-connect/pairing_vectors.py`:
+`fingerprint.json` as of `43b8acaa3` on `feat/agent-connect` (wallet pull request #1603), and `pairing.json` and
+`mediators.json` as of `286835803` on OpenVTC/openvti-keyring's `main` (registry version 2, which retires version 1's id
+and host). SHA-256 of each copy:
 
-- `pairing.json`: `a49ab2ee2afe14e3360d9b498796efc6cf8bdb206be7d3e487a9b910968b533b`
+- `pairing.json`: `33b651848f39caaa0b4d8925ebab4d7197c010975df2cc2401998e3f5b8c38c6`
 - `fingerprint.json`: `cd3e1aa84ffe82d6b2524a54cb44d89092965c9c5a0881cde56354e194aae4d8`
-- `mediators.json`: `ad234ab4c9d3eb6e25a56efdf52a82db87f52af092b4d88e84e2bca3638cc7a7`
+- `mediators.json`: `63115b14b2c83a5c4b79df529ec3535bef4b849978553cefd84c77186aa156eb`
 
 `pairing.json` holds the three pairing messages (`pair-claim`, `pair-number`, `pair-verdict` at 1.0), signed with test keys
 only, the agent's verdicts for a typed number, and the entry rule for it; `src/connect/pair_protocol/vectors.rs` holds

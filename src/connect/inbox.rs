@@ -136,6 +136,9 @@ pub enum Dropped {
     /// A chat envelope whose payload `type` is `reaction`: an emoji on a message, not a message to the agent. Nothing
     /// is kept and nothing wakes the agent.
     Reaction,
+    /// A `pair` has replaced the pairing this process runs on: nothing more is kept for it, so nothing of the earlier
+    /// pairing reaches the new one's inbox.
+    PairingReplaced,
 }
 
 /// What happened to a message that was taken.

@@ -2,7 +2,8 @@
 //!
 //! The inbox takes a revocation only from the pairing's own chat address (`chatDid`, as every owner message), so a
 //! kept one is the owner's. The owner records it beside the configuration (`connect-revoked.json`), naming the
-//! pairing it ends (the configuration's session key). From then on, for that pairing:
+//! pairing it ends: the session key the owner read when it opened (an owner that could not read one records nothing).
+//! From then on, for that pairing:
 //!
 //! - the daemon runs no turn: each line is passed over, so none waits for a later pairing;
 //! - a `serve` or daemon already running ends the chat's work (the owner's mediator session, its heartbeats, the

@@ -936,6 +936,11 @@ impl Owner {
             self.heartbeat_after_introduction(&outcome);
             return outcome;
         }
+        // A process still on a pairing that `pair` has replaced keeps nothing more: its lines would land in the new
+        // pairing's inbox after the cursor `start_after_pairing` moved.
+        if self.pairing_replaced() {
+            return Ok(Handled::Dropped(Dropped::PairingReplaced));
+        }
         let chat_did = self.introduced.as_ref().map(|i| i.chat_did.clone());
         Ok(
             match self
@@ -971,17 +976,26 @@ impl Owner {
                         .as_ref()
                         .and_then(|p| p.get("revokedAt"))
                         .and_then(Value::as_str);
-                    match super::revoked::record(
-                        &self.config_path,
-                        self.session_key.as_deref(),
-                        &event.issuer,
-                        revoked_at,
-                        now,
-                    ) {
-                        Ok(_) => tracing::info!("{}", super::revoked::LINE),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "a revocation from the owner could not be recorded")
-                        }
+                    match self.session_key.as_deref() {
+                        // With no session key of its own (the configuration could not be read when it opened), this
+                        // owner cannot say which pairing the revocation ends, so it records none.
+                        None => tracing::warn!(
+                            "a revocation from the owner arrived, but this process could not read its pairing when it \
+                             started, so it was not recorded; the VTA still refuses this agent"
+                        ),
+                        Some(session_key) => match super::revoked::record(
+                            &self.config_path,
+                            Some(session_key),
+                            &event.issuer,
+                            revoked_at,
+                            now,
+                        ) {
+                            Ok(_) => tracing::info!("{}", super::revoked::LINE),
+                            Err(e) => tracing::warn!(
+                                error = %e,
+                                "a revocation from the owner could not be recorded"
+                            ),
+                        },
                     }
                     Handled::Taken(Taken::Kept(event))
                 }

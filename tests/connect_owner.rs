@@ -2277,7 +2277,11 @@ async fn a_revocation_from_chat_did_ends_the_pairing_and_one_from_anyone_else_do
     assert_eq!(recorded.chat_did, f.chat.holder_did());
     // `status` says so.
     let status = vta_agent_memory::cli_inbox::status(&config);
-    assert_eq!(status["revoked"]["chatDid"], f.chat.holder_did(), "{status}");
+    assert_eq!(
+        status["revoked"]["chatDid"],
+        f.chat.holder_did(),
+        "{status}"
+    );
     // A new pairing starts without it.
     vta_agent_memory::connect::owner::start_after_pairing(&config, f.now, None).unwrap();
     assert_eq!(revoked::current(&config), None, "a re-pair clears it");

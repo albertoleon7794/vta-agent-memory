@@ -2921,6 +2921,7 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
         sessions_dir,
         Some(&c.name),
         c.force,
+        unix_now(),
     )?;
     // Until the configuration is written, a step that fails removes this pairing's key.
     let key_guard = pair::PairingKeyGuard::new(&c.config_path, &pending);

@@ -483,24 +483,38 @@ mod tests {
 /// systemd user service, a container).
 const NO_DEFAULT_STORE: &str = "No default store has been set";
 
-/// `e`, with what to do about it when the cause is that this machine has no OS credential store: set
-/// `VTI_SECURE_STORE=file`, which keeps the plugin's keys in an owner-only file. Any other error is returned as it is,
+/// The file the SDK's file store keeps this plugin's keys in when `VTI_SECURE_STORE=file` is set: `sessions.json` in
+/// [`sessions_dir`], created at mode 0600 in a 0700 folder.
+pub fn file_store_path() -> Option<PathBuf> {
+    sessions_dir().ok().map(|d| d.join("sessions.json"))
+}
+
+/// `e`, with what can be done about it when the cause is that this machine has no OS credential store: what
+/// `VTI_SECURE_STORE=file` does, where it keeps the keys, and what that costs. Any other error is returned as it is,
 /// and so is this one when the file store was already chosen.
 pub fn with_secure_store_hint(e: anyhow::Error) -> anyhow::Error {
     let file_chosen = std::env::var("VTI_SECURE_STORE").is_ok_and(|v| v.trim() == "file");
-    secure_store_hint(e, file_chosen)
+    let path = file_store_path().map_or_else(
+        || "sessions.json in this plugin's configuration folder".to_string(),
+        |p| p.display().to_string(),
+    );
+    secure_store_hint(e, file_chosen, &path)
 }
 
-/// [`with_secure_store_hint`] with whether the file store was chosen given, so a test does not read the environment.
-fn secure_store_hint(e: anyhow::Error, file_chosen: bool) -> anyhow::Error {
+/// [`with_secure_store_hint`] with whether the file store was chosen, and its file, given: a test reads no
+/// environment.
+fn secure_store_hint(e: anyhow::Error, file_chosen: bool, path: &str) -> anyhow::Error {
     if file_chosen || !format!("{e:#}").contains(NO_DEFAULT_STORE) {
         return e;
     }
-    e.context(
+    e.context(format!(
         "this machine has no OS credential store the plugin can open (no desktop keyring, as on a server or under a \
-         systemd user service). Set VTI_SECURE_STORE=file to keep the plugin's keys in a file readable by you only \
-         (plaintext at mode 0600, so only where the disk itself is trusted), then run the command again",
-    )
+         systemd user service). Setting VTI_SECURE_STORE=file instead keeps the agent's keys unencrypted in a file \
+         only your user can read ({path}). Anything that can read your user's files (other programs you run, root, \
+         backups, a copied container volume) can then act as this agent at your VTA. Use it only on an account or \
+         machine kept for this agent, keep the file out of backups, and if it may have been copied, revoke the agent \
+         on your phone and pair again"
+    ))
 }
 
 #[cfg(test)]
@@ -512,18 +526,26 @@ mod secure_store_hint_tests {
         let e =
             anyhow::anyhow!("No default store has been set, so cannot search or create entries")
                 .context("minting the pairing identity");
-        let said = format!("{:#}", secure_store_hint(e, false));
+        let said = format!(
+            "{:#}",
+            secure_store_hint(e, false, "/home/a/.config/x/sessions.json")
+        );
         assert!(said.contains("VTI_SECURE_STORE=file"), "{said}");
+        // Where the file is, and what it costs.
+        assert!(said.contains("/home/a/.config/x/sessions.json"), "{said}");
+        assert!(said.contains("revoke the agent on your phone"), "{said}");
         // The SDK's own words stay in the chain.
         assert!(said.contains("No default store has been set"), "{said}");
         // Control: any other error is left as it is.
         let other = format!(
             "{:#}",
-            secure_store_hint(anyhow::anyhow!("permission denied"), false)
+            secure_store_hint(anyhow::anyhow!("permission denied"), false, "f")
         );
         assert_eq!(other, "permission denied");
         // Nor is it added when the file store was already chosen.
         let chosen = anyhow::anyhow!("No default store has been set");
-        assert!(!format!("{:#}", secure_store_hint(chosen, true)).contains("VTI_SECURE_STORE"));
+        assert!(
+            !format!("{:#}", secure_store_hint(chosen, true, "f")).contains("VTI_SECURE_STORE")
+        );
     }
 }

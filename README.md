@@ -206,9 +206,15 @@ one `pnm acl create`. Nothing else — no `pnm` on this machine.
 
 On Linux: `libdbus-1` (the prebuilt binary links it), and an OS credential store the session can open (a desktop
 keyring, through the Secret Service). On a host with none (a server, a container, a systemd user service), every
-command that keeps a key stops with "No default store has been set" unless `VTI_SECURE_STORE=file` is set, which keeps
-the keys in a plaintext JSON file at mode 0600 instead: use it only where the disk itself is trusted, and set it for
-every process of the agent (`pair`, `serve`, `daemon`), since each reads the same store.
+command that keeps a key stops with "No default store has been set". `VTI_SECURE_STORE=file` makes it keep the keys
+in a file instead: `sessions.json` in the plugin's configuration folder (`~/.config/vta-agent-memory/sessions.json`
+on Linux, or `$XDG_CONFIG_HOME/vta-agent-memory/sessions.json`), created at mode 0600 in a 0700 folder.
+This keeps the agent's keys unencrypted in a file only your user can read. Anything that can read your user's files
+(other programs you run, root, backups, a copied container volume) can then act as this agent at your VTA. Use it
+only on an account or machine kept for this agent, keep the file out of backups, and if it may have been copied,
+revoke the agent on your phone and pair again.
+Set it for every process of the agent (`pair`, `serve`, `daemon`), since each reads the same store. Do not set it on a
+desktop that has a keyring: the plugin then reads only the file, and no longer sees keys already in the keyring.
 
 For `setup`: a VTA you have already logged into with `pnm` **here**. It reads
 `pnm`'s own config (`dirs::config_dir()/pnm` — `~/Library/Application Support/pnm`
@@ -463,9 +469,10 @@ command. It does not start while a `serve` holds the agent's chat, and says whic
 beside it waits. To keep it running across logouts and reboots, run
 it under a service manager, for example a systemd user unit with
 `ExecStart=/path/to/vta-agent-memory daemon -- /path/to/turn-command`, `Restart=on-failure` and `RestartSec=30` (with
-`loginctl enable-linger`). A systemd user service usually has no desktop keyring to open, so such a host needs
-`VTI_SECURE_STORE=file` (see Prerequisites): set it in the unit (`Environment=VTI_SECURE_STORE=file`) and in the shell
-where you run `pair`, so both read the same store. A daemon started while a `serve` holds the agent's chat exits; the 30-second pause keeps
+`loginctl enable-linger`). Run the unit as a user account kept for this agent alone. A systemd user service usually
+has no desktop keyring to open, so such a host needs `VTI_SECURE_STORE=file` (see Prerequisites, which say what it
+costs): set it in the unit (`Environment=VTI_SECURE_STORE=file`) and in that user's shell where you run `pair`, so
+both read the same store. A daemon started while a `serve` holds the agent's chat exits; the 30-second pause keeps
 systemd trying until the chat is free, instead of giving up after five quick starts. To pair a headless host, run `pair --notice-file FILE` there and read the link from FILE;
 the approval stays on your phone.
 

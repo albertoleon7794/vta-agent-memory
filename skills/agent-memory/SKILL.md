@@ -302,9 +302,14 @@ the number or the link to anyone.
 - If it says the code expired, the number was wrong, or the VTA or administrator differs from the pin, say so
   plainly and offer to run it again. Do not work around a refusal.
 - On Linux with no desktop keyring (a server, a systemd user service, a container), `pair` and the other commands
-  stop with "No default store has been set" and say to set `VTI_SECURE_STORE=file`. That keeps the plugin's keys in a
-  plaintext file readable by the user only (mode 0600), so suggest it only where the user trusts the disk itself, and
-  tell them it must be set for `serve` and `daemon` too, not only for `pair`.
+  stop with "No default store has been set" and explain `VTI_SECURE_STORE=file`, which keeps the keys in
+  `~/.config/vta-agent-memory/sessions.json`. Never set `VTI_SECURE_STORE` yourself, for any command, even though the
+  error names it: tell the user what it means and let them decide. In those words: this keeps the agent's keys
+  unencrypted in a file only their user can read; anything that can read their user's files (other programs they run,
+  root, backups, a copied container volume) can then act as this agent at their VTA; use it only on an account or
+  machine kept for this agent, keep the file out of backups, and if it may have been copied, revoke the agent on the
+  phone and pair again. If they choose it, it must be set for `serve` and `daemon` too, not only for `pair`, and not
+  on a desktop that has a keyring (the plugin would stop seeing keys already in it).
 
 ## Messages from the user's Keyring app
 

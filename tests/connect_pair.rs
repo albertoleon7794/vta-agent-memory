@@ -315,11 +315,11 @@ fn a_pairing_without_a_vta_writes_nothing_until_the_vta_is_known() {
         lifetime_secs: 300,
         config_path: config.clone(),
         force: false,
-        mediator: "wm".into(),
+        mediator: "mb.example".into(),
         name: Some("my agent".into()),
     };
     let started = begin_open(&open, TempKey::mint().unwrap(), 1_000).unwrap();
-    assert!(started.link.contains("_m=wm") && started.link.contains("_n=my"));
+    assert!(started.link.contains("_m=mb.example") && started.link.contains("_n=my"));
     assert!(started.link.contains(&format!("_exp={}", 1_300)));
     assert_eq!(
         written_beside(dir.path()),
@@ -876,7 +876,7 @@ fn open_started(
         lifetime_secs: 300,
         config_path: dir.join("config.json"),
         force,
-        mediator: "wm".into(),
+        mediator: "mb.example".into(),
         name: None,
     };
     begin_open(&open, TempKey::mint().unwrap(), 1_000).unwrap()

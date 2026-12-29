@@ -147,10 +147,11 @@ fn kind(doc: &Value) -> String {
 
 #[test]
 fn the_mediator_host_comes_from_the_links_mediator() {
-    assert_eq!(
-        mediator_host_for("wm").unwrap(),
-        "mediator-v2.asml.berkmancenter.org"
-    );
+    // The registry's retired id and host are no mediator any more.
+    for (id, host) in vta_agent_memory::connect::pair_protocol::registry::RETIRED {
+        assert!(mediator_host_for(id).is_err(), "{id}");
+        assert!(mediator_host_for(host).is_err(), "{host}");
+    }
     assert_eq!(mediator_host_for("m.example.org").unwrap(), "m.example.org");
     assert!(mediator_host_for("zz").is_err());
 }
@@ -275,7 +276,7 @@ struct Run {
 }
 
 async fn run(typed: Option<&str>, pin: Pin, phone_vta: &str) -> Run {
-    let med = Mediator::new("did:web:mediator-v2.asml.berkmancenter.org", false);
+    let med = Mediator::new("did:web:mb.example", false);
     let k_t = TempKey::mint().unwrap();
     let (k_p_did, k_p) = holder();
     let agent_ep = med.endpoint(k_t.did());
@@ -285,14 +286,20 @@ async fn run(typed: Option<&str>, pin: Pin, phone_vta: &str) -> Run {
     open_account(&agent_ep).await.unwrap();
 
     let expires = Utc::now() + TimeDelta::seconds(300);
-    let mut half =
-        AgentHalf::new(k_t.holder().unwrap(), REQUEST, "wm", expires, pin.clone()).unwrap();
+    let mut half = AgentHalf::new(
+        k_t.holder().unwrap(),
+        REQUEST,
+        "mb.example",
+        expires,
+        pin.clone(),
+    )
+    .unwrap();
     let mut phone = PhoneHalf::new(
         k_p,
         &ScannedLink {
             from: k_t.did().to_string(),
             id: REQUEST.into(),
-            mediator: "wm".into(),
+            mediator: "mb.example".into(),
         },
     )
     .unwrap();

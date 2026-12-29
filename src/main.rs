@@ -219,9 +219,10 @@ enum Command {
         )]
         d63: bool,
         /// With `--d63`: the mediator the pairing messages go through: a
-        /// registry id or a host. The default is Keyring's own.
-        #[arg(long, value_name = "ID_OR_HOST", default_value = "wm")]
-        pair_mediator: String,
+        /// mediator host, or a registry id Keyring knows. Required with
+        /// `--d63`: there is no default mediator.
+        #[arg(long, value_name = "ID_OR_HOST")]
+        pair_mediator: Option<String>,
         /// Replace a pairing still under way, or one that already works for this VTA and name (the old agent's entry
         /// on the VTA is then removed once the new pairing is confirmed; if that fails you are told which entry to
         /// remove in Keyring). Without it, `pair` stops and changes nothing when this VTA already has a pairing.
@@ -2714,7 +2715,7 @@ struct PairCommand {
     light_terminal: bool,
     name: String,
     granter_did: Option<String>,
-    pair_mediator: String,
+    pair_mediator: Option<String>,
     d63: bool,
     force: bool,
     notice_file: Option<PathBuf>,
@@ -2759,7 +2760,12 @@ impl PairSurface {
 
 /// `pair --d63`: sign in on the mediator, show the code, let the phone scan it and type the number this terminal
 /// shows, learn the VTA and granter from the phone, and wait for the grant at that VTA.
-async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
+/// What `pair --d63` says, before anything else, when no mediator was named.
+const NO_PAIR_MEDIATOR: &str = "`pair --d63` needs the mediator its pairing messages go through, and there is no \
+     default: name one with --pair-mediator (a mediator host, or a registry id your Keyring knows). Nothing was \
+     started.";
+
+async fn pair_d63(mut c: PairCommand) -> anyhow::Result<()> {
     use std::io::IsTerminal;
     use vta_agent_memory::connect::keys::{PendingPairing, RequestedScope};
     use vta_agent_memory::connect::pair;
@@ -2826,8 +2832,23 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
             purposes: c.purposes.clone(),
         });
 
+    // There is no default mediator: the person names the one the pairing messages go through, and a name that is not
+    // a mediator (a retired id or host among them) is refused on the arguments alone, before anything is created.
+    let pair_mediator = c
+        .pair_mediator
+        .clone()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| anyhow::anyhow!(NO_PAIR_MEDIATOR))?;
+    pair_mailbox::mediator_host_for(&pair_mediator)?;
+
+    // The configuration as it resolves, so a path through a link shares the lock and the record with the real one.
+    c.config_path = pair::resolved_config_path(&c.config_path);
+    // This run's pairing lock, before `K_t` is minted or its mediator account opened, so a refused run creates nothing.
+    let lock = pair::PairingLock::acquire(&c.config_path)?;
+
     // R4: K_t signs in on the mediator and opens both forwarded flags before there is a link to show.
-    let mediator_did = pair_mailbox::mediator_did_for(&c.pair_mediator).await?;
+    let mediator_did = pair_mailbox::mediator_did_for(&pair_mediator).await?;
     let key = TempKey::mint()?;
     let account = key.account(&mediator_did).await?;
     let opened = pair_mailbox::open_account(&account).await;
@@ -2840,11 +2861,12 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
         lifetime_secs: c.lifetime,
         config_path: c.config_path.clone(),
         force: c.force,
-        mediator: c.pair_mediator.clone(),
+        mediator: pair_mediator.clone(),
         name: Some(c.name.clone()),
     };
     let holder = key.holder()?;
-    let started = match pair::begin_open(&args, key, unix_now()) {
+    // `started` holds this run's pairing lock until this function returns, after the configuration is written.
+    let started = match pair::begin_open_held(&args, key, unix_now(), lock) {
         Ok(s) => s,
         Err(e) => {
             mailbox.0.shutdown().await;
@@ -2859,7 +2881,7 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
         let mut half = AgentHalf::new(
             holder,
             &started.request_id,
-            &c.pair_mediator,
+            &pair_mediator,
             expires_at,
             plan.pin.clone(),
         )?;
@@ -3065,10 +3087,15 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
 /// `pair` by default: the flow the released apps read (link format `0.1`). Start a pairing, show its link, and wait
 /// for the owner's grant at the pinned VTA: no number, the VTA from this machine's config or typed twice, the granter
 /// declared by hand.
-async fn pair_v1(c: PairCommand) -> anyhow::Result<()> {
+async fn pair_v1(mut c: PairCommand) -> anyhow::Result<()> {
     use vta_agent_memory::connect::keys::{PendingPairing, RequestedScope};
     use vta_agent_memory::connect::pair;
 
+    // The configuration as it resolves, so a path through a link shares the lock and the record with the real one.
+    c.config_path = pair::resolved_config_path(&c.config_path);
+    // Before anything is read or asked: this run's pairing lock, so the VTA read from the configuration and the answer
+    // typed here are still true when the pairing's record is saved. Held until this function returns.
+    let lock = pair::PairingLock::acquire(&c.config_path)?;
     let configured = pair::configured_vta(&c.config_path)?;
     let confirmed = match (&configured, &c.vta_did) {
         (None, Some(_)) => {
@@ -3097,7 +3124,7 @@ async fn pair_v1(c: PairCommand) -> anyhow::Result<()> {
     // rather than after a temporary key and a pairing link were made for nothing.
     let (mediator_did, url) =
         setup::discover_didcomm_endpoint(&vta_did, c.mediator_did.clone(), c.url.clone()).await?;
-    let started = pair::begin(
+    let started = pair::begin_held(
         pair::PairArgs {
             vta_did,
             requested,
@@ -3108,9 +3135,12 @@ async fn pair_v1(c: PairCommand) -> anyhow::Result<()> {
         },
         unix_now(),
         vta_agent_memory::enrol::sessions_dir()?,
+        lock,
     )?;
     let pending = started.pending;
     let replaced = started.replaced;
+    // Held until this function returns, after the configuration is written: no other `pair` runs here meanwhile.
+    let _pairing_lock = started.lock;
     // Until the configuration is written, a step that fails removes this pairing's key.
     let key_guard = pair::PairingKeyGuard::new(&c.config_path, &pending);
     println!("Scan this with Keyring on your phone, or open the link there:\n");

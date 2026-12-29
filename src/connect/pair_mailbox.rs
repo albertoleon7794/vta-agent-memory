@@ -75,7 +75,7 @@ pub async fn open_account(port: &impl AccountPort) -> anyhow::Result<()> {
 
 /// The mediator's host for a link's `_m` (a registry id or a host).
 pub fn mediator_host_for(mediator: &str) -> anyhow::Result<String> {
-    registry::resolve(mediator).map_err(|e| anyhow!("the pairing mediator: {e:?}"))
+    registry::resolve(mediator).map_err(|e| anyhow!("the pairing mediator: {e}"))
 }
 
 /// The DID a mediator host answers to, from its published did:webvh log (`/.well-known/did.jsonl`): the `state.id` of

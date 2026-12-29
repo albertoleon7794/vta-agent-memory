@@ -586,3 +586,94 @@ fn a_chat_of_any_minor_of_major_1_is_a_turn_and_another_major_is_not() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0.kind, "keyring/chat/1.1");
 }
+
+#[test]
+fn a_revoked_pairing_runs_no_turn_and_leaves_nothing_for_the_next_pairing() {
+    use vta_agent_memory::connect::revoked;
+    let (_dir, paths) = setup();
+    write_inbox(&paths, &[chat_line(1)]);
+    revoked::record(
+        &paths.config,
+        None,
+        "did:key:z6MkChat",
+        None,
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let host = Recording::default();
+    let pass = deliver_pending(&paths, &host).unwrap();
+    assert_eq!((pass.delivered, pass.control), (0, 1));
+    assert!(host.events.borrow().is_empty(), "no turn while revoked");
+    assert_eq!(
+        read_cursor(&paths),
+        1,
+        "and the line is passed over, not kept for later"
+    );
+    // A new pairing clears it. Control: a line that arrives after the re-pair is a turn again.
+    vta_agent_memory::connect::owner::start_after_pairing(&paths.config, chrono::Utc::now(), None)
+        .unwrap();
+    write_inbox(&paths, &[chat_line(1), chat_line(2)]);
+    assert_eq!(deliver_pending(&paths, &host).unwrap().delivered, 1);
+    assert_eq!(host.events.borrow().len(), 1);
+}
+
+#[test]
+fn a_re_pair_leaves_the_last_pairings_unread_lines_behind() {
+    let (_dir, paths) = setup();
+    // Two lines the last pairing never handed on (no daemon ran meanwhile).
+    write_inbox(&paths, &[chat_line(1), revoked_line(2)]);
+    vta_agent_memory::connect::owner::start_after_pairing(&paths.config, chrono::Utc::now(), None)
+        .unwrap();
+    let host = Recording::default();
+    assert_eq!(deliver_pending(&paths, &host).unwrap().delivered, 0);
+    assert!(
+        host.events.borrow().is_empty(),
+        "nothing of the last pairing runs under this one"
+    );
+    // Control: a line that arrives after the re-pair is a turn.
+    write_inbox(&paths, &[chat_line(1), revoked_line(2), chat_line(3)]);
+    assert_eq!(deliver_pending(&paths, &host).unwrap().delivered, 1);
+}
+
+#[test]
+fn a_re_pair_leaves_the_last_pairings_unread_lines_out_of_the_sessions_inbox() {
+    let (_dir, paths) = setup();
+    write_inbox(&paths, &[chat_line(1)]);
+    vta_agent_memory::connect::owner::start_after_pairing(&paths.config, chrono::Utc::now(), None)
+        .unwrap();
+    // What `serve`'s `inbox` tool and channel hand on: nothing of the last pairing.
+    assert!(
+        vta_agent_memory::channel::take_pending_views(&paths)
+            .unwrap()
+            .is_empty()
+    );
+    // Control: a line that arrives after the re-pair is handed on.
+    write_inbox(&paths, &[chat_line(1), chat_line(2)]);
+    assert_eq!(
+        vta_agent_memory::channel::take_pending_views(&paths)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_revocation_of_an_earlier_pairing_does_not_stop_this_one() {
+    use vta_agent_memory::connect::revoked;
+    let (_dir, paths) = setup();
+    write_inbox(&paths, &[chat_line(1)]);
+    // Recorded against another session key than the configuration's: an earlier pairing's.
+    std::fs::write(
+        revoked::path_beside(&paths.config),
+        json!({ "sessionKey": "connect:did:webvh:old@link", "chatDid": "did:key:z6MkChat", "receivedAt": "2026-12-01T00:00:00Z" }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &paths.config,
+        json!({ "version": 1, "contextId": "c", "identity": { "serviceName": "s", "sessionKey": "connect:did:webvh:new@link", "sessionsDir": "/tmp", "vtaDid": "did:webvh:new" } }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(revoked::current(&paths.config), None);
+    let host = Recording::default();
+    assert_eq!(deliver_pending(&paths, &host).unwrap().delivered, 1);
+}

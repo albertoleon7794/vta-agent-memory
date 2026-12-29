@@ -594,6 +594,12 @@ impl MemoryMcp {
     ) -> Result<CallToolResult, McpError> {
         use crate::connect::{envelope, owner};
         let side = self.connect_side()?;
+        if crate::connect::revoked::current(&side.config_path).is_some() {
+            return Err(McpError::invalid_request(
+                crate::connect::revoked::LINE,
+                None,
+            ));
+        }
         let introduced: crate::connect::introduction::Introduction =
             std::fs::read_to_string(owner::introduction_path(&side.config_path))
                 .ok()

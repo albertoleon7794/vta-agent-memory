@@ -2220,3 +2220,220 @@ async fn the_reconnect_loop_tells_the_owner_of_each_session_that_comes_up() {
     assert_eq!(source.connects, 3);
     assert_eq!(ups.0, 2, "connects 1 and 3 came up; 2 failed");
 }
+
+// --- a revocation from the owner ends the pairing --------------------------------------------------------------
+
+async fn revoked_message(
+    signer: &HolderKey,
+    agent_did: &str,
+    n: u32,
+    issued: DateTime<Utc>,
+) -> String {
+    let payload = json!({ "revokedAt": issued.to_rfc3339() })
+        .as_object()
+        .unwrap()
+        .clone();
+    let doc = sign(
+        signer,
+        types::REVOKED,
+        &format!("urn:uuid:00000000-0000-4000-8000-{n:012}"),
+        agent_did,
+        issued,
+        payload,
+    )
+    .await
+    .unwrap();
+    json!({ "id": doc["id"], "type": doc["type"], "body": doc }).to_string()
+}
+
+#[tokio::test]
+async fn a_revocation_from_chat_did_ends_the_pairing_and_one_from_anyone_else_does_not() {
+    use vta_agent_memory::connect::revoked;
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let config = f._dir.path().join("config.json");
+    let agent_did = f.agent_did.clone();
+    // An owner that knows its pairing: it opened on a configuration it could read.
+    write_paired_config(&config, "connect:this@link");
+    drop(f.owner);
+    let mut owner = reopen(&config, &agent_did, &intro_vta());
+    // Anyone else's revocation is not taken, and changes nothing.
+    let (other_did, other_private) = common::did_key();
+    let other = HolderKey::from_did_key(&other_did, &other_private).unwrap();
+    let forged = revoked_message(&other, &agent_did, 960, f.now - Duration::seconds(20)).await;
+    assert!(matches!(
+        owner.handle(&forged, f.now).await.unwrap(),
+        Handled::Dropped(_)
+    ));
+    assert_eq!(
+        revoked::current(&config),
+        None,
+        "a stranger's revocation is ignored"
+    );
+    // The owner's (chatDid's) is kept, and recorded against this pairing.
+    let msg = revoked_message(&f.chat, &agent_did, 961, f.now - Duration::seconds(10)).await;
+    assert!(matches!(
+        owner.handle(&msg, f.now).await.unwrap(),
+        Handled::Taken(Taken::Kept(_))
+    ));
+    let recorded = revoked::current(&config).expect("the pairing is revoked");
+    assert_eq!(recorded.chat_did, f.chat.holder_did());
+    // `status` says so.
+    let status = vta_agent_memory::cli_inbox::status(&config);
+    assert_eq!(
+        status["revoked"]["chatDid"],
+        f.chat.holder_did(),
+        "{status}"
+    );
+    // A new pairing starts without it.
+    vta_agent_memory::connect::owner::start_after_pairing(&config, f.now, None).unwrap();
+    assert_eq!(revoked::current(&config), None, "a re-pair clears it");
+}
+
+#[tokio::test]
+async fn a_revocation_taken_after_a_re_pair_is_recorded_for_the_pairing_it_ends() {
+    use vta_agent_memory::connect::revoked;
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let config = f._dir.path().join("config.json");
+    let agent_did = f.agent_did.clone();
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let write_config = |key: &str| {
+        std::fs::write(
+            &config,
+            json!({ "version": 1, "contextId": "c", "identity": { "serviceName": "s", "sessionKey": key,
+                    "sessionsDir": "/tmp", "vtaDid": vta } })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    // An owner running on the old pairing...
+    write_config("connect:old@link");
+    drop(f.owner);
+    let mut owner = reopen(&config, &agent_did, &vta);
+    // ...while `pair` writes a new one, and then the old owner's revocation arrives.
+    write_config("connect:new@link");
+    let msg = revoked_message(&f.chat, &agent_did, 970, f.now - Duration::seconds(10)).await;
+    owner.handle(&msg, f.now).await.unwrap();
+    assert_eq!(
+        revoked::current(&config),
+        None,
+        "the old pairing's revocation does not end the new one"
+    );
+    // Control: it was recorded, for the old pairing.
+    write_config("connect:old@link");
+    assert!(revoked::current(&config).is_some());
+}
+
+fn intro_vta() -> String {
+    intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A paired agent's configuration at `config`, signing in under `session_key`.
+fn write_paired_config(config: &std::path::Path, session_key: &str) {
+    std::fs::write(
+        config,
+        json!({ "version": 1, "contextId": "c", "identity": { "serviceName": "s", "sessionKey": session_key,
+                "sessionsDir": "/tmp", "vtaDid": intro_vta() } })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_owner_that_could_not_read_its_pairing_records_no_revocation() {
+    use vta_agent_memory::connect::revoked;
+    let v = vdc_vectors();
+    // The fixture's owner opened with no configuration to read, so it has no session key of its own.
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let config = f._dir.path().join("config.json");
+    let mut owner = f.owner;
+    // A configuration written meanwhile (a new pairing) must not be revoked by this owner's message.
+    write_paired_config(&config, "connect:new@link");
+    let msg = revoked_message(&f.chat, &f.agent_did, 980, f.now - Duration::seconds(10)).await;
+    assert!(matches!(
+        owner.handle(&msg, f.now).await.unwrap(),
+        Handled::Taken(Taken::Kept(_))
+    ));
+    assert_eq!(revoked::current(&config), None);
+    assert!(
+        !revoked::path_beside(&config).exists(),
+        "nothing was recorded"
+    );
+}
+
+async fn chat_from(key: &HolderKey, agent_did: &str, n: u32, issued: DateTime<Utc>) -> String {
+    let doc = sign(
+        key,
+        types::CHAT,
+        &format!("urn:uuid:00000000-0000-4000-8000-{n:012}"),
+        agent_did,
+        issued,
+        json!({ "profile": "keyring.chat/1", "eventId": "01JDQ7Z8XK3V0N5T2W9R4M6B1C", "type": "message",
+                "content": { "format": "text/plain", "text": "hello" } })
+        .as_object()
+        .unwrap()
+        .clone(),
+    )
+    .await
+    .unwrap();
+    wrap(&doc)
+}
+
+#[tokio::test]
+async fn a_process_still_on_a_replaced_pairing_keeps_nothing_more() {
+    use vta_agent_memory::connect::inbox::{Paths, read_events};
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let config = f._dir.path().join("config.json");
+    let mut old = f.owner;
+    // `pair` again: the last pairing's introduction is gone.
+    vta_agent_memory::connect::owner::start_after_pairing(
+        &config,
+        f.now,
+        Some(f.granter.holder_did()),
+    )
+    .unwrap();
+    // The old process, still on the old pairing, gets a chat from the old chat identity: nothing is kept.
+    let late = chat_from(&f.chat, &f.agent_did, 991, f.now - Duration::seconds(5)).await;
+    assert!(matches!(
+        old.handle(&late, f.now).await.unwrap(),
+        Handled::Dropped(Dropped::PairingReplaced)
+    ));
+    // Control: the new pairing's process, introduced to a new chat identity, keeps that identity's chat.
+    drop(old);
+    let mut new = reopen(&config, &f.agent_did, &intro_vta());
+    let (new_chat_did, new_chat_private) = common::did_key();
+    let new_chat = HolderKey::from_did_key(&new_chat_did, &new_chat_private).unwrap();
+    let doc = introduction_doc(
+        &f.granter,
+        &f.agent_did,
+        &intro_vta(),
+        &new_chat_did,
+        &f.persona,
+        "urn:uuid:00000000-0000-4000-8000-000000000990",
+        "2026-11-20T11:00:50Z",
+    )
+    .await;
+    assert!(matches!(
+        new.handle(&wrap(&doc), f.now).await.unwrap(),
+        Handled::Introduced(_)
+    ));
+    let fresh = chat_from(&new_chat, &f.agent_did, 992, f.now - Duration::seconds(4)).await;
+    assert!(matches!(
+        new.handle(&fresh, f.now).await.unwrap(),
+        Handled::Taken(Taken::Kept(_))
+    ));
+    let lines = read_events(&Paths::beside(&config).inbox).unwrap();
+    assert_eq!(
+        lines.iter().map(|l| l.issuer.as_str()).collect::<Vec<_>>(),
+        vec![new_chat_did.as_str()],
+        "only the new pairing's chat is in the inbox"
+    );
+}

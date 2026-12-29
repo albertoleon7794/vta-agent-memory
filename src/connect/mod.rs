@@ -29,6 +29,7 @@ pub mod pairing;
 pub mod persona;
 pub mod prefetch;
 pub mod profile;
+pub mod revoked;
 pub mod room_breaker;
 pub mod room_events;
 pub mod room_offer;

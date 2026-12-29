@@ -173,6 +173,20 @@ pub fn start_after_pairing(
     // The room registry belongs to the pairing that offered its rooms, and so does the send queue.
     std::fs::remove_file(super::room_offer::registry_path(config_path)).ok();
     std::fs::remove_file(outgoing_path(config_path)).ok();
+    // A revocation ended the last pairing, not this one.
+    super::revoked::clear(config_path);
+    // Nor are the last pairing's unread lines this one's: no turn, channel or `inbox` call shows them under it.
+    for paths in [
+        super::inbox::Paths::beside(config_path),
+        super::inbox::Paths::room_beside(config_path),
+    ] {
+        if let Some(last) = super::inbox::read_events(&paths.inbox)
+            .ok()
+            .and_then(|lines| lines.last().map(|l| l.seq))
+        {
+            super::inbox::advance_cursor(&paths, last)?;
+        }
+    }
     // The owner's settings (answersOthers, locale, handle) are the last agent's too: a re-pair starts from the defaults.
     std::fs::remove_file(super::settings::path_beside(config_path)).ok();
     // The owner's report of others' mentions belongs to the pairing too, and so do the agent's name records.
@@ -385,6 +399,9 @@ pub struct Owner {
     vta_did: String,
     granter: Option<Granter>,
     introduced: Option<Introduction>,
+    /// The session key of the pairing this owner runs on, read when it opens: a revocation is recorded for this
+    /// pairing, whatever the configuration says by the time it arrives.
+    session_key: Option<String>,
     /// `K_a`'s key, for the VDC acceptance and its envelope; `None` for an owner that signs nothing.
     agent_key: Option<vta_sdk::trust_task_sign::HolderKey>,
     outgoing: std::collections::VecDeque<super::mediator::Outgoing>,
@@ -420,6 +437,9 @@ impl Owner {
             vta_did: vta_did.into(),
             granter: load(&granter_path(config_path)),
             introduced: load(&introduction_path(config_path)),
+            session_key: crate::config::Config::load(config_path)
+                .ok()
+                .map(|c| c.identity.session_key),
             agent_key: None,
             outgoing: std::collections::VecDeque::new(),
             unconfirmed: Vec::new(),
@@ -916,6 +936,11 @@ impl Owner {
             self.heartbeat_after_introduction(&outcome);
             return outcome;
         }
+        // A process still on a pairing that `pair` has replaced keeps nothing more: its lines would land in the new
+        // pairing's inbox after the cursor `start_after_pairing` moved.
+        if self.pairing_replaced() {
+            return Ok(Handled::Dropped(Dropped::PairingReplaced));
+        }
         let chat_did = self.introduced.as_ref().map(|i| i.chat_did.clone());
         Ok(
             match self
@@ -939,6 +964,40 @@ impl Owner {
                         Ok(outcome) => Handled::RoomOffer(event, outcome),
                         Err(e) => Handled::RoomOfferNotRecorded(event, e.to_string()),
                     }
+                }
+                Ok(Taken::Kept(event))
+                    if super::envelope::base_type(&event.kind)
+                        == super::envelope::base_type(super::envelope::types::REVOKED) =>
+                {
+                    // The inbox took it from `chatDid` alone, so it is the owner's: this pairing ends here. The key is
+                    // kept; a new `pair` replaces the pairing.
+                    let revoked_at = event
+                        .payload
+                        .as_ref()
+                        .and_then(|p| p.get("revokedAt"))
+                        .and_then(Value::as_str);
+                    match self.session_key.as_deref() {
+                        // With no session key of its own (the configuration could not be read when it opened), this
+                        // owner cannot say which pairing the revocation ends, so it records none.
+                        None => tracing::warn!(
+                            "a revocation from the owner arrived, but this process could not read its pairing when it \
+                             started, so it was not recorded; the VTA still refuses this agent"
+                        ),
+                        Some(session_key) => match super::revoked::record(
+                            &self.config_path,
+                            Some(session_key),
+                            &event.issuer,
+                            revoked_at,
+                            now,
+                        ) {
+                            Ok(_) => tracing::info!("{}", super::revoked::LINE),
+                            Err(e) => tracing::warn!(
+                                error = %e,
+                                "a revocation from the owner could not be recorded"
+                            ),
+                        },
+                    }
+                    Handled::Taken(Taken::Kept(event))
                 }
                 Ok(Taken::Kept(event))
                     if super::envelope::base_type(&event.kind) == "keyring/agent/room-withdraw" =>

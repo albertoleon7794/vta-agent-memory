@@ -17,6 +17,17 @@ identity, and whoever approves it decides what this agent may do.
 - If this machine has no memory configuration yet, the command needs the user's
   VTA: pass `--vta-did <their VTA's DID>`, and the user types it again when asked.
   Ask them for it; do not guess or look it up somewhere else.
+- On Linux with no desktop keyring (a server, a systemd user service), the
+  command stops with "No default store has been set" and explains
+  `VTI_SECURE_STORE=file`, which keeps the keys in
+  `~/.config/vta-agent-memory/sessions.json`. Tell the user what it means, in
+  these words: this keeps the agent's keys unencrypted in a file only their user
+  can read; anything that can read their user's files (other programs they run,
+  root, backups, a copied container volume) can then act as this agent at their
+  VTA; use it only on an account or machine kept for this agent, keep the file
+  out of backups, and if it may have been copied, revoke the agent on the phone
+  and pair again. The same setting must be there wherever `serve` or `daemon`
+  runs. Do not set it for them.
 - Pass `--granter-did <the DID of the administrator key on their phone>` as well.
   Keyring's introduction, which tells this agent who its owner is and where to
   chat, is accepted only from the key that granted this agent's access, and no

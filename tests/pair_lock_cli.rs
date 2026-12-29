@@ -27,9 +27,14 @@ fn pair_while_locked(extra: &[&str]) -> (String, String, Vec<std::path::PathBuf>
         .output()
         .unwrap();
     assert!(!out.status.success());
+    // The lock the test holds, and the process's own log (written beside the configuration once its folder exists),
+    // are not pairing state.
     let made = walk(home.path())
         .into_iter()
-        .filter(|p| p.file_name().is_none_or(|n| n != "pairing.lock"))
+        .filter(|p| {
+            p.file_name()
+                .is_none_or(|n| n != "pairing.lock" && n != "vta-agent-memory.log")
+        })
         .collect();
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),

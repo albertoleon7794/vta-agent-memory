@@ -2286,3 +2286,41 @@ async fn a_revocation_from_chat_did_ends_the_pairing_and_one_from_anyone_else_do
     vta_agent_memory::connect::owner::start_after_pairing(&config, f.now, None).unwrap();
     assert_eq!(revoked::current(&config), None, "a re-pair clears it");
 }
+
+#[tokio::test]
+async fn a_revocation_taken_after_a_re_pair_is_recorded_for_the_pairing_it_ends() {
+    use vta_agent_memory::connect::revoked;
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let config = f._dir.path().join("config.json");
+    let agent_did = f.agent_did.clone();
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let write_config = |key: &str| {
+        std::fs::write(
+            &config,
+            json!({ "version": 1, "contextId": "c", "identity": { "serviceName": "s", "sessionKey": key,
+                    "sessionsDir": "/tmp", "vtaDid": vta } })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    // An owner running on the old pairing...
+    write_config("connect:old@link");
+    drop(f.owner);
+    let mut owner = reopen(&config, &agent_did, &vta);
+    // ...while `pair` writes a new one, and then the old owner's revocation arrives.
+    write_config("connect:new@link");
+    let msg = revoked_message(&f.chat, &agent_did, 970, f.now - Duration::seconds(10)).await;
+    owner.handle(&msg, f.now).await.unwrap();
+    assert_eq!(
+        revoked::current(&config),
+        None,
+        "the old pairing's revocation does not end the new one"
+    );
+    // Control: it was recorded, for the old pairing.
+    write_config("connect:old@link");
+    assert!(revoked::current(&config).is_some());
+}

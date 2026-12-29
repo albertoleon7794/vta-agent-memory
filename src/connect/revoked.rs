@@ -4,12 +4,19 @@
 //! kept one is the owner's. The owner records it beside the configuration (`connect-revoked.json`), naming the
 //! pairing it ends (the configuration's session key). From then on, for that pairing:
 //!
-//! - the daemon runs no turn, and `serve` does not start the agent's chat, rooms or channel; each says so at info
-//!   level ([`LINE`]);
+//! - the daemon runs no turn: each line is passed over, so none waits for a later pairing;
+//! - a `serve` or daemon already running ends the chat's work (the owner's mediator session, its heartbeats, the
+//!   rooms and their turns) and its `reply` refuses; one started later does not start it. Each says so at info level
+//!   ([`LINE`]). After a new `pair`, start them again;
 //! - `vta-agent-memory status` shows it;
 //! - the agent's key is **kept**: nothing here removes it. A new `pair` replaces the pairing the usual way, and the
 //!   record ends with it: [`crate::connect::owner::start_after_pairing`] removes the file, and a record naming another
-//!   session key than the configuration's is not this pairing's.
+//!   session key than the configuration's is not this pairing's. The new pairing also starts past every line the last
+//!   one left unread, so none of them runs, or is shown, under it.
+//!
+//! The record names the pairing of the process that took the message ([`crate::connect::owner::Owner`] reads its
+//! session key when it opens), so a `serve` still running on an old pairing never records its owner's revocation
+//! against a new one.
 
 use std::path::{Path, PathBuf};
 
@@ -40,18 +47,17 @@ pub struct Revocation {
     pub received_at: String,
 }
 
-/// Record a revocation `chat_did` sent, for the pairing the configuration at `config_path` names now.
+/// Record a revocation `chat_did` sent, for the pairing whose session key is `session_key`: the one the process that
+/// took the message runs on, never read from the configuration at that moment (a re-pair may have rewritten it).
 pub fn record(
     config_path: &Path,
+    session_key: Option<&str>,
     chat_did: &str,
     revoked_at: Option<&str>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Revocation> {
-    let session_key = crate::config::Config::load(config_path)
-        .ok()
-        .map(|c| c.identity.session_key);
     let revocation = Revocation {
-        session_key,
+        session_key: session_key.map(str::to_string),
         chat_did: chat_did.to_string(),
         revoked_at: revoked_at.map(str::to_string),
         received_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),

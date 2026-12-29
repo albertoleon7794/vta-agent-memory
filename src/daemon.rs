@@ -495,8 +495,13 @@ pub fn inbound_event(event: &Event) -> InboundEvent {
 /// **before** its turn, so nothing is handed on twice. Control messages are passed over ([`Pass::control`]). A stranger's text goes only to a host that can deny tools, on a turn marked so.
 pub fn deliver_pending<H: HostContract>(paths: &Paths, host: &H) -> anyhow::Result<Pass> {
     let mut pass = Pass::default();
-    // A pairing its owner revoked runs no more turns (`connect::revoked`). What waits stays in the inbox.
+    // A pairing its owner revoked runs no more turns (`connect::revoked`): every line is passed over, so none is left
+    // waiting for a later pairing.
     if crate::connect::revoked::current(&paths.config).is_some() {
+        for line in pending(paths)? {
+            advance_cursor(paths, line.seq)?;
+            pass.control += 1;
+        }
         return Ok(pass);
     }
     for line in pending(paths)? {

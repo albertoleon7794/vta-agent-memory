@@ -175,6 +175,18 @@ pub fn start_after_pairing(
     std::fs::remove_file(outgoing_path(config_path)).ok();
     // A revocation ended the last pairing, not this one.
     super::revoked::clear(config_path);
+    // Nor are the last pairing's unread lines this one's: no turn, channel or `inbox` call shows them under it.
+    for paths in [
+        super::inbox::Paths::beside(config_path),
+        super::inbox::Paths::room_beside(config_path),
+    ] {
+        if let Some(last) = super::inbox::read_events(&paths.inbox)
+            .ok()
+            .and_then(|lines| lines.last().map(|l| l.seq))
+        {
+            super::inbox::advance_cursor(&paths, last)?;
+        }
+    }
     // The owner's settings (answersOthers, locale, handle) are the last agent's too: a re-pair starts from the defaults.
     std::fs::remove_file(super::settings::path_beside(config_path)).ok();
     // The owner's report of others' mentions belongs to the pairing too, and so do the agent's name records.
@@ -387,6 +399,9 @@ pub struct Owner {
     vta_did: String,
     granter: Option<Granter>,
     introduced: Option<Introduction>,
+    /// The session key of the pairing this owner runs on, read when it opens: a revocation is recorded for this
+    /// pairing, whatever the configuration says by the time it arrives.
+    session_key: Option<String>,
     /// `K_a`'s key, for the VDC acceptance and its envelope; `None` for an owner that signs nothing.
     agent_key: Option<vta_sdk::trust_task_sign::HolderKey>,
     outgoing: std::collections::VecDeque<super::mediator::Outgoing>,
@@ -422,6 +437,9 @@ impl Owner {
             vta_did: vta_did.into(),
             granter: load(&granter_path(config_path)),
             introduced: load(&introduction_path(config_path)),
+            session_key: crate::config::Config::load(config_path)
+                .ok()
+                .map(|c| c.identity.session_key),
             agent_key: None,
             outgoing: std::collections::VecDeque::new(),
             unconfirmed: Vec::new(),
@@ -953,8 +971,13 @@ impl Owner {
                         .as_ref()
                         .and_then(|p| p.get("revokedAt"))
                         .and_then(Value::as_str);
-                    match super::revoked::record(&self.config_path, &event.issuer, revoked_at, now)
-                    {
+                    match super::revoked::record(
+                        &self.config_path,
+                        self.session_key.as_deref(),
+                        &event.issuer,
+                        revoked_at,
+                        now,
+                    ) {
                         Ok(_) => tracing::info!("{}", super::revoked::LINE),
                         Err(e) => {
                             tracing::warn!(error = %e, "a revocation from the owner could not be recorded")

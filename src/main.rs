@@ -1558,9 +1558,15 @@ fn start_chat(
         let config_path = config_path.to_path_buf();
         let outbox = outbox.clone();
         let host_claim = host_claim.clone();
+        let (rooms_stop, turns_stop) = (rooms_stop.clone(), turns_stop.clone());
         tokio::spawn(async move {
             if let Err(e) = run_connect_owner(&lazy, &config_path, outbox, host_claim).await {
                 tracing::warn!(error = %e, "the agent's mediator session stopped");
+            }
+            // Revoked: the rooms and their turns end with the owner's session.
+            if vta_agent_memory::connect::revoked::current(&config_path).is_some() {
+                rooms_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                turns_stop.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         })
     };
@@ -2027,8 +2033,16 @@ async fn run_connect_owner(
             vta_did: cfg.identity.vta_did.clone(),
         };
         // Checked before each receive (every `POLL_SECS`), so a new pairing is taken up within about 20 s.
-        let changed = || owner::pairing_fingerprint(config_path) != pairing;
+        // A revocation the owner recorded ends this session too: no more heartbeats or mediator session for it.
+        let changed = || {
+            owner::pairing_fingerprint(config_path) != pairing
+                || vta_agent_memory::connect::revoked::current(config_path).is_some()
+        };
         owner::run_reconnecting(&mut source, &mut inbound, &mut refusals, changed).await;
+        if vta_agent_memory::connect::revoked::current(config_path).is_some() {
+            tracing::info!("{}", vta_agent_memory::connect::revoked::LINE);
+            return Ok(());
+        }
         if owner::pairing_fingerprint(config_path) == pairing {
             return Ok(());
         }

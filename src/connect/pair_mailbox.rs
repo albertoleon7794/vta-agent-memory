@@ -380,6 +380,21 @@ pub async fn serve<P: MediatorPort>(
         let Some(doc) = message.get("body") else {
             continue;
         };
+        // The mediator's own messages on this mailbox (the answer to the account update the pairing sent before its
+        // code was shown, a pickup status with no type of its own) are not part of the pairing: passed over, at debug.
+        let body_type = doc.get("type").and_then(Value::as_str).unwrap_or_default();
+        if !body_type.starts_with("keyring/") {
+            let message_type = message
+                .get("type")
+                .and_then(|t| t.as_str())
+                .unwrap_or_default();
+            tracing::debug!(
+                message_type,
+                body_type,
+                "a mediator message that is not part of the pairing is passed over"
+            );
+            continue;
+        }
         let handled = half.handle(doc, now()).await?;
         for line in terminal::lines(&handled.event, recorded) {
             show(&line);

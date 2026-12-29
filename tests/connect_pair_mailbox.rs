@@ -275,8 +275,28 @@ struct Run {
 }
 
 async fn run(typed: Option<&str>, pin: Pin, phone_vta: &str) -> Run {
+    run_with(typed, pin, phone_vta, false).await
+}
+
+/// [`run`], with the mediator's own messages waiting on the agent's mailbox first when `mediator_noise`: the answer
+/// to the account update, and a status whose body has no type.
+async fn run_with(typed: Option<&str>, pin: Pin, phone_vta: &str, mediator_noise: bool) -> Run {
     let med = Mediator::new("did:web:mediator-v2.asml.berkmancenter.org", false);
     let k_t = TempKey::mint().unwrap();
+    if mediator_noise {
+        const UPDATE: &str =
+            "https://affinidi.com/didcomm/protocols/messaging/account/update/0.2#response";
+        let mut s = med.state.lock().unwrap();
+        let q = s.queues.entry(k_t.did().to_string()).or_default();
+        q.push_back(
+            json!({ "type": UPDATE, "from": med.did, "body": { "type": UPDATE, "acl": "x" } })
+                .to_string(),
+        );
+        q.push_back(
+            json!({ "type": "https://didcomm.org/messagepickup/3.0/status", "from": med.did, "body": {} })
+                .to_string(),
+        );
+    }
     let (k_p_did, k_p) = holder();
     let agent_ep = med.endpoint(k_t.did());
     let phone_ep = med.endpoint(&k_p_did);
@@ -450,4 +470,19 @@ async fn loopback_a_pin_mismatch_is_named_on_the_terminal_only_and_nothing_is_co
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn the_mediators_own_messages_on_the_mailbox_are_passed_over_quietly() {
+    let run = run_with(None, Pin::default(), VTA, true).await;
+    assert!(
+        matches!(&run.ended, Ended::Proceed { .. }),
+        "{:?}",
+        run.ended
+    );
+    assert!(
+        run.shown.iter().all(|(t, _)| !t.contains("dropped")),
+        "{:?}",
+        run.shown
+    );
 }

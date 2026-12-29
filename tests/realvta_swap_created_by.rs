@@ -1,6 +1,6 @@
 //! R5 against a real VTA (D63): after the first sign-in swaps `K_t` for `K_a`, the session store's `granted_by` names
 //! the granter (the `createdBy` of the `acl/swap-key` answer; vta-sdk 0.101+). Reading it with `acl/show` as the
-//! swapped key is refused ("admin or initiator role required", `vta:hcp-3ae5defd`), which is why it is not read that
+//! swapped key is refused ("admin or initiator role required"), which is why it is not read that
 //! way. Needs a VTA with `acl/swap-key` answering `createdBy` (vta-service 0.92.0 or newer).
 //!
 //! Ignored by default: it needs a live VTA and an owner who grants the throwaway `K_t` an `application` entry. The

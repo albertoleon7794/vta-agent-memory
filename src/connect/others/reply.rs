@@ -4,7 +4,7 @@
 //! is the whole check).
 //!
 //! **Never an unreviewed wording.** Each locale's `source` says whether its text may be sent: English, the source text
-//! (`plan §3.13`), always; another locale only once it is `{ "reviewed": "<date>" }`, which is set only on Alberto's
+//! (`plan §3.13`), always; another locale only once it is `{ "reviewed": "<date>" }`, which is set only on the reviewers'
 //! word. Until then, and for a locale not there at all, the reply is in English.
 
 use std::sync::OnceLock;

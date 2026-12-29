@@ -84,7 +84,7 @@ host that captures the tool's output cannot read it.
   They never replace the phone's answer.
 - After the grant, the VTA's own record of who made the entry (`createdBy`, read back as the paired agent) must
   equal the administrator the phone named, or nothing is kept.
-  **Known gap (real-VTA check, 2026-12-02, `vta:hcp-3ae5defd`):** the VTA refuses that read (`acl/show` needs an
+  **Known gap (real-VTA check, 2026-12-02):** the VTA refuses that read (`acl/show` needs an
   administrator), so against that VTA `pair` signs in and swaps keys but stops there with nothing kept. The loopback
   tests could not show this. It waits on a VTA that serves the granter to the entry itself (VTI-Q49) or an SDK that
   returns the swap answer.
@@ -107,7 +107,7 @@ nothing else, goes back as the reply. No model runs in these rows.
 | Headless daemon | `--provider ollama` (stand-in CLI) | none | PASS (CI) | `the_daemon_with_the_ollama_provider_passes_the_conformance_suite` |
 | Headless daemon | `--provider llm` (stand-in CLI) | none | PASS (CI) | `the_daemon_with_the_llm_provider_passes_the_conformance_suite` |
 
-Recorded at `vta-agent-memory` 0.8.3. "PASS (CI)" means the fork's CI was green on the commit that added the row.
+Recorded at `vta-agent-memory` 0.8.3. "PASS (CI)" means CI was green on the commit that added the row.
 `the_matrix_record_has_a_row_for_every_host_and_provider` fails if an adapter has no row here.
 
 ## Live
@@ -121,7 +121,7 @@ a lab run fills it, and the test above refuses a PASS with no version.
 | Claude Code | `serve` | | | NOT RUN | |
 | Generic MCP client | `serve --no-channel` | | | NOT RUN | |
 | Headless daemon | `daemon --provider claude` | | | NOT RUN | |
-| Headless daemon | `daemon --provider codex` | Codex CLI 0.174.0 (API-key login) | not verified, self-reported GPT-6 | PASS, see note | 2026-12-04, plugin 0.8.4 from `integration/agent-connect` b9bb68f |
+| Headless daemon | `daemon --provider codex` | Codex CLI 0.174.0 (API-key login) | not verified, self-reported GPT-6 | PASS, see note | 2026-12-04, plugin 0.8.4 |
 | Headless daemon | `daemon --provider ollama` | | | NOT RUN | |
 | Headless daemon | `daemon --provider llm` | | | NOT RUN | |
 

@@ -81,6 +81,79 @@ pub struct Started {
     pub link: String,
     /// The finished pairing this one replaces (`--force`), if there was one.
     pub replaced: Option<Replaced>,
+    /// This run's hold on pairing at this configuration: keep it until the configuration is written.
+    pub lock: PairingLock,
+}
+
+/// One `pair` run's hold on pairing at a configuration: an exclusive lock on `pairing.lock` beside it, taken before
+/// anything is checked and kept until the configuration is written, so two runs never interleave a check with a save.
+/// A second run while it is held is refused, and says which process holds it.
+///
+/// Stale locks: the lock is the operating system's lock on the open file, so it ends with the process that held it,
+/// however that process ended. A `pairing.lock` left behind by a run that has ended is not held, and the next run takes
+/// it. The file's text (the holder's process id and start time) is only for the refusal's words.
+#[derive(Debug)]
+pub struct PairingLock(#[allow(dead_code)] std::fs::File);
+
+impl PairingLock {
+    pub fn path_beside(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("pairing.lock")
+    }
+
+    /// Take the lock for `config_path`, or refuse when another run holds it.
+    pub fn acquire(config_path: &Path) -> anyhow::Result<Self> {
+        use std::io::{Read, Seek, Write};
+        let path = Self::path_beside(config_path);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {
+                let holder = serde_json::json!({
+                    "pid": std::process::id(),
+                    "since": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                });
+                // Best effort: the text is only for another run's refusal.
+                let _ = file.set_len(0);
+                let _ = file.rewind();
+                let _ = file.write_all(holder.to_string().as_bytes());
+                Ok(Self(file))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let mut text = String::new();
+                let _ = file.read_to_string(&mut text);
+                let holder = serde_json::from_str::<serde_json::Value>(&text).ok();
+                let who = holder
+                    .as_ref()
+                    .and_then(|h| {
+                        Some((
+                            h.get("pid")?.as_u64()?,
+                            h.get("since")?.as_str()?.to_string(),
+                        ))
+                    })
+                    .map(|(pid, since)| format!(" (process {pid}, since {since})"))
+                    .unwrap_or_default();
+                bail!(
+                    "another `pair` is running for this configuration{who}, so nothing was started. Let it finish or \
+                     stop it, then run `vta-agent-memory pair` again."
+                )
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                Err(anyhow::Error::from(e).context(format!("locking {}", path.display())))
+            }
+        }
+    }
 }
 
 /// A finished pairing that a `--force` re-pair replaces. Its key is copied to a slot of its own before the new pairing
@@ -395,12 +468,15 @@ pub struct OpenStarted {
     pub link: String,
     /// The link's `_exp`, seconds since the epoch.
     pub deadline: u64,
+    /// This run's hold on pairing at this configuration, through `park`: keep it until the configuration is written.
+    pub lock: PairingLock,
 }
 
 /// The no-VTA variant of [`begin`]: nothing is written and nothing is put in the session store, because the session
 /// key is `connect:<vta>` and the VTA is not known. Refuses what must not be replaced and builds D63's link (`_m`,
 /// `_n`) for `key` (`K_t`, minted by the caller so its mediator account can exist before the link does, R4). [`OpenStarted::park`] keeps it once the phone has named the VTA.
 pub fn begin_open(args: &OpenArgs, key: TempKey, now: u64) -> anyhow::Result<OpenStarted> {
+    let lock = PairingLock::acquire(&args.config_path)?;
     refuse_if_under_way(
         &PendingPairing::path_beside(&args.config_path),
         args.force,
@@ -422,6 +498,7 @@ pub fn begin_open(args: &OpenArgs, key: TempKey, now: u64) -> anyhow::Result<Ope
         request_id,
         link,
         deadline,
+        lock,
     })
 }
 
@@ -518,6 +595,7 @@ pub fn begin_in(
     sessions_dir: PathBuf,
     open_store: impl Fn(&Path) -> SessionStore,
 ) -> anyhow::Result<Started> {
+    let lock = PairingLock::acquire(&args.config_path)?;
     let pending_path = PendingPairing::path_beside(&args.config_path);
     refuse_if_under_way(&pending_path, args.force, now)?;
     let name = args.agent_name.as_deref().unwrap_or_default();
@@ -570,6 +648,7 @@ pub fn begin_in(
         pending,
         link,
         replaced,
+        lock,
     })
 }
 

@@ -2844,6 +2844,7 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
         name: Some(c.name.clone()),
     };
     let holder = key.holder()?;
+    // `started` holds this run's pairing lock until this function returns, after the configuration is written.
     let started = match pair::begin_open(&args, key, unix_now()) {
         Ok(s) => s,
         Err(e) => {
@@ -3111,6 +3112,8 @@ async fn pair_v1(c: PairCommand) -> anyhow::Result<()> {
     )?;
     let pending = started.pending;
     let replaced = started.replaced;
+    // Held until this function returns, after the configuration is written: no other `pair` runs here meanwhile.
+    let _pairing_lock = started.lock;
     // Until the configuration is written, a step that fails removes this pairing's key.
     let key_guard = pair::PairingKeyGuard::new(&c.config_path, &pending);
     println!("Scan this with Keyring on your phone, or open the link there:\n");

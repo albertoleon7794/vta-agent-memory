@@ -815,3 +815,94 @@ fn a_vta_did_cannot_borrow_another_slot() {
     // Control: the plain DID starts.
     assert!(begin_mem(&Mem::default(), args(dir.path()), dir.path()).is_ok());
 }
+
+// --- the D63 start refuses a pairing that another `pair` saved while this one waited -------------------------------
+
+/// A D63 start in `dir` (no VTA yet), begun at 1 000 with a five-minute link.
+fn open_started(
+    dir: &std::path::Path,
+    force: bool,
+) -> vta_agent_memory::connect::pair::OpenStarted {
+    use vta_agent_memory::connect::pair::{OpenArgs, begin_open};
+    use vta_agent_memory::connect::pair_mailbox::TempKey;
+    let open = OpenArgs {
+        requested: None,
+        lifetime_secs: 300,
+        config_path: dir.join("config.json"),
+        force,
+        mediator: "wm".into(),
+        name: None,
+    };
+    begin_open(&open, TempKey::mint().unwrap(), 1_000).unwrap()
+}
+
+fn park_mem(
+    started: &vta_agent_memory::connect::pair::OpenStarted,
+    mem: &Mem,
+    dir: &std::path::Path,
+    force: bool,
+) -> anyhow::Result<(
+    PendingPairing,
+    Option<vta_agent_memory::connect::pair::Replaced>,
+)> {
+    started.park_in(
+        VTA,
+        None,
+        &dir.join("config.json"),
+        dir.join("sessions"),
+        None,
+        force,
+        1_100,
+        |_| mem_store(mem),
+    )
+}
+
+#[test]
+fn a_d63_start_refuses_a_pairing_saved_while_it_waited() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    let store = mem_store(&mem);
+    // This start saw no pairing under way...
+    let second = open_started(dir.path(), false);
+    // ...and while it waited for the phone, another `pair` saved its record, its link still live.
+    let first = earlier_pairing(&mem, dir.path(), "first-link", 1_200, false);
+    let record =
+        std::fs::read(PendingPairing::path_beside(&dir.path().join("config.json"))).unwrap();
+    let err = park_mem(&second, &mem, dir.path(), false)
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("already under way"), "{err}");
+    // The first pairing's key and record are untouched, and the second kept no key.
+    assert!(store.has_session(&first.session_key));
+    assert_eq!(
+        std::fs::read(PendingPairing::path_beside(&dir.path().join("config.json"))).unwrap(),
+        record
+    );
+    assert_eq!(
+        mem.0.lock().unwrap().len(),
+        1,
+        "only the first pairing's key"
+    );
+}
+
+#[test]
+fn a_d63_start_with_force_replaces_a_pairing_saved_while_it_waited() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    let store = mem_store(&mem);
+    let second = open_started(dir.path(), true);
+    let first = earlier_pairing(&mem, dir.path(), "first-link", 1_200, false);
+    let (pending, _) = park_mem(&second, &mem, dir.path(), true).unwrap();
+    // The new pairing's record and key are in place, and the one it started over is gone.
+    assert!(store.has_session(&pending.session_key));
+    assert!(!store.has_session(&first.session_key));
+    assert_eq!(
+        PendingPairing::load(&PendingPairing::path_beside(
+            &dir.path().join("config.json")
+        ))
+        .unwrap()
+        .session_key,
+        pending.session_key
+    );
+}

@@ -429,7 +429,10 @@ impl OpenStarted {
     /// Once the VTA is known: put `K_t` in the session store as the pending rotation at `vta_did`, and save the
     /// pairing's record beside the config. From here on the pairing is the same as [`begin`]'s. A finished pairing in
     /// the agent's slot is refused (nothing written) unless `force`, as for [`begin`]; with `force` it is returned
-    /// for [`Replaced::retire`] once this pairing is confirmed.
+    /// for [`Replaced::retire`] once this pairing is confirmed. A pairing still under way at `now` (seconds since the
+    /// epoch) is refused unless `force`, as [`begin_open`] refuses it: another `pair` may have saved its record while
+    /// this one waited for the phone.
+    #[allow(clippy::too_many_arguments)]
     pub fn park(
         &self,
         vta_did: &str,
@@ -438,7 +441,35 @@ impl OpenStarted {
         sessions_dir: PathBuf,
         agent_name: Option<&str>,
         force: bool,
+        now: u64,
     ) -> anyhow::Result<(PendingPairing, Option<Replaced>)> {
+        self.park_in(
+            vta_did,
+            requested,
+            config_path,
+            sessions_dir,
+            agent_name,
+            force,
+            now,
+            |dir| SessionStore::new(crate::enrol::SERVICE_NAME, dir.to_path_buf()),
+        )
+    }
+
+    /// [`Self::park`] over the session store `open_store` makes for a sessions folder (a test passes an in-memory one).
+    #[allow(clippy::too_many_arguments)]
+    pub fn park_in(
+        &self,
+        vta_did: &str,
+        requested: Option<RequestedScope>,
+        config_path: &Path,
+        sessions_dir: PathBuf,
+        agent_name: Option<&str>,
+        force: bool,
+        now: u64,
+        open_store: impl Fn(&Path) -> SessionStore,
+    ) -> anyhow::Result<(PendingPairing, Option<Replaced>)> {
+        let path = PendingPairing::path_beside(config_path);
+        refuse_if_under_way(&path, force, now)?;
         let name = agent_name.unwrap_or_default();
         super::keys::check_agent_name(name)?;
         super::keys::check_vta_did(vta_did)?;
@@ -446,23 +477,16 @@ impl OpenStarted {
         let replaced = claim_slot(
             config_path,
             &sessions_dir,
-            &SessionStore::new(crate::enrol::SERVICE_NAME, sessions_dir.clone()),
+            &open_store(&sessions_dir),
             vta_did,
             &slot,
             force,
         )?;
-        drop_superseded_pending(config_path, |dir| {
-            SessionStore::new(crate::enrol::SERVICE_NAME, dir.to_path_buf())
-        });
+        drop_superseded_pending(config_path, &open_store);
         // This pairing's own key: the working agent's stays as it is until this one is confirmed.
         let session_key = super::keys::session_key_in_slot(&slot, &self.request_id);
-        let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
-            crate::enrol::SERVICE_NAME,
-            sessions_dir.clone(),
-            session_key.clone(),
-        );
         self.key
-            .park_for(onboarding.session_store(), &session_key, vta_did)?;
+            .park_for(&open_store(&sessions_dir), &session_key, vta_did)?;
         let pending = PendingPairing::new(
             self.key.did(),
             vta_did,
@@ -472,7 +496,6 @@ impl OpenStarted {
             sessions_dir,
         )
         .in_slot(&slot);
-        let path = PendingPairing::path_beside(config_path);
         pending
             .save(&path)
             .with_context(|| format!("writing {}", path.display()))?;

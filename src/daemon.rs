@@ -497,7 +497,14 @@ pub fn deliver_pending<H: HostContract>(paths: &Paths, host: &H) -> anyhow::Resu
             continue;
         }
         if !is_turn(&line) {
-            tracing::debug!(seq = line.seq, kind = %line.kind, "a control message is kept by the plugin, not run as a turn");
+            if crate::connect::envelope::base_type(&line.kind)
+                == crate::connect::envelope::base_type(types::REVOKED)
+            {
+                // The one the person needs to see in the log: their Keyring revoked this agent.
+                tracing::info!(seq = line.seq, kind = %line.kind, "the owner revoked this agent's access; no turn is run for it");
+            } else {
+                tracing::debug!(seq = line.seq, kind = %line.kind, "a control message is kept by the plugin, not run as a turn");
+            }
             pass.control += 1;
             continue;
         }

@@ -318,9 +318,9 @@ impl Wire for AtmWire {
             .to(chat_did.to_string())
             .finalize();
         let packed = async {
-            let (packed, _) = tokio::time::timeout_at(
+            let packed = tokio::time::timeout_at(
                 before_send,
-                atm.pack_encrypted(&msg, chat_did, Some(agent.did), Some(agent.did)),
+                pack_for_chat(&atm, &msg, chat_did, agent.did),
             )
             .await
             .map_err(|_| "timeout".to_string())?
@@ -373,6 +373,21 @@ impl Wire for AtmWire {
             .await
             .map_err(|e| super::prefetch::error_name(&e))
     }
+}
+
+/// `msg` packed for `chat_did` as the phone reads it: authcrypt from `agent_did`, with the message itself inside. Never
+/// signed first: DIDComm v2.1 says `authcrypt(sign(plaintext))` SHOULD NOT be emitted, and Keyring reads the decrypted
+/// payload as the message, so a signed one would reach it with no `type` and be dropped.
+async fn pack_for_chat(
+    atm: &affinidi_tdk::messaging::ATM,
+    msg: &affinidi_tdk::didcomm::message::Message,
+    chat_did: &str,
+    agent_did: &str,
+) -> Result<String, affinidi_tdk::messaging::errors::ATMError> {
+    let (packed, _) = atm
+        .pack_encrypted(msg, chat_did, Some(agent_did), None)
+        .await?;
+    Ok(packed)
 }
 
 /// The process's waker.
@@ -574,17 +589,18 @@ mod tests {
         }
     }
 
-    /// The forward the real route sends attaches the packed bytes as `data.base64`, and the stored id is the sha256
-    /// of exactly those bytes.
-    #[tokio::test]
-    async fn the_forward_attaches_the_packed_bytes_as_base64() {
+    /// An ATM that reads nothing, holding the keys of three new did:keys (the agent, the chat and the mediator), and
+    /// the agent's profile on it.
+    async fn offline_atm() -> (
+        affinidi_tdk::messaging::ATM,
+        Arc<affinidi_tdk::messaging::profiles::ATMProfile>,
+        [String; 3],
+    ) {
         use affinidi_tdk::common::TDKSharedState;
-        use affinidi_tdk::didcomm::message::Message;
         use affinidi_tdk::messaging::ATM;
         use affinidi_tdk::messaging::config::ATMConfig;
         use affinidi_tdk::messaging::profiles::ATMProfile;
         use affinidi_tdk::secrets_resolver::SecretsResolver;
-        use base64::Engine as _;
 
         let (agent, agent_key, _) = vta_sdk::did_key::generate_did_key().unwrap();
         let (chat, chat_key, _) = vta_sdk::did_key::generate_did_key().unwrap();
@@ -617,16 +633,43 @@ mod tests {
         let profile = ATMProfile::new(&atm, None, agent.clone(), None)
             .await
             .unwrap();
-        let profile = Arc::new(profile);
+        (atm, Arc::new(profile), [agent, chat, mediator])
+    }
 
+    /// A chat reply reaches the phone as the message itself, authcrypted from the agent and not signed first: the
+    /// phone reads the decrypted payload as the message, and a signed one has no `type` of its own.
+    #[tokio::test]
+    async fn a_chat_reply_is_authcrypted_and_not_signed_first() {
+        use affinidi_tdk::didcomm::message::Message;
+        use affinidi_tdk::messaging::messages::wrapping::MessageWrappingType;
+
+        let (atm, _, [agent, chat, _]) = offline_atm().await;
+        let msg = Message::build("m1", "keyring/chat/1.0", serde_json::json!({ "a": 1 }))
+            .from(agent.clone())
+            .to(chat.clone())
+            .finalize();
+        let packed = pack_for_chat(&atm, &msg, &chat, &agent).await.unwrap();
+        let (opened, meta) = atm.unpack(&packed).await.unwrap();
+        assert_eq!(meta.wrapping, MessageWrappingType::AuthcryptPlaintext);
+        assert!(!meta.non_repudiation);
+        assert!(meta.signers.is_empty(), "{:?}", meta.signers);
+        assert_eq!(opened.typ, "keyring/chat/1.0");
+        assert_eq!(opened.from.as_deref(), Some(agent.as_str()));
+    }
+
+    /// The forward the real route sends attaches the packed bytes as `data.base64`, and the stored id is the sha256
+    /// of exactly those bytes.
+    #[tokio::test]
+    async fn the_forward_attaches_the_packed_bytes_as_base64() {
+        use affinidi_tdk::didcomm::message::Message;
+        use base64::Engine as _;
+
+        let (atm, profile, [agent, chat, mediator]) = offline_atm().await;
         let msg = Message::build("m1", "t", serde_json::json!({ "a": 1 }))
             .from(agent.clone())
             .to(chat.clone())
             .finalize();
-        let (packed, _) = atm
-            .pack_encrypted(&msg, &chat, Some(&agent), Some(&agent))
-            .await
-            .unwrap();
+        let packed = pack_for_chat(&atm, &msg, &chat, &agent).await.unwrap();
         let (_, forward) = atm
             .routing()
             .forward_message(&profile, false, &packed, &mediator, &chat, None, None)

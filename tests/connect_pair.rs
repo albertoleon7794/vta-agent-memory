@@ -813,6 +813,30 @@ fn a_config_that_cannot_be_read_refuses_a_plain_pair() {
     assert!(begin_mem(&mem, args(dir.path()), dir.path()).is_ok());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_config_folder_that_cannot_be_searched_refuses_a_plain_pair() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("locked");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("config.json"), "{}").unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A process that may search any folder (root) cannot show this.
+    if std::fs::metadata(folder.join("config.json")).is_ok() {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipped: this process can search a folder with no permissions");
+        return;
+    }
+    let mem = Mem::default();
+    let result = begin_mem(&mem, args(&folder), dir.path());
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = result.err().expect("refused").to_string();
+    // Not read as "no configuration": the run stops before any key is minted.
+    assert!(err.contains("cannot tell whether"), "{err}");
+    assert!(mem.0.lock().unwrap().is_empty(), "no key was written");
+}
+
 #[test]
 fn a_vta_did_cannot_borrow_another_slot() {
     let dir = tempfile::tempdir().unwrap();

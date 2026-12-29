@@ -852,22 +852,40 @@ mod tests {
                 &stop
             ),
             async {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-                // A room session starting now would wait.
+                // Once the turn has started, a room session starting now would wait. Looked at until it is held
+                // rather than after a fixed pause: a loaded machine may take longer to start the turn.
                 assert!(
-                    SessionLock::try_acquire(&config, SessionLock::TURN_RUNNING)
-                        .unwrap()
-                        .is_none()
+                    lock_becomes(&config, false, Duration::from_secs(10)).await,
+                    "held while the turn runs"
                 );
                 stop.store(true, Ordering::SeqCst);
             }
         );
+        // Free once it ends. Looked at for a few seconds: a process another test forks at that moment holds a copy of
+        // the lock's descriptor until it executes its program, which closes it.
         assert!(
-            SessionLock::try_acquire(&config, SessionLock::TURN_RUNNING)
-                .unwrap()
-                .is_some(),
+            lock_becomes(&config, true, Duration::from_secs(5)).await,
             "free once it ends"
         );
+    }
+
+    /// Whether the turn-running lock beside `config` comes to be `free` (or held) within `within`, looked at every
+    /// 50 ms.
+    #[cfg(unix)]
+    async fn lock_becomes(config: &Path, free: bool, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        loop {
+            let is_free = SessionLock::try_acquire(config, SessionLock::TURN_RUNNING)
+                .unwrap()
+                .is_some();
+            if is_free == free {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     #[cfg(unix)]

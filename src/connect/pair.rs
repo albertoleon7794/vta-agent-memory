@@ -313,7 +313,15 @@ pub fn finished_pairing_in(
 
 /// The configuration at `config_path`: `None` when there is none, an error when it is there and cannot be read.
 fn config_if_any(config_path: &Path) -> anyhow::Result<Option<Config>> {
-    if !config_path.exists() {
+    // `try_exists`, not `exists`: a folder that cannot be searched is an error here, never "no configuration".
+    let there = config_path.try_exists().with_context(|| {
+        format!(
+            "cannot tell whether {} is there, so nothing was started: it may name the agent that works now. Check \
+             the folder's permissions, then run `pair` again.",
+            config_path.display()
+        )
+    })?;
+    if !there {
         return Ok(None);
     }
     Config::load(config_path).map(Some).with_context(|| {

@@ -454,6 +454,19 @@ pub struct Pass {
     pub failed: usize,
     /// Another member's mentions passed over, because this host cannot deny tools.
     pub not_for_this_host: usize,
+    /// Control messages passed over (a credential, a room offer or withdrawal, a revocation): the plugin keeps and
+    /// acts on them itself, and they are never a turn of their own.
+    pub control: usize,
+}
+
+/// Whether an inbox line is something a turn answers: the owner's chat (any minor of major 1), or a room mention.
+/// Everything else in the inbox is a control message for the plugin.
+fn is_turn(line: &Event) -> bool {
+    use crate::connect::envelope::base_type;
+    use crate::connect::inbox::{ROOM_MENTION, ROOM_MENTION_OTHER};
+    base_type(&line.kind) == base_type(types::CHAT)
+        || line.kind == ROOM_MENTION
+        || line.kind == ROOM_MENTION_OTHER
 }
 
 /// The event a host is handed for one inbox line: what the channel and the `inbox` tool show of it
@@ -474,13 +487,18 @@ pub fn inbound_event(event: &Event) -> InboundEvent {
     }
 }
 
-/// Hand every line after the cursor to `host`, in order, moving the cursor past each line **before** its turn, so
-/// nothing is handed on twice. A stranger's text goes only to a host that can deny tools, on a turn marked so.
+/// Hand every chat and room-mention line after the cursor to `host`, in order, moving the cursor past each line
+/// **before** its turn, so nothing is handed on twice. Control messages are passed over ([`Pass::control`]). A stranger's text goes only to a host that can deny tools, on a turn marked so.
 pub fn deliver_pending<H: HostContract>(paths: &Paths, host: &H) -> anyhow::Result<Pass> {
     let mut pass = Pass::default();
     for line in pending(paths)? {
         advance_cursor(paths, line.seq)?;
         if !room_line_shown(&line, &paths.settings) {
+            continue;
+        }
+        if !is_turn(&line) {
+            tracing::debug!(seq = line.seq, kind = %line.kind, "a control message is kept by the plugin, not run as a turn");
+            pass.control += 1;
             continue;
         }
         let event = inbound_event(&line);

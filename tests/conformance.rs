@@ -132,6 +132,11 @@ struct Shown {
 }
 
 impl Host {
+    /// Whether this host answers by running a turn per message (the daemon), rather than showing a session.
+    fn runs_turns(self) -> bool {
+        matches!(self, Host::HeadlessDaemon | Host::DaemonProvider(_))
+    }
+
     /// Wake the host: whatever arrived since it last looked reaches its model now.
     async fn wake(self, paths: &Paths) -> Vec<Shown> {
         match self {
@@ -237,7 +242,7 @@ impl Host {
                         "{name}: the CLI's arguments"
                     );
                 }
-                // The answer goes back for the owner's chat only, trimmed; a control event's turn sends nothing.
+                // The answer goes back for the owner's chat only, trimmed.
                 let owners_chats = shown
                     .iter()
                     .filter(|s| s.kind == types::CHAT && s.sender_role.as_deref() != Some("other"))
@@ -504,12 +509,18 @@ async fn conformance(host: Host) {
     .await);
     drain(&mediator, &mut owner, &mut refusals).await;
     let shown = host.wake(&paths).await;
+    // A session is shown the revocation in fixed words; a daemon runs no turn for a control message.
+    let expected = if host.runs_turns() {
+        vec![]
+    } else {
+        vec![(types::REVOKED, "The owner revoked this agent's access.")]
+    };
     assert_eq!(
         shown
             .iter()
             .map(|s| (s.kind.as_str(), s.content.as_str()))
             .collect::<Vec<_>>(),
-        vec![(types::REVOKED, "The owner revoked this agent's access.")],
+        expected,
         "{host:?}: revoke"
     );
     *vta.revoked.lock().unwrap() = true;

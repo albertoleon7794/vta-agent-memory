@@ -1932,7 +1932,7 @@ async fn the_reader_follows_an_answers_on_directive_once_one_has_been_seen() {
     assert!(lines.is_empty(), "and nothing reaches the room session");
 }
 
-/// Recall over a room Keyring offered (fork.12): the member's path, `rooms/keys/browse` and `rooms/keys/read` through the
+/// Recall over a room Keyring offered: the member's path, `rooms/keys/browse` and `rooms/keys/read` through the
 /// agent's own VTA, needs `roomOpen`, which a connected agent never holds (plan §3.6). So recall reads an offered room
 /// from its host, as `poll` does (D53). The fake VTA here refuses browse and read as the real one does, so a fake can
 /// no longer hide it.

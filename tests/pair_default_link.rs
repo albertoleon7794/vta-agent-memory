@@ -1,5 +1,5 @@
 //! `pair` makes the `0.1` link by default, the format released apps read, and the `0.2` (D63) link only when asked
-//! with `--d63`. The default is fork.10's flow: the VTA from the config or typed twice, no number, no mediator in
+//! with `--d63`. The default is the earlier flow: the VTA from the config or typed twice, no number, no mediator in
 //! the link.
 
 use std::io::{BufRead, BufReader, Write};

@@ -1,4 +1,4 @@
-//! Where the owner persona's DID may be resolved, to check its VDC grant's proof (plan §11 Q7(b), decided by Alberto
+//! Where the owner persona's DID may be resolved, to check its VDC grant's proof (plan §11 Q7(b), decided
 //! on 2026-11-29: option 1a). The persona is the grant's issuer and the introduction names it (`ownerPersonaDid`).
 //!
 //! - **`did:key`** carries its key in the identifier: resolved here, with no network call.

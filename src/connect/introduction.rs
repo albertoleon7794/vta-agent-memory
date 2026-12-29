@@ -1,4 +1,4 @@
-//! Keyring's introduction to a paired agent (plan §11 Q7, option 3, decided by Alberto on 2026-11-28).
+//! Keyring's introduction to a paired agent (plan §11 Q7, option 3, decided on 2026-11-28).
 //!
 //! The agent's gate allows chat only from `chatDid` and room records only from `ownerPersonaDid`, and the pairing
 //! itself tells the agent neither. So Keyring's first document to the agent is signed by the administrator key that

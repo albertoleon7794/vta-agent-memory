@@ -2393,13 +2393,21 @@ async fn a_process_still_on_a_replaced_pairing_keeps_nothing_more() {
     let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
     let config = f._dir.path().join("config.json");
     let mut old = f.owner;
-    // `pair` again: a new pairing, introduced to a new chat identity, in a new process.
+    // `pair` again: the last pairing's introduction is gone.
     vta_agent_memory::connect::owner::start_after_pairing(
         &config,
         f.now,
         Some(f.granter.holder_did()),
     )
     .unwrap();
+    // The old process, still on the old pairing, gets a chat from the old chat identity: nothing is kept.
+    let late = chat_from(&f.chat, &f.agent_did, 991, f.now - Duration::seconds(5)).await;
+    assert!(matches!(
+        old.handle(&late, f.now).await.unwrap(),
+        Handled::Dropped(Dropped::PairingReplaced)
+    ));
+    // Control: the new pairing's process, introduced to a new chat identity, keeps that identity's chat.
+    drop(old);
     let mut new = reopen(&config, &f.agent_did, &intro_vta());
     let (new_chat_did, new_chat_private) = common::did_key();
     let new_chat = HolderKey::from_did_key(&new_chat_did, &new_chat_private).unwrap();
@@ -2417,13 +2425,6 @@ async fn a_process_still_on_a_replaced_pairing_keeps_nothing_more() {
         new.handle(&wrap(&doc), f.now).await.unwrap(),
         Handled::Introduced(_)
     ));
-    // The old process, still on the old pairing, gets a chat from the old chat identity: nothing is kept.
-    let late = chat_from(&f.chat, &f.agent_did, 991, f.now - Duration::seconds(5)).await;
-    assert!(matches!(
-        old.handle(&late, f.now).await.unwrap(),
-        Handled::Dropped(Dropped::PairingReplaced)
-    ));
-    // Control: the new pairing's chat is kept.
     let fresh = chat_from(&new_chat, &f.agent_did, 992, f.now - Duration::seconds(4)).await;
     assert!(matches!(
         new.handle(&fresh, f.now).await.unwrap(),

@@ -2787,8 +2787,10 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
         match given.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
             Some(d) => {
                 anyhow::ensure!(
-                    d.starts_with("did:") && !d.chars().any(char::is_whitespace),
-                    "`{d}` is not a DID, so nothing was started. Check --{what}."
+                    d.starts_with("did:")
+                        && !d.chars().any(char::is_whitespace)
+                        && !d.contains(['#', '@']),
+                    "`{d}` is not a DID this pairing can use, so nothing was started. Check --{what}."
                 );
                 Ok(Some(d.to_string()))
             }
@@ -2851,47 +2853,54 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
     };
     let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp(started.deadline as i64, 0)
         .unwrap_or_else(chrono::Utc::now);
-    let mut half = AgentHalf::new(
-        holder,
-        &started.request_id,
-        &c.pair_mediator,
-        expires_at,
-        plan.pin.clone(),
-    )?;
-
-    println!("Scan this with Keyring on your phone, or open the link there:\n");
-    println!("{}", pair::terminal_qr(&started.link, !c.light_terminal)?);
-    println!("  {}\n", started.link);
-    println!("  temp DID    {}", started.key.did());
-    println!(
-        "\nWaiting for your phone. The code works for {} s.",
-        c.lifetime
-    );
-    if let Some(path) = &c.notice_file {
-        write_pairing_notice(
-            path,
-            &PairingNotice::Waiting {
-                link: started.link.clone(),
-                vta_did: plan.pin.vta_did.clone(),
-                temp_did: started.key.did().to_string(),
-                valid_for_secs: c.lifetime,
-            },
+    // Everything from here to the end of `serve` runs while the mailbox socket is open: an error on the way (the
+    // notice file, the QR code) must still close it before it propagates, as the mediator allows one per DID.
+    let ended = async {
+        let mut half = AgentHalf::new(
+            holder,
+            &started.request_id,
+            &c.pair_mediator,
+            expires_at,
+            plan.pin.clone(),
         )?;
-    }
 
-    let ended = pair_mailbox::serve(
-        &mailbox,
-        &mediator_did,
-        &mut half,
-        &plan.pin,
-        chrono::Utc::now,
-        &mut |line| shown_to.show(line),
-        pair_mailbox::LINGER,
-    )
+        println!("Scan this with Keyring on your phone, or open the link there:\n");
+        println!("{}", pair::terminal_qr(&started.link, !c.light_terminal)?);
+        println!("  {}\n", started.link);
+        println!("  temp DID    {}", started.key.did());
+        println!(
+            "\nWaiting for your phone. The code works for {} s.",
+            c.lifetime
+        );
+        if let Some(path) = &c.notice_file {
+            write_pairing_notice(
+                path,
+                &PairingNotice::Waiting {
+                    link: started.link.clone(),
+                    vta_did: plan.pin.vta_did.clone(),
+                    temp_did: started.key.did().to_string(),
+                    valid_for_secs: c.lifetime,
+                },
+            )?;
+        }
+
+        anyhow::Ok(
+            pair_mailbox::serve(
+                &mailbox,
+                &mediator_did,
+                &mut half,
+                &plan.pin,
+                chrono::Utc::now,
+                &mut |line| shown_to.show(line),
+                pair_mailbox::LINGER,
+            )
+            .await,
+        )
+    }
     .await;
     // The mediator allows one socket per DID, and K_t signs in at the VTA next.
     mailbox.0.shutdown().await;
-    let (vta_did, granter_did) = match ended? {
+    let (vta_did, granter_did) = match ended?? {
         Ended::Proceed {
             vta_did,
             granter_did,
@@ -2913,6 +2922,8 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
         Some(&c.name),
         c.force,
     )?;
+    // Until the configuration is written, a step that fails removes this pairing's key.
+    let key_guard = pair::PairingKeyGuard::new(&c.config_path, &pending);
     println!("\nWaiting for your approval on the phone.");
 
     let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
@@ -2992,6 +3003,7 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
     let cfg =
         vta_agent_memory::connect::agent_enrol::agent_config(&pending, &granted, previous.as_ref());
     cfg.save(&c.config_path)?;
+    key_guard.keep();
     std::fs::remove_file(&pending_path).ok();
     if let Err(e) = vta_agent_memory::connect::pair::record_pairing(
         &pending.sessions_dir,
@@ -3024,7 +3036,14 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
     for (context, live) in &found {
         println!("  memory      {context} ({live} on its first page)");
     }
-    if let Some(old) = previous.filter(|p| p.identity.session_key != cfg.identity.session_key) {
+    // An identity this pairing replaces is retired below, which says what became of it; any other earlier one is
+    // named here.
+    if let Some(old) = previous.filter(|p| {
+        p.identity.session_key != cfg.identity.session_key
+            && replaced
+                .as_ref()
+                .is_none_or(|r| r.old_key != p.identity.session_key)
+    }) {
         println!(
             "\nThis machine used to sign in to its memories under the session `{}`. That identity keeps its access \
              until you remove it on your phone.",
@@ -3091,6 +3110,8 @@ async fn pair_v1(c: PairCommand) -> anyhow::Result<()> {
     )?;
     let pending = started.pending;
     let replaced = started.replaced;
+    // Until the configuration is written, a step that fails removes this pairing's key.
+    let key_guard = pair::PairingKeyGuard::new(&c.config_path, &pending);
     println!("Scan this with Keyring on your phone, or open the link there:\n");
     println!("{}", pair::terminal_qr(&started.link, !c.light_terminal)?);
     println!("  {}\n", started.link);
@@ -3187,6 +3208,7 @@ async fn pair_v1(c: PairCommand) -> anyhow::Result<()> {
     let cfg =
         vta_agent_memory::connect::agent_enrol::agent_config(&pending, &granted, previous.as_ref());
     cfg.save(&c.config_path)?;
+    key_guard.keep();
     std::fs::remove_file(&pending_path).ok();
     if let Err(e) = vta_agent_memory::connect::pair::record_pairing(
         &pending.sessions_dir,
@@ -3219,7 +3241,14 @@ async fn pair_v1(c: PairCommand) -> anyhow::Result<()> {
     for (context, live) in &found {
         println!("  memory      {context} ({live} on its first page)");
     }
-    if let Some(old) = previous.filter(|p| p.identity.session_key != cfg.identity.session_key) {
+    // An identity this pairing replaces is retired below, which says what became of it; any other earlier one is
+    // named here.
+    if let Some(old) = previous.filter(|p| {
+        p.identity.session_key != cfg.identity.session_key
+            && replaced
+                .as_ref()
+                .is_none_or(|r| r.old_key != p.identity.session_key)
+    }) {
         println!(
             "\nThis machine used to sign in to its memories under the session `{}`. That identity keeps its access \
              until you remove it on your phone.",
@@ -3251,7 +3280,7 @@ async fn retire_replaced(
     let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
         vta_agent_memory::enrol::SERVICE_NAME,
         sessions_dir.to_path_buf(),
-        old.stash_key.clone(),
+        old.old_key.clone(),
     );
     let did = old.describe();
     let outcome = old

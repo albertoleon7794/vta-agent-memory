@@ -757,7 +757,14 @@ mod tests {
     #[test]
     fn hcp_sessions_never_collide_with_a_pairing_or_a_memory_agent() {
         let key = session_key_for_hcp(VTA);
-        assert_ne!(key, crate::connect::keys::session_key_for_pairing(VTA));
+        assert_ne!(
+            key,
+            crate::connect::keys::session_key_for_pairing(VTA, "link1")
+        );
+        assert!(!crate::connect::keys::is_in_slot(
+            &key,
+            &crate::connect::keys::session_key_for_agent(VTA, "")
+        ));
         assert_ne!(key, crate::enrol::session_key_for(VTA));
         assert!(!key.starts_with("vta:"));
     }

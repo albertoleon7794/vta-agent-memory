@@ -478,3 +478,52 @@ mod tests {
         assert!(err.to_string().contains("did:"), "{err}");
     }
 }
+
+/// What the SDK says when this machine has no OS credential store it can open (no desktop keyring: a server, a
+/// systemd user service, a container).
+const NO_DEFAULT_STORE: &str = "No default store has been set";
+
+/// `e`, with what to do about it when the cause is that this machine has no OS credential store: set
+/// `VTI_SECURE_STORE=file`, which keeps the plugin's keys in an owner-only file. Any other error is returned as it is,
+/// and so is this one when the file store was already chosen.
+pub fn with_secure_store_hint(e: anyhow::Error) -> anyhow::Error {
+    let file_chosen = std::env::var("VTI_SECURE_STORE").is_ok_and(|v| v.trim() == "file");
+    secure_store_hint(e, file_chosen)
+}
+
+/// [`with_secure_store_hint`] with whether the file store was chosen given, so a test does not read the environment.
+fn secure_store_hint(e: anyhow::Error, file_chosen: bool) -> anyhow::Error {
+    if file_chosen || !format!("{e:#}").contains(NO_DEFAULT_STORE) {
+        return e;
+    }
+    e.context(
+        "this machine has no OS credential store the plugin can open (no desktop keyring, as on a server or under a \
+         systemd user service). Set VTI_SECURE_STORE=file to keep the plugin's keys in a file readable by you only \
+         (plaintext at mode 0600, so only where the disk itself is trusted), then run the command again",
+    )
+}
+
+#[cfg(test)]
+mod secure_store_hint_tests {
+    use super::*;
+
+    #[test]
+    fn no_default_store_is_told_to_set_the_file_store() {
+        let e =
+            anyhow::anyhow!("No default store has been set, so cannot search or create entries")
+                .context("minting the pairing identity");
+        let said = format!("{:#}", secure_store_hint(e, false));
+        assert!(said.contains("VTI_SECURE_STORE=file"), "{said}");
+        // The SDK's own words stay in the chain.
+        assert!(said.contains("No default store has been set"), "{said}");
+        // Control: any other error is left as it is.
+        let other = format!(
+            "{:#}",
+            secure_store_hint(anyhow::anyhow!("permission denied"), false)
+        );
+        assert_eq!(other, "permission denied");
+        // Nor is it added when the file store was already chosen.
+        let chosen = anyhow::anyhow!("No default store has been set");
+        assert!(!format!("{:#}", secure_store_hint(chosen, true)).contains("VTI_SECURE_STORE"));
+    }
+}

@@ -301,6 +301,10 @@ the number or the link to anyone.
 - `--pair-mediator <id-or-host>` picks the mediator the pairing messages use (default: Keyring's own).
 - If it says the code expired, the number was wrong, or the VTA or administrator differs from the pin, say so
   plainly and offer to run it again. Do not work around a refusal.
+- On Linux with no desktop keyring (a server, a systemd user service, a container), `pair` and the other commands
+  stop with "No default store has been set" and say to set `VTI_SECURE_STORE=file`. That keeps the plugin's keys in a
+  plaintext file readable by the user only (mode 0600), so suggest it only where the user trusts the disk itself, and
+  tell them it must be set for `serve` and `daemon` too, not only for `pair`.
 
 ## Messages from the user's Keyring app
 

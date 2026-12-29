@@ -204,6 +204,12 @@ memories    12
 For `init` + `connect`: the VTA's DID, a trust context, and somebody who can run
 one `pnm acl create`. Nothing else — no `pnm` on this machine.
 
+On Linux: `libdbus-1` (the prebuilt binary links it), and an OS credential store the session can open (a desktop
+keyring, through the Secret Service). On a host with none (a server, a container, a systemd user service), every
+command that keeps a key stops with "No default store has been set" unless `VTI_SECURE_STORE=file` is set, which keeps
+the keys in a plaintext JSON file at mode 0600 instead: use it only where the disk itself is trusted, and set it for
+every process of the agent (`pair`, `serve`, `daemon`), since each reads the same store.
+
 For `setup`: a VTA you have already logged into with `pnm` **here**. It reads
 `pnm`'s own config (`dirs::config_dir()/pnm` — `~/Library/Application Support/pnm`
 on macOS, not `~/.config`) and reuses that login's keyring session. If
@@ -457,7 +463,9 @@ command. It does not start while a `serve` holds the agent's chat, and says whic
 beside it waits. To keep it running across logouts and reboots, run
 it under a service manager, for example a systemd user unit with
 `ExecStart=/path/to/vta-agent-memory daemon -- /path/to/turn-command`, `Restart=on-failure` and `RestartSec=30` (with
-`loginctl enable-linger`). A daemon started while a `serve` holds the agent's chat exits; the 30-second pause keeps
+`loginctl enable-linger`). A systemd user service usually has no desktop keyring to open, so such a host needs
+`VTI_SECURE_STORE=file` (see Prerequisites): set it in the unit (`Environment=VTI_SECURE_STORE=file`) and in the shell
+where you run `pair`, so both read the same store. A daemon started while a `serve` holds the agent's chat exits; the 30-second pause keeps
 systemd trying until the chat is free, instead of giving up after five quick starts. To pair a headless host, run `pair --notice-file FILE` there and read the link from FILE;
 the approval stays on your phone.
 

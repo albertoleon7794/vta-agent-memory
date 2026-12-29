@@ -534,7 +534,7 @@ async fn main() -> anyhow::Result<()> {
     vta_agent_memory::logging::init(Some(&config_path));
     tracing::info!(config = %config_path.display(), "started");
 
-    match cli.command.unwrap_or(Command::Serve {
+    let ran = match cli.command.unwrap_or(Command::Serve {
         room: false,
         no_channel: false,
     }) {
@@ -752,7 +752,10 @@ async fn main() -> anyhow::Result<()> {
         }
         #[cfg(feature = "hcp")]
         Command::Hcp { action } => hcp(&config_path, action).await,
-    }
+    };
+    // A host with no OS credential store (no desktop keyring, as on a server or under a systemd user service) says
+    // so in the SDK's words; the plugin adds what to do about it.
+    ran.map_err(vta_agent_memory::enrol::with_secure_store_hint)
 }
 
 /// `hcp …`: see [`vta_agent_memory::cli_hcp`].

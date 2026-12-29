@@ -46,6 +46,19 @@ fn an_assert_that_is_not_a_did_stops_pair_before_the_mediator_and_before_anythin
     }
 }
 
+#[test]
+fn a_vta_did_with_a_slot_separator_stops_pair_before_anything_is_minted() {
+    for value in [
+        "did:webvh:QmVta:vta.example.org#other",
+        "did:webvh:QmVta:vta.example.org@link",
+    ] {
+        let (stdout, stderr, made) = pair_with("--vta-did", value);
+        assert!(stderr.contains("is not a DID"), "{value}: {stderr}");
+        assert!(!stdout.contains("link.trustoverip.org"), "{stdout}");
+        assert!(made.is_empty(), "files were written: {made:?}");
+    }
+}
+
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap().flatten() {

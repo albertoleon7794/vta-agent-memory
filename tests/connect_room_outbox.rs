@@ -574,6 +574,29 @@ fn a_reply_to_another_members_mention_is_queued_only_while_answers_other_people_
     );
 }
 
+#[test]
+fn a_reply_to_another_member_mentions_nobody() {
+    let (_dir, config) = offered_room("did:key:z6MkHost");
+    answers_others(&config, true);
+    let first = other_mention(&config, "s1");
+    let queued = queue_reply(&config, &first, "Ask @other-agent-9x2 instead.", now())
+        .unwrap()
+        .unwrap();
+    // No ASCII `@`, so the reply is no mention of the other agent, and two agents cannot keep naming each other.
+    assert!(!queued.text.contains('@'), "{}", queued.text);
+    assert!(
+        !vta_agent_memory::connect::mentions::mentions_handle(&queued.text, "other-agent-9x2"),
+        "{}",
+        queued.text
+    );
+    // Control: the owner's own mention keeps its `@`.
+    let owners = mention(&config, "m1", CHAT);
+    let mine = queue_reply(&config, &owners, "Cc @notes-helper-7f3k.", now())
+        .unwrap()
+        .unwrap();
+    assert!(mine.text.contains("@notes-helper-7f3k"));
+}
+
 #[tokio::test]
 async fn a_queued_reply_to_another_members_mention_is_not_written_once_the_setting_is_off() {
     let (agent, host) = (party(), party());

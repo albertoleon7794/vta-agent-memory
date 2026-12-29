@@ -137,6 +137,12 @@ fn answerable(config_path: &Path, line: &Event) -> bool {
     super::inbox::room_line_shown(line, &Paths::room_beside(config_path).settings)
 }
 
+/// `text` with every `@` replaced by a full-width `＠`, so it addresses nobody: a mention needs the ASCII `@`
+/// ([`super::mentions::mentions_handle`]), and this crate writes no `mentions` member.
+fn defuse_mentions(text: &str) -> String {
+    text.replace('@', "\u{FF20}")
+}
+
 /// Queue a reply to the kept owner mention `line_id`, within the caps.
 pub fn queue_reply(
     config_path: &Path,
@@ -156,12 +162,21 @@ pub fn queue_reply(
     if !answerable(config_path, &line) {
         return Ok(Err(QueueRefusal::AnswersOthersOff));
     }
+    let to_other = line.kind == ROOM_MENTION_OTHER;
     let payload = line.payload.unwrap_or(Value::Null);
     let (Some(room_id), Some(key)) = (
         payload.get("roomId").and_then(Value::as_str),
         payload.get("key").and_then(Value::as_str),
     ) else {
         return Ok(Err(QueueRefusal::NoSuchMention));
+    };
+    // A reply to another member carries no mention, so two agents that both answer other people cannot keep naming
+    // each other: each reply would be a fresh mention to the other side. A chain through the reply link is bounded by
+    // the per-room breaker ([`super::room_breaker`]).
+    let text = if to_other {
+        defuse_mentions(text)
+    } else {
+        text.to_string()
     };
     let done = read_cursor(config_path);
     let mut refusal = None;
@@ -182,7 +197,7 @@ pub fn queue_reply(
                 mention: line_id.to_string(),
                 room_id: room_id.to_string(),
                 in_reply_to: key.to_string(),
-                text: text.to_string(),
+                text: text.clone(),
                 queued_at: now,
             })
         },

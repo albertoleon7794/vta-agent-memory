@@ -637,3 +637,69 @@ async fn a_reaction_is_set_aside_and_a_message_after_it_is_still_kept() {
     };
     assert_eq!(event.seq, 1);
 }
+
+#[tokio::test]
+async fn a_newer_minor_of_chat_and_settings_is_taken_as_chat_and_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut inbox, config) = inbox(dir.path());
+    let k = keyring();
+    // A `/1.1` chat is a chat: kept fenced, with no payload beside its text...
+    let raw = message(
+        &k,
+        "keyring/chat/1.1",
+        70,
+        "2026-11-20T11:59:00Z",
+        chat("Hello from a newer app."),
+    )
+    .await;
+    let taken = inbox
+        .accept(&raw, AGENT, Some(&k.did), now())
+        .await
+        .unwrap()
+        .unwrap();
+    let Taken::Kept(event) = taken else {
+        panic!("not kept: {taken:?}")
+    };
+    let text = event.text.clone().expect("a chat line has its text");
+    assert!(
+        text.starts_with("The block below is a MESSAGE FROM THE USER"),
+        "{text}"
+    );
+    assert!(event.payload.is_none(), "{:?}", event.payload);
+    // ...and held to the chat's text cap.
+    let long = message(
+        &k,
+        "keyring/chat/1.1",
+        71,
+        "2026-11-20T11:59:10Z",
+        chat(&"y".repeat(MAX_TEXT_BYTES + 1)),
+    )
+    .await;
+    assert!(matches!(
+        inbox
+            .accept(&long, AGENT, Some(&k.did), now())
+            .await
+            .unwrap(),
+        Err(Dropped::TextTooLong(_))
+    ));
+    // A `/1.1` settings is applied, and adds no line.
+    let settings = message(
+        &k,
+        "keyring/agent/settings/1.1",
+        72,
+        "2026-11-20T11:59:20Z",
+        json!({ "answersOthers": true }),
+    )
+    .await;
+    let applied = inbox
+        .accept(&settings, AGENT, Some(&k.did), now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(&applied, Taken::Settings(s) if s.answers_others));
+    assert_eq!(
+        read_events(&Paths::beside(&config).inbox).unwrap(),
+        vec![event],
+        "the chat is the only line"
+    );
+}

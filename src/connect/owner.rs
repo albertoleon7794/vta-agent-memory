@@ -57,17 +57,31 @@ pub fn introduction_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("connect-introduction.json")
 }
 
-/// What identifies the pairing `serve` is running on: the config and the granter and introduction files beside it, as
-/// their bytes. A new pairing rewrites them, so a changed value means the running owner is for a pairing that is gone.
-/// A file that is not there counts as empty. The config's `boundContexts` is left out: the memories a paired agent
-/// reads move with its grant on the same pairing ([`crate::bound`]), and that is not a new pairing.
+/// What identifies the pairing `serve` is running on: the config and the granter file as their bytes, and the chat
+/// identity the introduction names. A new pairing rewrites the first two, and a re-pair to another chat identity
+/// changes the third, so a changed value means the running owner is for a pairing that is gone. A file that is not
+/// there counts as empty. The config's `boundContexts` is left out: the memories a paired agent reads move with its
+/// grant on the same pairing ([`crate::bound`]), and that is not a new pairing.
+///
+/// The introduction counts by its `chatDid` only, not its bytes: the running owner writes that file itself whenever
+/// Keyring introduces itself again, and a byte compare made every such re-introduction look like a new pairing, which
+/// tore the session down and reset the store under memory calls in flight.
 pub fn pairing_fingerprint(config_path: &Path) -> Vec<u8> {
     let mut out = config_without_bound(config_path);
     out.push(0);
-    for path in [granter_path(config_path), introduction_path(config_path)] {
-        out.extend(std::fs::read(&path).unwrap_or_default());
-        out.push(0);
-    }
+    out.extend(std::fs::read(granter_path(config_path)).unwrap_or_default());
+    out.push(0);
+    let chat_did = std::fs::read(introduction_path(config_path))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("chatDid")
+                .and_then(|d| d.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    out.extend(chat_did.into_bytes());
+    out.push(0);
     out
 }
 
@@ -1390,7 +1404,8 @@ pub trait SessionSource {
     fn now(&self) -> std::time::Instant;
 }
 
-/// `serve`'s owner loop: connect, run the owner until the session ends, then reset, wait and connect again, until
+/// `serve`'s owner loop: connect, run the owner until the session ends, then reset (a session that ran, never a failed
+/// connect), wait and connect again, until
 /// `stop` says so. A dead session is rebuilt (the SDK reports one with an error, `didcomm_session.rs:905-922`).
 ///
 /// - **After every successful connect the outbox is cleared**, and after no other step: a new session makes the
@@ -1422,12 +1437,17 @@ pub async fn run_reconnecting<S: SessionSource>(
                 }
                 match run_owner(&port, &mediator_did, inbound, refusals, &mut stop).await {
                     Stopped::Asked => return,
-                    Stopped::Session(e) => format!("the session ended: {e}"),
+                    Stopped::Session(e) => {
+                        // Only a session that ran and died is reset. A connect that failed (the VTA's DID document did
+                        // not resolve, say) opened nothing of its own, and the store it would reset is the one the
+                        // memory tools share: resetting it would close their working socket under a call in flight.
+                        source.reset().await;
+                        format!("the session ended: {e}")
+                    }
                 }
             }
             Err(e) => format!("could not connect: {e}"),
         };
-        source.reset().await;
         wait = next_backoff(wait, source.now().saturating_duration_since(started));
         tracing::warn!(%why, wait_secs = wait.as_secs(), "the agent's mediator session is down; reconnecting");
         source.sleep(wait).await;
@@ -1476,5 +1496,25 @@ mod pairing_fingerprint_tests {
         );
         std::fs::write(granter_path(&cfg), "{}").unwrap();
         assert_ne!(first, pairing_fingerprint(&cfg));
+    }
+
+    #[test]
+    fn keyring_introducing_itself_again_is_not_a_new_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        std::fs::write(
+            introduction_path(&cfg),
+            "{\"chatDid\":\"did:example:a\",\"issuedAt\":\"2026-12-05T00:00:00Z\"}",
+        )
+        .unwrap();
+        let before = pairing_fingerprint(&cfg);
+        // The owner rewrites the file for the same chat identity: same pairing.
+        std::fs::write(
+            introduction_path(&cfg),
+            "{\"chatDid\":\"did:example:a\",\"issuedAt\":\"2026-12-06T00:00:00Z\"}",
+        )
+        .unwrap();
+        assert_eq!(before, pairing_fingerprint(&cfg));
     }
 }

@@ -247,7 +247,7 @@ impl Inbox {
         if !TAKEN.contains(&envelope::base_type(&kind)) {
             return Ok(Err(Dropped::KindNotTaken(kind)));
         }
-        if kind == types::CHAT {
+        if is_kind(&kind, types::CHAT) {
             if doc.pointer("/payload/type").and_then(Value::as_str) == Some("reaction") {
                 return Ok(Err(Dropped::Reaction));
             }
@@ -283,6 +283,12 @@ impl Inbox {
     }
 }
 
+/// Whether `kind` is `of` at any minor version: the envelope takes every minor of major 1, so a `/1.1` chat must get
+/// the chat's text cap and fence, and a `/1.1` settings must be applied, not kept as an event.
+fn is_kind(kind: &str, of: &str) -> bool {
+    envelope::base_type(kind) == envelope::base_type(of)
+}
+
 /// The act on an accepted envelope: apply `settings`, keep everything else as the next line. An error here releases
 /// the envelope's id, so the next copy is taken.
 fn take(
@@ -291,12 +297,13 @@ fn take(
     current: &Settings,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Taken> {
-    if accepted.kind == types::SETTINGS {
+    if is_kind(&accepted.kind, types::SETTINGS) {
         let next = current.applied(&accepted.payload);
         next.save(&paths.settings)?;
         return Ok(Taken::Settings(next));
     }
-    let text = (accepted.kind == types::CHAT).then(|| {
+    let chat = is_kind(&accepted.kind, types::CHAT);
+    let text = chat.then(|| {
         let said = accepted
             .payload
             .get("content")
@@ -314,7 +321,7 @@ fn take(
             issuer: accepted.issuer,
             issued_at: Some(accepted.issued_at),
             text,
-            payload: (accepted.kind != types::CHAT).then_some(Value::Object(accepted.payload)),
+            payload: (!chat).then_some(Value::Object(accepted.payload)),
         })
     })?
     .expect("a chat or control event is always kept");

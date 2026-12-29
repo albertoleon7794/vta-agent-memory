@@ -563,3 +563,26 @@ fn a_credential_room_offer_or_withdrawal_is_never_a_turn() {
     assert_eq!(events[0].0.kind, types::CHAT);
     assert_eq!(read_cursor(&paths), 4);
 }
+
+#[test]
+fn a_chat_of_any_minor_of_major_1_is_a_turn_and_another_major_is_not() {
+    let (_dir, paths) = setup();
+    let chat_as = |seq: u64, kind: &str| {
+        let mut line = chat_line(seq);
+        line["kind"] = json!(kind);
+        line
+    };
+    write_inbox(
+        &paths,
+        &[
+            chat_as(1, "keyring/chat/1.1"),
+            chat_as(2, "keyring/chat/2.0"),
+        ],
+    );
+    let host = Recording::default();
+    let pass = deliver_pending(&paths, &host).unwrap();
+    assert_eq!((pass.delivered, pass.control), (1, 1));
+    let events = host.events.borrow();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0.kind, "keyring/chat/1.1");
+}

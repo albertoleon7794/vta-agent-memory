@@ -459,14 +459,18 @@ pub struct Pass {
     pub control: usize,
 }
 
-/// Whether an inbox line is something a turn answers: the owner's chat (any minor of major 1), or a room mention.
-/// Everything else in the inbox is a control message for the plugin.
+/// Whether an inbox line is something a turn answers: the owner's chat at major version 1 (any minor), or a room
+/// mention. Everything else in the inbox is a control message for the plugin, and so is a chat of another major.
 fn is_turn(line: &Event) -> bool {
     use crate::connect::envelope::base_type;
     use crate::connect::inbox::{ROOM_MENTION, ROOM_MENTION_OTHER};
-    base_type(&line.kind) == base_type(types::CHAT)
-        || line.kind == ROOM_MENTION
-        || line.kind == ROOM_MENTION_OTHER
+    let chat_major_1 = base_type(&line.kind) == base_type(types::CHAT)
+        && line
+            .kind
+            .rsplit_once('/')
+            .and_then(|(_, version)| version.split_once('.'))
+            .is_some_and(|(major, _)| major == "1");
+    chat_major_1 || line.kind == ROOM_MENTION || line.kind == ROOM_MENTION_OTHER
 }
 
 /// The event a host is handed for one inbox line: what the channel and the `inbox` tool show of it
